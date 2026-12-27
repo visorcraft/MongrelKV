@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mongrelkv"
+version = "0.1.0"
+description = "Reference Python codec, verifier, and conformance suite for the MongrelKV (.mkkv v1/v2, MHSP, CHSP) open standard"
+license = { text = "MIT OR Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/VisorCraft/MongrelKV"
+Repository = "https://github.com/VisorCraft/MongrelKV"
+
+[project.optional-dependencies]
+torch = ["torch>=2.2.0"]
+mlx = ["mlx>=0.22.0", "mlx-lm>=0.22.0"]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+mongrelkv-verify = "mongrelkv.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mongrelkv*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["F", "B006", "B007", "B904", "PLW0127"]

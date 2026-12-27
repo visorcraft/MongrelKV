@@ -1,0 +1,14 @@
+{
+  "schema": "mindfall.base_vo_fingerprint.v2",
+  "base_model_name_or_path": "bolt-e4b-conformance",
+  "vo_basis_sha256": "19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420",
+  "is_oscar_rv_folded": true,
+  "rotation_kind": "oscar_rv",
+  "rotation_layers": [
+    5,
+    11,
+    17,
+    23
+  ],
+  "rotation_sha256": "b0bdf7986b1256d6c1e59b68d6414d94d5493a3a076413712f011f5a3df3862c"
+}

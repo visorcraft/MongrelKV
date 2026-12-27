@@ -1,0 +1,39 @@
+# Rust
+/rust/target/
+**/target/
+Cargo.lock
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# C / C++
+c/build/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.dSYM/
+c/test_mongrelkv_c
+c/test_mongrelkv_cpp
+c/tests/test_mongrelkv_c
+c/tests/test_mongrelkv_cpp
+
+# Editor & OS
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

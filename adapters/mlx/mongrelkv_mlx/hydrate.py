@@ -1,0 +1,906 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+"""MLX native cache hydration consuming the canonical `mongrelkv` reference package."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import mlx.core as mx
+import numpy as np
+from mlx_lm.models.cache import (
+    ArraysCache,
+    CacheList,
+    KVCache,
+    RotatingKVCache,
+    make_prompt_cache,
+)
+from mongrelkv import (
+    MHSP_INDEXER_RING_ENTRIES,
+    MHSP_LAYER_TYPE_GDN,
+    MHSP_LAYER_TYPE_MTP,
+    MHSP_LAYER_TYPE_QSA,
+    CascadeKvType,
+    CascadeStatePage,
+    LoadedMongrelKVPage,
+    MongrelKVCompatibilityError,
+    MongrelKVPage,
+    MongrelKVValidationError,
+    Qwen4KvType,
+    Qwen4StatePage,
+    decode_hybrid_kv_tensor,
+    rebase_partial_rope_keys,
+)
+
+ParsedPage = Union[MongrelKVPage, Qwen4StatePage, CascadeStatePage]
+
+
+@dataclass(frozen=True)
+class MongrelKVHydrationResult:
+    """Summary returned after hydrating a MongrelKV / MHSP / CHSP page into mlx_lm caches."""
+
+    format: str
+    n_tokens: int
+    pos_offset: int
+    populated_layers: Tuple[int, ...]
+    untouched_swa_layers: Tuple[int, ...] = ()
+    recurrent_layers: Tuple[int, ...] = ()
+    mtp_kv_present: bool = False
+    last_hidden: Optional[mx.array] = None
+    last_h_nextn: Optional[mx.array] = None
+    extra_metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def _infer_model_dtype(model: Optional[Any]) -> mx.Dtype:
+    """Infer activation/KV floating dtype from model embeddings or norm weights."""
+    if model is None:
+        return mx.float32
+    candidates = []
+    for attr in ("model", "backbone"):
+        sub = getattr(model, attr, None)
+        if sub is not None:
+            candidates.append(sub)
+            lm = getattr(sub, "language_model", None)
+            if lm is not None:
+                candidates.append(lm)
+    candidates.append(model)
+    for obj in candidates:
+        for emb_name in ("embed_tokens", "embeddings"):
+            emb = getattr(obj, emb_name, None)
+            w = getattr(emb, "weight", None)
+            if isinstance(w, mx.array) and w.dtype in (
+                mx.float32,
+                mx.float16,
+                mx.bfloat16,
+            ):
+                return w.dtype
+        norm = getattr(obj, "norm", None) or getattr(obj, "norm_f", None)
+        w = getattr(norm, "weight", None)
+        if isinstance(w, mx.array) and w.dtype in (
+            mx.float32,
+            mx.float16,
+            mx.bfloat16,
+        ):
+            return w.dtype
+    return mx.float32
+
+
+def _infer_layer_rope_params(
+    model: Any, layer_idx: int, head_dim: int
+) -> Tuple[int, float, str, float]:
+    """Extract `(rope_dim, rope_base, rope_type, factor)` for a model attention layer."""
+    layers = getattr(model, "layers", None)
+    if layers is None or layer_idx >= len(layers):
+        raise MongrelKVCompatibilityError(
+            f"Cannot resolve RoPE parameters for layer {layer_idx}"
+        )
+    layer = layers[layer_idx]
+    attn = getattr(layer, "self_attn", None) or getattr(layer, "mixer", None)
+    if attn is None:
+        raise MongrelKVCompatibilityError(
+            f"Layer {layer_idx} has no attention module for RoPE rebasing"
+        )
+    rope = getattr(attn, "rope", None)
+    if rope is None:
+        return 0, 10000.0, "proportional", 1.0
+
+    cfg = getattr(attn, "config", None) or getattr(model, "args", None)
+    is_sliding = getattr(attn, "is_sliding", False)
+    if cfg is not None and isinstance(getattr(cfg, "rope_parameters", None), dict):
+        key = "sliding_attention" if is_sliding else "full_attention"
+        rp = cfg.rope_parameters.get(key)
+        if isinstance(rp, dict):
+            rtype = str(rp.get("type") or rp.get("rope_type", "default"))
+            base = float(rp.get("rope_theta", 10000.0))
+            prf = float(rp.get("partial_rotary_factor", 1.0))
+            factor = float(rp.get("factor", 1.0))
+            if rtype == "proportional":
+                return int(head_dim * prf), base, "proportional", factor
+            if rtype in ("default", "linear"):
+                traditional = bool(getattr(cfg, "rope_traditional", False))
+                return (
+                    int(head_dim * prf),
+                    base,
+                    "traditional" if traditional else "neox",
+                    factor if rtype == "linear" else 1.0,
+                )
+            raise MongrelKVCompatibilityError(
+                f"Non-zero pos_offset is unsupported for RoPE type {rtype!r}"
+            )
+
+    rope_cls = type(rope).__name__
+    if rope_cls == "ProportionalRoPE":
+        freqs = np.asarray(rope._freqs)
+        finite_count = int(np.sum(np.isfinite(freqs)))
+        if finite_count == 0:
+            return 0, 10000.0, "proportional", 1.0
+        factor = float(freqs[0])
+        if finite_count > 1:
+            ratio = float(freqs[1]) / factor
+            base = ratio ** (float(rope.dims) / 2.0)
+        else:
+            base = 1_000_000.0
+        return finite_count * 2, base, "proportional", factor
+    if rope_cls == "RoPE":
+        traditional = bool(getattr(rope, "traditional", False))
+        base = float(getattr(rope, "base", 10000.0))
+        scale = float(getattr(rope, "scale", 1.0))
+        return (
+            int(rope.dims),
+            base,
+            "traditional" if traditional else "neox",
+            1.0 / scale if scale > 0 else 1.0,
+        )
+    raise MongrelKVCompatibilityError(
+        f"Non-zero pos_offset is unsupported for RoPE class {rope_cls!r}"
+    )
+
+
+def _cast_checked_mx(arr_f32: np.ndarray, dtype: mx.Dtype) -> mx.array:
+    mx_arr = mx.array(arr_f32, dtype=mx.float32)
+    if dtype != mx.float32:
+        mx_arr = mx_arr.astype(dtype)
+    if not bool(mx.all(mx.isfinite(mx_arr)).item()):
+        raise MongrelKVValidationError(
+            f"Casting MongrelKV tensor to {dtype} produced non-finite value"
+        )
+    return mx_arr
+
+
+def _hydrate_mkkv(
+    model: Optional[Any],
+    cache: List[Any],
+    page: MongrelKVPage,
+    *,
+    pos_offset: int,
+    dtype: mx.Dtype,
+    rope_dim: Optional[int],
+    rope_base: Optional[float],
+    rope_type: Optional[str],
+    allow_partial_layer_type_mismatch: bool,
+) -> MongrelKVHydrationResult:
+    if (
+        isinstance(pos_offset, bool)
+        or not isinstance(pos_offset, int)
+        or pos_offset < 0
+    ):
+        raise MongrelKVValidationError(
+            f"pos_offset must be an integer >= 0, got {pos_offset!r}"
+        )
+    if pos_offset > 0 and page.has_local_layers:
+        raise MongrelKVCompatibilityError(
+            "Non-zero pos_offset is unsupported for MKKV scopes containing local SWA layers"
+        )
+
+    model_layers = getattr(model, "layers", None) if model is not None else None
+    n_cache = len(cache)
+    staged: List[Tuple[int, mx.array, mx.array]] = []
+    populated_set = set()
+
+    for lv in page.layers:
+        lid = lv.layer_id
+        if lid < 0 or lid >= n_cache:
+            raise MongrelKVCompatibilityError(
+                f"MKKV layer_id {lid} out of range for cache length {n_cache}"
+            )
+        target = cache[lid]
+        if isinstance(target, ArraysCache):
+            raise MongrelKVCompatibilityError(
+                f"MKKV layer {lid} cannot hydrate into recurrent ArraysCache"
+            )
+        if lv.is_global:
+            if not isinstance(target, KVCache) or isinstance(target, RotatingKVCache):
+                raise MongrelKVCompatibilityError(
+                    f"MKKV global layer {lid} requires KVCache, got {type(target).__name__}"
+                )
+        else:
+            if not isinstance(target, (RotatingKVCache, KVCache)):
+                raise MongrelKVCompatibilityError(
+                    f"MKKV local layer {lid} requires RotatingKVCache/KVCache, got {type(target).__name__}"
+                )
+
+        if model_layers is not None:
+            if lid >= len(model_layers):
+                raise MongrelKVCompatibilityError(
+                    f"MKKV layer_id {lid} out of range for model with {len(model_layers)} layers"
+                )
+            ml = model_layers[lid]
+            ltype = getattr(ml, "layer_type", None)
+            if ltype is not None:
+                model_is_global = ltype == "full_attention"
+                if model_is_global != lv.is_global:
+                    raise MongrelKVCompatibilityError(
+                        f"MKKV layer {lid} is_global={lv.is_global} mismatches model layer_type={ltype!r}"
+                    )
+            attn = getattr(ml, "self_attn", None)
+            if attn is not None:
+                m_nkv = getattr(attn, "n_kv_heads", None)
+                m_hd = getattr(attn, "head_dim", None)
+                if m_nkv is not None and int(m_nkv) != page.n_kv_heads:
+                    raise MongrelKVCompatibilityError(
+                        f"MKKV layer {lid} n_kv_heads={page.n_kv_heads} != model {m_nkv}"
+                    )
+                if m_hd is not None and int(m_hd) != lv.head_dim:
+                    raise MongrelKVCompatibilityError(
+                        f"MKKV layer {lid} head_dim={lv.head_dim} != model {m_hd}"
+                    )
+
+        if target.offset != pos_offset:
+            raise MongrelKVCompatibilityError(
+                f"MKKV layer {lid} target cache offset ({target.offset}) != requested pos_offset ({pos_offset})"
+            )
+
+        k_np = lv.k
+        if pos_offset > 0:
+            if rope_dim is not None:
+                r_dim = int(rope_dim)
+                r_base = float(rope_base if rope_base is not None else 1_000_000.0)
+                r_type = str(rope_type if rope_type is not None else "proportional")
+                r_factor = 1.0
+            elif model is not None:
+                r_dim, r_base, r_type, r_factor = _infer_layer_rope_params(
+                    model, lid, lv.head_dim
+                )
+            else:
+                r_dim = lv.head_dim // 4
+                r_base = float(rope_base if rope_base is not None else 1_000_000.0)
+                r_type = str(rope_type if rope_type is not None else "proportional")
+                r_factor = 1.0
+            k_np = rebase_partial_rope_keys(
+                k_np,
+                delta_pos=pos_offset,
+                rope_dim=r_dim,
+                rope_base=r_base,
+                rope_type=r_type,
+                factor=r_factor,
+            )
+
+        k_bhtd = np.transpose(k_np, (1, 0, 2))[None, ...]
+        v_bhtd = np.transpose(lv.v, (1, 0, 2))[None, ...]
+        staged.append(
+            (lid, _cast_checked_mx(k_bhtd, dtype), _cast_checked_mx(v_bhtd, dtype))
+        )
+        populated_set.add(lid)
+
+    if not allow_partial_layer_type_mismatch:
+        final_offsets_by_type: Dict[str, set] = {}
+        for lid, c in enumerate(cache):
+            if isinstance(c, RotatingKVCache):
+                kind = "sliding_attention"
+            elif isinstance(c, KVCache):
+                kind = "full_attention"
+            else:
+                continue
+            final_off = (
+                (pos_offset + page.n_tokens) if lid in populated_set else c.offset
+            )
+            final_offsets_by_type.setdefault(kind, set()).add(final_off)
+        for kind, offs in final_offsets_by_type.items():
+            if len(offs) > 1:
+                raise MongrelKVCompatibilityError(
+                    f"Partial scope {page.scope!r} leaves {kind} layers at inconsistent offsets {sorted(offs)}"
+                )
+
+    for lid, k_mx, v_mx in staged:
+        cache[lid].update_and_fetch(k_mx, v_mx)
+
+    untouched_swa = tuple(
+        lid
+        for lid, c in enumerate(cache)
+        if isinstance(c, RotatingKVCache) and lid not in populated_set
+    )
+    return MongrelKVHydrationResult(
+        format=f"mkkv_v{page.version}",
+        n_tokens=page.n_tokens,
+        pos_offset=pos_offset,
+        populated_layers=tuple(lid for lid, _, _ in staged),
+        untouched_swa_layers=untouched_swa,
+        extra_metadata={
+            "scope": page.scope,
+            "is_mixed_v2": page.is_mixed_v2,
+            "layer_quants": {lv.layer_id: lv.quant.label for lv in page.layers},
+        },
+    )
+
+
+def _hydrate_mhsp(
+    model: Optional[Any],
+    cache: List[Any],
+    page: Qwen4StatePage,
+    *,
+    pos_offset: int,
+    dtype: mx.Dtype,
+    ple_eos_token_id: Optional[int],
+) -> MongrelKVHydrationResult:
+    if pos_offset != 0:
+        raise MongrelKVCompatibilityError(
+            "MHSP hybrid-state pages are full prefix snapshots and require pos_offset == 0"
+        )
+    hdr = page.header
+    n_pos = page.envelope.n_pos
+    if len(cache) != hdr.n_layers:
+        raise MongrelKVCompatibilityError(
+            f"MHSP header declares n_layers={hdr.n_layers}, but model cache has {len(cache)} entries"
+        )
+
+    model_layers = getattr(model, "layers", None) if model is not None else None
+    if model_layers is not None and len(model_layers) != hdr.n_layers:
+        raise MongrelKVCompatibilityError(
+            f"MHSP n_layers={hdr.n_layers} != model layers {len(model_layers)}"
+        )
+
+    if model is not None:
+        raw_args = getattr(model, "args", None)
+        text_args = getattr(raw_args, "text", None) or raw_args
+        if text_args is not None:
+            for attr, exp in (
+                ("hidden_size", hdr.hidden),
+                ("vocab_size", hdr.vocab),
+                ("hc_count", hdr.hc),
+                ("ple_conv_kernel_size", hdr.ple_conv_k),
+                ("ngram_size", hdr.ple_ngram),
+            ):
+                val = getattr(text_args, attr, None)
+                if val is not None and int(val) != exp:
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP {attr}={exp} mismatches model {val}"
+                    )
+
+    ple_cache_indices = [
+        i
+        for i, c in enumerate(cache)
+        if isinstance(c, ArraysCache) and len(c.cache) >= 4
+    ]
+    if ple_cache_indices and ple_cache_indices != [hdr.ple_index]:
+        raise MongrelKVCompatibilityError(
+            f"MHSP ple_index={hdr.ple_index} mismatches cache PLE layer(s) {ple_cache_indices}"
+        )
+
+    resolved_ple_eos = ple_eos_token_id
+    if model_layers is not None:
+        model_ple_indices = [
+            i
+            for i, ml in enumerate(model_layers)
+            if getattr(ml, "ple", None) is not None
+        ]
+        if model_ple_indices:
+            if model_ple_indices != [hdr.ple_index]:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP ple_index={hdr.ple_index} mismatches model PLE layer(s) {model_ple_indices}"
+                )
+            ple_cache = cache[hdr.ple_index]
+            if not isinstance(ple_cache, ArraysCache) or len(ple_cache.cache) < 4:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP PLE layer {hdr.ple_index} requires ArraysCache(size>=4)"
+                )
+            ple_mod = model_layers[hdr.ple_index].ple
+            if int(getattr(ple_mod, "d", hdr.hidden)) != hdr.hidden:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP hidden={hdr.hidden} mismatches model PLE d={ple_mod.d}"
+                )
+            if int(getattr(ple_mod, "hc", hdr.hc)) != hdr.hc:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP hc={hdr.hc} mismatches model PLE hc={ple_mod.hc}"
+                )
+            exp_conv_len = (hdr.ple_conv_k - 1) * hdr.ple_ngram
+            if (
+                int(getattr(ple_mod, "short_conv_state_len", exp_conv_len))
+                != exp_conv_len
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"MHSP PLE conv length {exp_conv_len} mismatches model {ple_mod.short_conv_state_len}"
+                )
+            if hasattr(ple_mod, "ple_embedding"):
+                if (
+                    int(getattr(ple_mod.ple_embedding, "ngram_size", hdr.ple_ngram))
+                    != hdr.ple_ngram
+                ):
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP ple_ngram={hdr.ple_ngram} mismatches model {ple_mod.ple_embedding.ngram_size}"
+                    )
+                model_eos = int(ple_mod.ple_embedding.eos_token_id)
+                if resolved_ple_eos is None:
+                    resolved_ple_eos = model_eos
+                elif resolved_ple_eos != model_eos:
+                    raise MongrelKVCompatibilityError(
+                        f"ple_eos_token_id ({resolved_ple_eos}) != model PLE eos_token_id ({model_eos})"
+                    )
+    if resolved_ple_eos is None:
+        resolved_ple_eos = 0
+
+    staged_qsa: List[
+        Tuple[int, mx.array, mx.array, Optional[Tuple[mx.array, mx.array]]]
+    ] = []
+    staged_gdn: List[
+        Tuple[int, mx.array, mx.array, Optional[mx.array], Optional[mx.array]]
+    ] = []
+    mtp_kv_present = False
+    ple_hydrated = False
+
+    for layer in page.layers:
+        row = layer.row
+        if row.layer_type == MHSP_LAYER_TYPE_MTP:
+            mtp_kv_present = layer.k_bytes is not None
+            continue
+        lid = row.layer_id
+        target = cache[lid]
+        if row.layer_type == MHSP_LAYER_TYPE_QSA:
+            if isinstance(target, CacheList):
+                if len(target.caches) < 2 or not (
+                    isinstance(target[0], KVCache) and isinstance(target[1], KVCache)
+                ):
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP QSA layer {lid} CacheList must hold (KVCache, KVCache)"
+                    )
+                if not target[0].empty() or not target[1].empty():
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP QSA layer {lid} target cache must be empty before hydration"
+                    )
+                has_idx_cache = True
+            elif isinstance(target, KVCache) and not isinstance(
+                target, RotatingKVCache
+            ):
+                if not target.empty():
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP QSA layer {lid} target KVCache must be empty before hydration"
+                    )
+                has_idx_cache = False
+            else:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP QSA layer {lid} requires CacheList or KVCache, got {type(target).__name__}"
+                )
+
+            if model_layers is not None:
+                attn = getattr(model_layers[lid], "self_attn", None)
+                if attn is None:
+                    raise MongrelKVCompatibilityError(
+                        f"Model layer {lid} is not a QSA attention layer"
+                    )
+                if (
+                    int(attn.n_kv_heads) != hdr.n_kv_heads
+                    or int(attn.head_dim) != hdr.head_dim
+                ):
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP QSA layer {lid} KV geometry mismatches model"
+                    )
+                idx_mod = getattr(attn, "indexer", None)
+                if idx_mod is not None:
+                    if int(idx_mod.head_dim) != hdr.idx_hd:
+                        raise MongrelKVCompatibilityError(
+                            f"MHSP QSA layer {lid} indexer head_dim={hdr.idx_hd} != model {idx_mod.head_dim}"
+                        )
+                    if int(idx_mod.compress_ratio) != hdr.idx_kpool:
+                        raise MongrelKVCompatibilityError(
+                            f"MHSP QSA layer {lid} idx_kpool={hdr.idx_kpool} != model {idx_mod.compress_ratio}"
+                        )
+                    if row.pool_stride != int(idx_mod.compress_ratio):
+                        raise MongrelKVCompatibilityError(
+                            f"MHSP QSA layer {lid} pool_stride={row.pool_stride} != model {idx_mod.compress_ratio}"
+                        )
+
+            if layer.k_bytes is None or layer.v_bytes is None:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP QSA layer {lid} missing KV payload"
+                )
+            k_f32 = decode_hybrid_kv_tensor(
+                layer.k_bytes, hdr.kv_type, (n_pos, hdr.n_kv_heads, hdr.head_dim)
+            )
+            v_f32 = decode_hybrid_kv_tensor(
+                layer.v_bytes, hdr.kv_type, (n_pos, hdr.n_kv_heads, hdr.head_dim)
+            )
+            k_mx = _cast_checked_mx(np.transpose(k_f32, (1, 0, 2))[None, ...], dtype)
+            v_mx = _cast_checked_mx(np.transpose(v_f32, (1, 0, 2))[None, ...], dtype)
+
+            idx_pair: Optional[Tuple[mx.array, mx.array]] = None
+            if has_idx_cache:
+                if layer.indexer is None:
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP QSA layer {lid} missing indexer state required by CacheList(KVCache, KVCache)"
+                    )
+                if row.pool_stride > MHSP_INDEXER_RING_ENTRIES:
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP QSA layer {lid} pool_stride={row.pool_stride} exceeds ring capacity {MHSP_INDEXER_RING_ENTRIES}"
+                    )
+                raw_k_buf = np.zeros((1, 1, n_pos, hdr.idx_hd), dtype=np.float32)
+                ring_start = max(0, n_pos - MHSP_INDEXER_RING_ENTRIES)
+                for p in range(ring_start, n_pos):
+                    raw_k_buf[0, 0, p, :] = layer.indexer.ring[
+                        p & (MHSP_INDEXER_RING_ENTRIES - 1)
+                    ]
+                blk_v_buf = np.zeros((1, 1, n_pos, hdr.idx_hd), dtype=np.float32)
+                stride = row.pool_stride
+                for blk in range(row.n_pool):
+                    end_row = (blk + 1) * stride - 1
+                    blk_v_buf[0, 0, end_row, :] = layer.indexer.pooled_keys[blk]
+                idx_pair = (
+                    _cast_checked_mx(raw_k_buf, dtype),
+                    _cast_checked_mx(blk_v_buf, dtype),
+                )
+            staged_qsa.append((lid, k_mx, v_mx, idx_pair))
+
+        elif row.layer_type == MHSP_LAYER_TYPE_GDN:
+            if not isinstance(target, ArraysCache) or len(target.cache) < 2:
+                raise MongrelKVCompatibilityError(
+                    f"MHSP GDN layer {lid} requires ArraysCache(size>=2), got {type(target).__name__}"
+                )
+            if not target.empty():
+                raise MongrelKVCompatibilityError(
+                    f"MHSP GDN layer {lid} target ArraysCache must be empty before hydration"
+                )
+            if model_layers is not None:
+                lin = getattr(model_layers[lid], "linear_attn", None)
+                if lin is None:
+                    raise MongrelKVCompatibilityError(
+                        f"Model layer {lid} is not a GatedDeltaNet linear_attention layer"
+                    )
+                if (
+                    int(lin.n_k) != hdr.gdn_nk
+                    or int(lin.n_v) != hdr.gdn_nv
+                    or int(lin.dk) != hdr.gdn_dk
+                    or int(lin.dv) != hdr.gdn_dv
+                    or int(lin.conv_kernel_size) != hdr.gdn_dconv
+                ):
+                    raise MongrelKVCompatibilityError(
+                        f"MHSP GDN layer {lid} geometry mismatches model"
+                    )
+            if (
+                layer.gdn is None
+                or layer.gdn.conv_state is None
+                or layer.gdn.state is None
+            ):
+                raise MongrelKVCompatibilityError(
+                    f"MHSP GDN layer {lid} missing conv_state or recurrent state"
+                )
+            conv_mx = _cast_checked_mx(layer.gdn.conv_state[None, ...], dtype)
+            state_mx = mx.array(layer.gdn.state[None, ...], dtype=mx.float32)
+
+            ple_conv_mx = None
+            ple_tok_mx = None
+            if lid == hdr.ple_index and len(target.cache) >= 4:
+                ple_len = (hdr.ple_conv_k - 1) * hdr.ple_ngram
+                ple_dim = hdr.hc * hdr.hidden
+                ple_conv_mx = _cast_checked_mx(
+                    page.ple_conv.reshape(1, ple_len, ple_dim), dtype
+                )
+                hist_need = max(0, hdr.ple_ngram - 1)
+                if hist_need > 0:
+                    tail = page.tok_hist[-hist_need:].tolist()
+                    if len(tail) < hist_need:
+                        tail = [resolved_ple_eos] * (hist_need - len(tail)) + tail
+                    xored = [int(t) ^ int(resolved_ple_eos) for t in tail]
+                    ple_tok_mx = mx.array([xored], dtype=mx.int32)
+                ple_hydrated = True
+            staged_gdn.append((lid, conv_mx, state_mx, ple_conv_mx, ple_tok_mx))
+
+    if ple_cache_indices and not ple_hydrated:
+        raise MongrelKVCompatibilityError(
+            f"MHSP did not populate model PLE layer {hdr.ple_index}"
+        )
+
+    for lid, k_mx, v_mx, idx_pair in staged_qsa:
+        target = cache[lid]
+        if isinstance(target, CacheList):
+            target[0].update_and_fetch(k_mx, v_mx)
+            if idx_pair is not None:
+                target[1].update_and_fetch(idx_pair[0], idx_pair[1])
+        else:
+            target.update_and_fetch(k_mx, v_mx)
+    for lid, conv_mx, state_mx, ple_conv_mx, ple_tok_mx in staged_gdn:
+        target = cache[lid]
+        target[0] = conv_mx
+        target[1] = state_mx
+        if ple_conv_mx is not None:
+            target[2] = ple_conv_mx
+        if ple_tok_mx is not None:
+            target[3] = ple_tok_mx
+
+    return MongrelKVHydrationResult(
+        format=f"mhsp_v{page.envelope.version}",
+        n_tokens=n_pos,
+        pos_offset=0,
+        populated_layers=tuple(lid for lid, _, _, _ in staged_qsa),
+        recurrent_layers=tuple(lid for lid, _, _, _, _ in staged_gdn),
+        mtp_kv_present=mtp_kv_present,
+        last_h_nextn=mx.array(page.last_h_nextn, dtype=mx.float32),
+        extra_metadata={
+            "recurrent_quant": page.recurrent_quant.label,
+            "kv_type": "f16" if hdr.kv_type == Qwen4KvType.F16 else "q8_0",
+            "ple_index": hdr.ple_index,
+        },
+    )
+
+
+def _hydrate_chsp(
+    model: Optional[Any],
+    cache: List[Any],
+    page: CascadeStatePage,
+    *,
+    pos_offset: int,
+    dtype: mx.Dtype,
+) -> MongrelKVHydrationResult:
+    if pos_offset != 0:
+        raise MongrelKVCompatibilityError(
+            "CHSP hybrid-state pages are full prefix snapshots and require pos_offset == 0"
+        )
+    hdr = page.header
+    n_pos = page.envelope.n_pos
+    expected_entries = hdr.n_mamba + hdr.n_attn
+    if len(cache) != expected_entries:
+        raise MongrelKVCompatibilityError(
+            f"CHSP expects {expected_entries} cache entries ({hdr.n_mamba} Mamba + {hdr.n_attn} Attn), got {len(cache)}"
+        )
+
+    pattern_slots: List[str] = []
+    if hdr.layer_pattern:
+        try:
+            pat_str = hdr.layer_pattern.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise MongrelKVValidationError(
+                "CHSP layer_pattern must be valid ASCII"
+            ) from exc
+        for ch in pat_str:
+            if ch == "M":
+                pattern_slots.append("M")
+            elif ch in ("*", "A"):
+                pattern_slots.append("*")
+            elif ch in ("E", "-"):
+                continue
+            else:
+                raise MongrelKVValidationError(
+                    f"CHSP layer_pattern contains unsupported char {ch!r}"
+                )
+        if len(pattern_slots) != expected_entries:
+            raise MongrelKVCompatibilityError(
+                f"CHSP layer_pattern has {len(pattern_slots)} stateful layers != n_mamba+n_attn ({expected_entries})"
+            )
+
+    if model is not None:
+        args = getattr(model, "args", None)
+        if args is not None:
+            for attr, exp in (
+                ("mamba_num_heads", hdr.ssm_n_heads),
+                ("mamba_head_dim", hdr.ssm_head_dim),
+                ("ssm_state_size", hdr.ssm_state_size),
+                ("conv_kernel", hdr.ssm_conv_kernel),
+                ("n_groups", hdr.ssm_n_groups),
+                ("num_key_value_heads", hdr.n_kv_heads),
+            ):
+                val = getattr(args, attr, None)
+                if val is not None and int(val) != exp:
+                    raise MongrelKVCompatibilityError(
+                        f"CHSP {attr}={exp} mismatches model {val}"
+                    )
+            m_hd = getattr(args, "head_dim", None)
+            if m_hd is None and getattr(args, "num_attention_heads", None):
+                m_hd = int(args.hidden_size) // int(args.num_attention_heads)
+            if m_hd is not None and int(m_hd) != hdr.head_dim:
+                raise MongrelKVCompatibilityError(
+                    f"CHSP head_dim={hdr.head_dim} mismatches model {m_hd}"
+                )
+
+    mamba_idx = 0
+    attn_idx = 0
+    staged_mamba: List[Tuple[int, mx.array, mx.array]] = []
+    staged_attn: List[Tuple[int, mx.array, mx.array]] = []
+
+    for c_idx, target in enumerate(cache):
+        expected_slot = pattern_slots[c_idx] if pattern_slots else None
+        if isinstance(target, ArraysCache):
+            if expected_slot is not None and expected_slot != "M":
+                raise MongrelKVCompatibilityError(
+                    f"CHSP cache[{c_idx}] is ArraysCache but layer_pattern expects attention"
+                )
+            if len(target.cache) < 2:
+                raise MongrelKVCompatibilityError(
+                    f"CHSP cache[{c_idx}] ArraysCache requires size >= 2"
+                )
+            if not target.empty():
+                raise MongrelKVCompatibilityError(
+                    f"CHSP cache[{c_idx}] ArraysCache must be empty before hydration"
+                )
+            if mamba_idx >= hdr.n_mamba:
+                raise MongrelKVCompatibilityError(
+                    f"Model cache has more ArraysCache entries than CHSP n_mamba={hdr.n_mamba}"
+                )
+            mlayer = page.mamba_layers[mamba_idx]
+            conv_mx = _cast_checked_mx(mlayer.conv_state[None, ...], dtype)
+            ssm_mx = mx.array(mlayer.ssm_state[None, ...], dtype=mx.float32)
+            staged_mamba.append((c_idx, conv_mx, ssm_mx))
+            mamba_idx += 1
+        elif isinstance(target, KVCache) and not isinstance(target, RotatingKVCache):
+            if expected_slot is not None and expected_slot != "*":
+                raise MongrelKVCompatibilityError(
+                    f"CHSP cache[{c_idx}] is KVCache but layer_pattern expects Mamba"
+                )
+            if not target.empty():
+                raise MongrelKVCompatibilityError(
+                    f"CHSP cache[{c_idx}] KVCache must be empty before hydration"
+                )
+            if attn_idx >= hdr.n_attn:
+                raise MongrelKVCompatibilityError(
+                    f"Model cache has more KVCache entries than CHSP n_attn={hdr.n_attn}"
+                )
+            alayer = page.attn_layers[attn_idx]
+            k_f32 = decode_hybrid_kv_tensor(
+                alayer.k_bytes, hdr.kv_type, (n_pos, hdr.n_kv_heads, hdr.head_dim)
+            )
+            v_f32 = decode_hybrid_kv_tensor(
+                alayer.v_bytes, hdr.kv_type, (n_pos, hdr.n_kv_heads, hdr.head_dim)
+            )
+            k_mx = _cast_checked_mx(np.transpose(k_f32, (1, 0, 2))[None, ...], dtype)
+            v_mx = _cast_checked_mx(np.transpose(v_f32, (1, 0, 2))[None, ...], dtype)
+            staged_attn.append((c_idx, k_mx, v_mx))
+            attn_idx += 1
+        else:
+            raise MongrelKVCompatibilityError(
+                f"CHSP cache[{c_idx}] unsupported cache type {type(target).__name__}"
+            )
+
+    if mamba_idx != hdr.n_mamba or attn_idx != hdr.n_attn:
+        raise MongrelKVCompatibilityError(
+            f"CHSP slot count mismatch: hydrated ({mamba_idx} Mamba, {attn_idx} Attn), "
+            f"expected ({hdr.n_mamba}, {hdr.n_attn})"
+        )
+
+    for c_idx, conv_mx, ssm_mx in staged_mamba:
+        cache[c_idx][0] = conv_mx
+        cache[c_idx][1] = ssm_mx
+    for c_idx, k_mx, v_mx in staged_attn:
+        cache[c_idx].update_and_fetch(k_mx, v_mx)
+
+    return MongrelKVHydrationResult(
+        format=f"chsp_v{page.envelope.version}",
+        n_tokens=n_pos,
+        pos_offset=0,
+        populated_layers=tuple(c_idx for c_idx, _, _ in staged_attn),
+        recurrent_layers=tuple(c_idx for c_idx, _, _ in staged_mamba),
+        last_hidden=mx.array(page.last_hidden, dtype=mx.float32),
+        extra_metadata={
+            "recurrent_quant": page.recurrent_quant.label,
+            "kv_type": "f16" if hdr.kv_type == CascadeKvType.F16 else "q8_0",
+            "position_contract": hdr.position_contract.decode(
+                "utf-8", errors="replace"
+            ),
+        },
+    )
+
+
+def hydrate_prompt_cache(
+    model: Optional[Any],
+    cache: List[Any],
+    page: Union[ParsedPage, LoadedMongrelKVPage],
+    *,
+    pos_offset: int = 0,
+    dtype: Optional[mx.Dtype] = None,
+    rope_dim: Optional[int] = None,
+    rope_base: Optional[float] = None,
+    rope_type: Optional[str] = None,
+    ple_eos_token_id: Optional[int] = None,
+    allow_partial_layer_type_mismatch: bool = False,
+) -> MongrelKVHydrationResult:
+    """Hydrate a validated `.mkkv`, `MHSP`, or `CHSP` page into native stock mlx_lm caches."""
+    resolved_dtype = _infer_model_dtype(model) if dtype is None else dtype
+    inner = page.page if isinstance(page, LoadedMongrelKVPage) else page
+    if isinstance(inner, MongrelKVPage):
+        return _hydrate_mkkv(
+            model,
+            cache,
+            inner,
+            pos_offset=pos_offset,
+            dtype=resolved_dtype,
+            rope_dim=rope_dim,
+            rope_base=rope_base,
+            rope_type=rope_type,
+            allow_partial_layer_type_mismatch=allow_partial_layer_type_mismatch,
+        )
+    if isinstance(inner, Qwen4StatePage):
+        return _hydrate_mhsp(
+            model,
+            cache,
+            inner,
+            pos_offset=pos_offset,
+            dtype=resolved_dtype,
+            ple_eos_token_id=ple_eos_token_id,
+        )
+    if isinstance(inner, CascadeStatePage):
+        return _hydrate_chsp(
+            model,
+            cache,
+            inner,
+            pos_offset=pos_offset,
+            dtype=resolved_dtype,
+        )
+    raise MongrelKVValidationError(f"Unsupported page type {type(inner).__name__}")
+
+
+def prepare_and_hydrate_prompt_cache(
+    model: Any,
+    prompt_tokens: Sequence[int],
+    page: Union[ParsedPage, LoadedMongrelKVPage],
+    *,
+    pos_offset: int = 0,
+    max_kv_size: Optional[int] = None,
+    input_embeddings: Optional[mx.array] = None,
+    prefill_step_size: int = 2048,
+    dtype: Optional[mx.Dtype] = None,
+    rope_dim: Optional[int] = None,
+    rope_base: Optional[float] = None,
+    rope_type: Optional[str] = None,
+    ple_eos_token_id: Optional[int] = None,
+) -> Tuple[List[Any], List[int], MongrelKVHydrationResult]:
+    """Allocate a fresh cache, optionally prefill `prompt_tokens[:pos_offset]`, and hydrate."""
+    if (
+        isinstance(pos_offset, bool)
+        or not isinstance(pos_offset, int)
+        or pos_offset < 0
+    ):
+        raise MongrelKVValidationError(
+            f"pos_offset must be an integer >= 0, got {pos_offset!r}"
+        )
+    inner = page.page if isinstance(page, LoadedMongrelKVPage) else page
+    tokens = [int(t) for t in prompt_tokens]
+    if pos_offset > 0:
+        if not isinstance(inner, MongrelKVPage):
+            raise MongrelKVCompatibilityError(
+                "Non-zero pos_offset is only supported for global-only .mkkv pages"
+            )
+        if inner.has_local_layers:
+            raise MongrelKVCompatibilityError(
+                "Non-zero pos_offset is unsupported for MKKV scopes containing local SWA layers"
+            )
+        if input_embeddings is not None:
+            raise MongrelKVCompatibilityError(
+                "Non-zero pos_offset is not supported with multimodal input_embeddings"
+            )
+        if len(tokens) <= pos_offset:
+            raise MongrelKVValidationError(
+                f"Prompt token length ({len(tokens)}) must exceed pos_offset ({pos_offset}) "
+                "to leave at least 1 continuation token"
+            )
+
+    cache = make_prompt_cache(model, max_kv_size=max_kv_size)
+    if pos_offset > 0:
+        step = max(1, int(prefill_step_size))
+        prefix = tokens[:pos_offset]
+        y = mx.array(prefix, dtype=mx.int32)
+        for start in range(0, len(prefix), step):
+            chunk = y[start : start + step]
+            model(chunk[None], cache=cache)
+            mx.eval([c.state for c in cache])
+        continuation = tokens[pos_offset:]
+    else:
+        continuation = tokens
+
+    hydration = hydrate_prompt_cache(
+        model,
+        cache,
+        page,
+        pos_offset=pos_offset,
+        dtype=dtype,
+        rope_dim=rope_dim,
+        rope_base=rope_base,
+        rope_type=rope_type,
+        ple_eos_token_id=ple_eos_token_id,
+    )
+    return cache, continuation, hydration

@@ -1,0 +1,1615 @@
+/*
+ * test_mongrelkv_c.c — C11 + ASan/UBSan test & conformance suite for mongrelkv.h
+ *
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ */
+
+#define _XOPEN_SOURCE 700
+
+#define MONGRELKV_IMPLEMENTATION
+#include "../mongrelkv.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int g_tests_run = 0;
+static int g_tests_failed = 0;
+
+#define MK_ASSERT(cond) do {                                                 \
+    if (!(cond)) {                                                           \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+        g_tests_failed++;                                                    \
+        return;                                                              \
+    }                                                                        \
+} while (0)
+
+#define MK_ASSERT_EQ_U32(a, b) do {                                          \
+    uint32_t _a = (a), _b = (b);                                             \
+    if (_a != _b) {                                                          \
+        fprintf(stderr, "FAIL %s:%d: 0x%08x != 0x%08x (%s vs %s)\n",         \
+                __FILE__, __LINE__, _a, _b, #a, #b);                         \
+        g_tests_failed++;                                                    \
+        return;                                                              \
+    }                                                                        \
+} while (0)
+
+#define MK_ASSERT_STATUS(actual, expected) do {                              \
+    mk_status_t _a = (actual), _e = (expected);                              \
+    if (_a != _e) {                                                          \
+        fprintf(stderr, "FAIL %s:%d: status %d (%s) != expected %d (%s)\n",  \
+                __FILE__, __LINE__, (int)_a, mk_status_str(_a),              \
+                (int)_e, mk_status_str(_e));                                 \
+        g_tests_failed++;                                                    \
+        return;                                                              \
+    }                                                                        \
+} while (0)
+
+#define RUN_TEST(fn) do {                                                    \
+    int _before = g_tests_failed;                                            \
+    g_tests_run++;                                                           \
+    fn();                                                                    \
+    if (g_tests_failed == _before) {                                         \
+        printf("  [PASS] %s\n", #fn);                                        \
+    } else {                                                                 \
+        printf("  [FAIL] %s\n", #fn);                                        \
+    }                                                                        \
+} while (0)
+
+/* Deterministic LCG helper for reproducible synthetic tensors. */
+static float mk_det_val(uint32_t *state, float scale) {
+    *state = (*state * 1664525u) + 1013904223u;
+    int32_t centered = (int32_t)((*state >> 8u) & 0xFFFFu) - 32768;
+    return ((float)centered / 32768.0f) * scale;
+}
+
+static void test_crypto_crc_sha_hmac_and_security(void) {
+    /* CRC32 standard check value ("123456789" -> 0xCBF43926). */
+    const uint8_t check_msg[] = "123456789";
+    uint32_t c1 = mk_crc32(check_msg, 9u);
+    uint32_t c2 = mk_crc32_update(mk_crc32(check_msg, 4u), check_msg + 4u, 5u);
+    MK_ASSERT_EQ_U32(c1, 0xCBF43926u);
+    MK_ASSERT_EQ_U32(c2, 0xCBF43926u);
+
+    /* SHA-256 NIST vectors: "" and "abc". */
+    uint8_t digest[32];
+    char hex[65];
+    mk_sha256((const uint8_t *)"", 0u, digest);
+    mk_hex_encode(digest, 32u, hex);
+    MK_ASSERT(strcmp(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+
+    mk_sha256((const uint8_t *)"abc", 3u, digest);
+    mk_hex_encode(digest, 32u, hex);
+    MK_ASSERT(strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+
+    /* Streaming SHA-256 across 64-byte boundary. */
+    {
+        uint8_t big[197];
+        uint8_t d_one[32], d_stream[32];
+        mk_sha256_ctx_t ctx;
+        size_t i;
+        for (i = 0u; i < sizeof(big); ++i) {
+            big[i] = (uint8_t)(i * 37u + 13u);
+        }
+        mk_sha256(big, sizeof(big), d_one);
+        mk_sha256_init(&ctx);
+        mk_sha256_update(&ctx, big, 17u);
+        mk_sha256_update(&ctx, big + 17u, 64u);
+        mk_sha256_update(&ctx, big + 81u, sizeof(big) - 81u);
+        mk_sha256_final(&ctx, d_stream);
+        MK_ASSERT(mk_ct_eq(d_one, d_stream, 32u) == 1);
+    }
+
+    /* RFC 4231 Test Case 2: key="Jefe", data="what do ya want for nothing?" */
+    {
+        const uint8_t key[] = "Jefe";
+        const uint8_t msg[] = "what do ya want for nothing?";
+        const char *expected = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+        uint8_t mac[32];
+        MK_ASSERT_STATUS(mk_hmac_sha256(key, 4u, msg, 28u, mac), MK_OK);
+        mk_hex_encode(mac, 32u, hex);
+        MK_ASSERT(strcmp(hex, expected) == 0);
+        MK_ASSERT_STATUS(mk_hmac_sha256_verify_hex(key, 4u, msg, 28u, expected), MK_OK);
+        /* Case-insensitive hex verification works; tampered nibble fails closed. */
+        MK_ASSERT_STATUS(
+            mk_hmac_sha256_verify_hex(key, 4u, msg, 28u,
+                "5BDCC146BF60754E6A042426089575C75A003F089D2739839DEC58B964EC3843"),
+            MK_OK);
+        MK_ASSERT_STATUS(
+            mk_hmac_sha256_verify_hex(key, 4u, msg, 28u,
+                "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3842"),
+            MK_ERR_HMAC_MISMATCH);
+        /* Empty key fails closed. */
+        MK_ASSERT_STATUS(mk_hmac_sha256(key, 0u, msg, 28u, mac), MK_ERR_INVALID_ARG);
+    }
+
+    /* RFC 4231 Test Case 6 (> 64-byte key hashed before padding). */
+    {
+        uint8_t long_key[131];
+        const uint8_t msg[] = "Test Using Larger Than Block-Size Key - Hash Key First";
+        const char *expected = "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54";
+        memset(long_key, 0xAA, sizeof(long_key));
+        MK_ASSERT_STATUS(
+            mk_hmac_sha256_verify_hex(long_key, sizeof(long_key), msg, sizeof(msg) - 1u, expected),
+            MK_OK);
+    }
+
+    /* Combined page checksum: sha256(raw || 0x01 || page) when page != NULL,
+     * sha256(raw || 0x00) when page == NULL, and fail closed on (page == NULL && page_len > 0). */
+    {
+        const uint8_t raw[] = "hello";
+        const uint8_t page[] = "world";
+        const uint8_t joined_present[] = {'h','e','l','l','o', 0x01, 'w','o','r','l','d'};
+        const uint8_t joined_empty[]   = {'h','e','l','l','o', 0x01};
+        const uint8_t joined_absent[]  = {'h','e','l','l','o', 0x00};
+        uint8_t d1[32], d2[32];
+        MK_ASSERT_STATUS(mk_combined_page_checksum(raw, 5u, page, 5u, d1), MK_OK);
+        mk_sha256(joined_present, sizeof(joined_present), d2);
+        MK_ASSERT(mk_ct_eq(d1, d2, 32u) == 1);
+
+        MK_ASSERT_STATUS(mk_combined_page_checksum(raw, 5u, page, 0u, d1), MK_OK);
+        mk_sha256(joined_empty, sizeof(joined_empty), d2);
+        MK_ASSERT(mk_ct_eq(d1, d2, 32u) == 1);
+
+        MK_ASSERT_STATUS(mk_combined_page_checksum(raw, 5u, NULL, 0u, d1), MK_OK);
+        mk_sha256(joined_absent, sizeof(joined_absent), d2);
+        MK_ASSERT(mk_ct_eq(d1, d2, 32u) == 1);
+
+        MK_ASSERT_STATUS(mk_combined_page_checksum(raw, 5u, NULL, 5u, d1), MK_ERR_INVALID_ARG);
+        MK_ASSERT_STATUS(mk_combined_page_checksum(NULL, 5u, NULL, 0u, d1), MK_ERR_INVALID_ARG);
+    }
+
+    /* mk_verify_page_security positive & fail-closed negative checks. */
+    {
+        const uint8_t payload[] = "mongrelkv-security-payload";
+        uint8_t d[32];
+        char sha_hex[65];
+        char sys_hex[65];
+        char fp_hex[65];
+        mk_security_expectations_t exp;
+        mk_sha256(payload, sizeof(payload) - 1u, d);
+        mk_hex_encode(d, 32u, sha_hex);
+        mk_sha256((const uint8_t *)"system prompt", 13u, d);
+        mk_hex_encode(d, 32u, sys_hex);
+        mk_sha256((const uint8_t *)"vo-basis-v1", 11u, d);
+        mk_hex_encode(d, 32u, fp_hex);
+
+        memset(&exp, 0, sizeof(exp));
+        exp.check_crc32 = 1;
+        exp.expected_crc32 = mk_crc32(payload, sizeof(payload) - 1u);
+        exp.expected_sha256_hex = sha_hex;
+        exp.expected_system_prompt_sha256 = sys_hex;
+        exp.observed_system_prompt_sha256 = sys_hex;
+        exp.expected_base_fingerprint_hex = fp_hex;
+        exp.observed_base_fingerprint_hex = fp_hex;
+        MK_ASSERT_STATUS(mk_verify_page_security(payload, sizeof(payload) - 1u, &exp), MK_OK);
+
+        exp.expected_crc32 ^= 1u;
+        MK_ASSERT_STATUS(mk_verify_page_security(payload, sizeof(payload) - 1u, &exp), MK_ERR_CRC_MISMATCH);
+        exp.expected_crc32 ^= 1u;
+
+        exp.observed_system_prompt_sha256 = NULL;
+        MK_ASSERT_STATUS(mk_verify_page_security(payload, sizeof(payload) - 1u, &exp), MK_ERR_SECURITY);
+        exp.observed_system_prompt_sha256 = sys_hex;
+
+        exp.observed_base_fingerprint_hex = sha_hex;
+        MK_ASSERT_STATUS(mk_verify_page_security(payload, sizeof(payload) - 1u, &exp), MK_ERR_SECURITY);
+    }
+}
+
+static void test_fp16_bf16_and_nan_inf_rejection(void) {
+    float v = 0.0f;
+    uint16_t bits = 0u;
+
+    /* Smallest positive FP16 subnormal 0x0001 == 2^-24. */
+    MK_ASSERT_STATUS(mk_f16_to_f32_finite(0x0001u, &v), MK_OK);
+    MK_ASSERT(fabsf(v - ldexpf(1.0f, -24)) == 0.0f);
+    MK_ASSERT_STATUS(mk_f32_to_f16_finite(v, &bits), MK_OK);
+    MK_ASSERT(bits == 0x0001u);
+
+    /* FP16 1.0 == 0x3C00, -2.5 == 0xC100. */
+    MK_ASSERT_STATUS(mk_f32_to_f16_finite(1.0f, &bits), MK_OK);
+    MK_ASSERT(bits == 0x3C00u);
+    MK_ASSERT_STATUS(mk_f32_to_f16_finite(-2.5f, &bits), MK_OK);
+    MK_ASSERT(bits == 0xC100u);
+
+    /* Reject FP16 Inf/NaN and overflow. */
+    MK_ASSERT_STATUS(mk_f16_to_f32_finite(0x7C00u, &v), MK_ERR_NON_FINITE);
+    MK_ASSERT_STATUS(mk_f16_to_f32_finite(0xFC00u, &v), MK_ERR_NON_FINITE);
+    MK_ASSERT_STATUS(mk_f16_to_f32_finite(0x7E00u, &v), MK_ERR_NON_FINITE);
+    MK_ASSERT_STATUS(mk_f32_to_f16_finite(70000.0f, &bits), MK_ERR_NON_FINITE);
+    MK_ASSERT_STATUS(mk_f32_to_f16_finite((float)NAN, &bits), MK_ERR_NON_FINITE);
+    MK_ASSERT_STATUS(mk_f32_to_f16_finite((float)INFINITY, &bits), MK_ERR_NON_FINITE);
+
+    /* BF16 exact roundtrip & NaN/Inf rejection. */
+    MK_ASSERT_STATUS(mk_f32_to_bf16_finite(1.5f, &bits), MK_OK);
+    MK_ASSERT(bits == 0x3FC0u);
+    MK_ASSERT_STATUS(mk_bf16_to_f32_finite(0x3FC0u, &v), MK_OK);
+    MK_ASSERT(v == 1.5f);
+    MK_ASSERT_STATUS(mk_bf16_to_f32_finite(0x7F80u, &v), MK_ERR_NON_FINITE);
+    MK_ASSERT_STATUS(mk_bf16_to_f32_finite(0xFF80u, &v), MK_ERR_NON_FINITE);
+    MK_ASSERT_STATUS(mk_bf16_to_f32_finite(0x7FC0u, &v), MK_ERR_NON_FINITE);
+    MK_ASSERT_STATUS(mk_f32_to_bf16_finite((float)NAN, &bits), MK_ERR_NON_FINITE);
+}
+
+static void test_mkkv_v1_and_v2_roundtrip_and_signed_int4_nibbles(void) {
+    /* 1. Exact two's-complement int4 [-8, 7] nibble packing (low=even, high=odd). */
+    {
+        float vals[32];
+        uint8_t *qdata = NULL, *qscales = NULL;
+        size_t qd_len = 0u, qs_len = 0u;
+        float out[32];
+        size_t i;
+        for (i = 0u; i < 32u; ++i) {
+            int q = (int)(i % 16u) - 8; /* covers -8 .. +7 */
+            vals[i] = (float)q;
+        }
+        /* Override max to 7.0 so scale == 1.0 (amax/7 == 8/7 otherwise); test exact [-7..7] + -8! */
+        vals[0] = -8.0f;
+        /* Direct hand-crafted scale=1.0 (0x3C00), nibbles [-8, +7, -1, +0, ...] */
+        {
+            uint8_t raw_packed[16];
+            uint8_t raw_scale[2] = {0x00u, 0x3Cu}; /* 1.0 in FP16 LE */
+            memset(raw_packed, 0, sizeof(raw_packed));
+            /* byte 0: lo = -8 (0x8), hi = +7 (0x7) -> 0x78 */
+            raw_packed[0] = 0x78u;
+            /* byte 1: lo = -1 (0xF), hi = -2 (0xE) -> 0xEF */
+            raw_packed[1] = 0xEFu;
+            MK_ASSERT_STATUS(
+                mk_mkkv_dequantize_tensor(raw_packed, 16u, raw_scale, 2u,
+                                          MK_MKKV_QUANT_INT4_G32, 32u, out),
+                MK_OK);
+            MK_ASSERT(out[0] == -8.0f);
+            MK_ASSERT(out[1] == 7.0f);
+            MK_ASSERT(out[2] == -1.0f);
+            MK_ASSERT(out[3] == -2.0f);
+            MK_ASSERT(out[4] == 0.0f);
+        }
+        MK_ASSERT_STATUS(
+            mk_mkkv_quantize_tensor(vals, 32u, MK_MKKV_QUANT_INT4_G32,
+                                    &qdata, &qd_len, &qscales, &qs_len),
+            MK_OK);
+        MK_ASSERT(qd_len == 16u && qs_len == 2u);
+        MK_ASSERT_STATUS(
+            mk_mkkv_dequantize_tensor(qdata, qd_len, qscales, qs_len,
+                                      MK_MKKV_QUANT_INT4_G32, 32u, out),
+            MK_OK);
+        mk_free(qdata);
+        mk_free(qscales);
+    }
+
+    /* 2. Full Bolt E4B fa_5_11_17_23 roundtrip for v1 (bf16/int8_g32/int4_g32) & v2 (l23q8_restq4). */
+    {
+        const uint16_t lids[4] = {5u, 11u, 17u, 23u};
+        const uint32_t n_tokens = 3u;
+        const uint16_t n_kv_heads = 2u;
+        const uint16_t head_dim = 512u;
+        const size_t n_el = (size_t)n_tokens * (size_t)n_kv_heads * (size_t)head_dim;
+        float *k_arr[4];
+        float *v_arr[4];
+        mk_mkkv_layer_input_t inputs[4];
+        uint32_t rng = 12345u;
+        size_t i, j;
+
+        for (i = 0u; i < 4u; ++i) {
+            k_arr[i] = (float *)malloc(n_el * sizeof(float));
+            v_arr[i] = (float *)malloc(n_el * sizeof(float));
+            MK_ASSERT(k_arr[i] != NULL && v_arr[i] != NULL);
+            for (j = 0u; j < n_el; ++j) {
+                k_arr[i][j] = mk_det_val(&rng, 2.0f);
+                v_arr[i][j] = mk_det_val(&rng, 2.0f);
+            }
+            inputs[i].layer_id = lids[i];
+            inputs[i].head_dim = head_dim;
+            inputs[i].is_global = 1u;
+            inputs[i].quant = MK_MKKV_QUANT_BF16;
+            inputs[i].k_f32 = k_arr[i];
+            inputs[i].v_f32 = v_arr[i];
+        }
+
+        /* v1: bf16, int8_g32, int4_g32 */
+        {
+            const mk_mkkv_quant_t quants[3] = {
+                MK_MKKV_QUANT_BF16, MK_MKKV_QUANT_INT8_G32, MK_MKKV_QUANT_INT4_G32
+            };
+            const float tols[3] = {0.02f, 0.03f, 0.35f};
+            size_t qi;
+            for (qi = 0u; qi < 3u; ++qi) {
+                uint8_t *blob = NULL;
+                size_t blob_len = 0u;
+                mk_mkkv_page_t parsed;
+                float *dk = (float *)malloc(n_el * sizeof(float));
+                float *dv = (float *)malloc(n_el * sizeof(float));
+                MK_ASSERT(dk != NULL && dv != NULL);
+                for (i = 0u; i < 4u; ++i) {
+                    inputs[i].quant = quants[qi];
+                }
+                MK_ASSERT_STATUS(
+                    mk_mkkv_encode_v1(MK_SCOPE_FA_5_11_17_23, quants[qi],
+                                      n_tokens, n_kv_heads, inputs, 4u, 1, &blob, &blob_len),
+                    MK_OK);
+                MK_ASSERT(mk_detect_format(blob, blob_len) == MK_FORMAT_MKKV);
+                MK_ASSERT_STATUS(mk_mkkv_parse(blob, blob_len, 1, &parsed), MK_OK);
+                MK_ASSERT(parsed.version == MK_MKKV_VERSION_V1);
+                MK_ASSERT(parsed.is_mixed_v2 == 0u);
+                MK_ASSERT(parsed.n_layers == 4u);
+                for (i = 0u; i < 4u; ++i) {
+                    MK_ASSERT_STATUS(mk_mkkv_dequantize_layer(&parsed, i, dk, dv, n_el), MK_OK);
+                    for (j = 0u; j < n_el; ++j) {
+                        MK_ASSERT(fabsf(dk[j] - k_arr[i][j]) <= tols[qi]);
+                        MK_ASSERT(fabsf(dv[j] - v_arr[i][j]) <= tols[qi]);
+                    }
+                }
+                mk_mkkv_page_free(&parsed);
+                mk_free(blob);
+                free(dk);
+                free(dv);
+            }
+        }
+
+        /* v2 mixed l23q8_restq4: layers 5,11,17 = int4_g32; layer 23 = int8_g32 */
+        {
+            uint8_t *blob = NULL;
+            size_t blob_len = 0u;
+            mk_mkkv_page_t parsed;
+            float *dk = (float *)malloc(n_el * sizeof(float));
+            float *dv = (float *)malloc(n_el * sizeof(float));
+            MK_ASSERT(dk != NULL && dv != NULL);
+            inputs[0].quant = MK_MKKV_QUANT_INT4_G32;
+            inputs[1].quant = MK_MKKV_QUANT_INT4_G32;
+            inputs[2].quant = MK_MKKV_QUANT_INT4_G32;
+            inputs[3].quant = MK_MKKV_QUANT_INT8_G32;
+            MK_ASSERT_STATUS(
+                mk_mkkv_encode_v2(MK_SCOPE_FA_5_11_17_23,
+                                  n_tokens, n_kv_heads, inputs, 4u, 1, &blob, &blob_len),
+                MK_OK);
+            MK_ASSERT_STATUS(mk_mkkv_parse(blob, blob_len, 1, &parsed), MK_OK);
+            MK_ASSERT(parsed.version == MK_MKKV_VERSION_V2);
+            MK_ASSERT(parsed.is_mixed_v2 == 1u);
+            MK_ASSERT(parsed.group_size == 0u);
+            MK_ASSERT(parsed.layers[0].quant == MK_MKKV_QUANT_INT4_G32);
+            MK_ASSERT(parsed.layers[3].quant == MK_MKKV_QUANT_INT8_G32);
+            MK_ASSERT_STATUS(mk_mkkv_dequantize_layer(&parsed, 3u, dk, dv, n_el), MK_OK);
+            for (j = 0u; j < n_el; ++j) {
+                MK_ASSERT(fabsf(dk[j] - k_arr[3][j]) <= 0.03f);
+            }
+            mk_mkkv_page_free(&parsed);
+            mk_free(blob);
+            free(dk);
+            free(dv);
+        }
+
+        for (i = 0u; i < 4u; ++i) {
+            free(k_arr[i]);
+            free(v_arr[i]);
+        }
+    }
+}
+
+static void test_mhsp_v1_v2_and_subnormal_tail_quant(void) {
+    /* 1. Recurrent Int8Group32 tail group (< 32), subnormal clamp (0x0001), zero canonicalization. */
+    {
+        float vals[37];
+        uint8_t *enc = NULL;
+        size_t enc_len = 0u;
+        float dec[37];
+        size_t i;
+        /* Group 0 (32 elements): weak values ~ 2^-20 -> raw_scale = 2^-20/127 < 2^-24 -> clamps to 0x0001! */
+        for (i = 0u; i < 32u; ++i) {
+            vals[i] = (i == 0u) ? ldexpf(1.0f, -20) : 0.0f;
+        }
+        /* Group 1 (5 tail elements): all < 2^-25 -> canonical zero block (scale=0, q=0). */
+        for (i = 32u; i < 37u; ++i) {
+            vals[i] = ldexpf(1.0f, -27);
+        }
+        MK_ASSERT_STATUS(
+            mk_hybrid_recurrent_encode(vals, 37u, MK_RECURRENT_INT8_G32, &enc, &enc_len),
+            MK_OK);
+        /* 2 groups: (2 + 32) + (2 + 5) = 41 bytes */
+        MK_ASSERT(enc_len == 41u);
+        MK_ASSERT(enc[0] == 0x01u && enc[1] == 0x00u); /* 0x0001 subnormal clamp */
+        MK_ASSERT(enc[34] == 0x00u && enc[35] == 0x00u); /* canonical zero tail block */
+        MK_ASSERT_STATUS(
+            mk_hybrid_recurrent_decode(enc, enc_len, 37u, MK_RECURRENT_INT8_G32, dec),
+            MK_OK);
+        MK_ASSERT(dec[0] > 0.0f && fabsf(dec[0] - ldexpf(1.0f, -20)) < ldexpf(1.0f, -23));
+        for (i = 32u; i < 37u; ++i) {
+            MK_ASSERT(dec[i] == 0.0f);
+        }
+
+        /* Adversarial Int8Group32 corruptions must fail closed: */
+        /* (a) negative scale */
+        enc[1] = 0x80u;
+        MK_ASSERT_STATUS(
+            mk_hybrid_recurrent_decode(enc, enc_len, 37u, MK_RECURRENT_INT8_G32, dec),
+            MK_ERR_BAD_QUANT);
+        enc[1] = 0x00u;
+        /* (b) q == -128 (0x80) */
+        enc[2] = 0x80u;
+        MK_ASSERT_STATUS(
+            mk_hybrid_recurrent_decode(enc, enc_len, 37u, MK_RECURRENT_INT8_G32, dec),
+            MK_ERR_BAD_QUANT);
+        enc[2] = 0x10u;
+        /* (c) scale == 0 with non-zero q */
+        enc[36] = 0x01u;
+        MK_ASSERT_STATUS(
+            mk_hybrid_recurrent_decode(enc, enc_len, 37u, MK_RECURRENT_INT8_G32, dec),
+            MK_ERR_BAD_QUANT);
+        mk_free(enc);
+    }
+
+    /* 2. Full MHSP v1 (FP32) & v2 (Int8Group32, BF16) roundtrip with QSA + GDN + PLE + MTP. */
+    {
+        mk_mhsp_page_t page;
+        mk_mhsp_layer_t layers[3];
+        uint8_t k_f16[4u * 2u * 64u * 2u];
+        uint8_t v_f16[4u * 2u * 64u * 2u];
+        float idx_ring[64u * 8u];
+        float idx_pool[1u * 8u];
+        float gdn_conv[2u * (2u * 2u * 4u + 2u * 8u)];
+        float gdn_state[2u * 8u * 4u];
+        float ple_conv[2u * 2u * 2u * 16u];
+        int32_t tok_hist[4] = {10, 20, 30, 40};
+        float nextn[2u * 16u];
+        uint32_t rng = 999u;
+        size_t i;
+
+        memset(&page, 0, sizeof(page));
+        memset(layers, 0, sizeof(layers));
+        memcpy(page.envelope.magic, "MHSP", 4u);
+        page.envelope.n_pos = 4u;
+        page.envelope.tmax = 64u;
+        memset(page.envelope.model_fingerprint, 0x11, 32u);
+        memset(page.envelope.tokenizer_fingerprint, 0x22, 32u);
+        memset(page.envelope.adapter_fingerprint, 0x33, 32u);
+        memset(page.envelope.prefix_token_sha256, 0x44, 32u);
+
+        page.header.hidden = 16u;
+        page.header.n_layers = 2u;
+        page.header.n_qsa = 1u;
+        page.header.n_gdn = 1u;
+        page.header.n_kv_heads = 2u;
+        page.header.head_dim = 64u;
+        page.header.idx_hd = 8u;
+        page.header.idx_kpool = 4u;
+        page.header.ple_index = 0u;
+        page.header.hc = 2u;
+        page.header.gdn_nk = 2u;
+        page.header.gdn_nv = 2u;
+        page.header.gdn_dk = 4u;
+        page.header.gdn_dv = 8u; /* non-square DK != DV verifying [NV, DV, DK] */
+        page.header.gdn_dconv = 3u;
+        page.header.ple_conv_k = 3u;
+        page.header.ple_ngram = 2u;
+        page.header.vocab = 1024u;
+        page.header.kv_type = MK_HYBRID_KV_F16;
+        page.header.has_mtp = 1u;
+        page.header.enable_thinking = 0u;
+        page.header.reserved = 0u;
+
+        for (i = 0u; i < sizeof(k_f16) / 2u; ++i) {
+            uint16_t b = 0u;
+            MK_ASSERT_STATUS(mk_f32_to_f16_finite(mk_det_val(&rng, 1.0f), &b), MK_OK);
+            k_f16[i * 2u] = (uint8_t)(b & 0xFFu);
+            k_f16[i * 2u + 1u] = (uint8_t)(b >> 8u);
+            MK_ASSERT_STATUS(mk_f32_to_f16_finite(mk_det_val(&rng, 1.0f), &b), MK_OK);
+            v_f16[i * 2u] = (uint8_t)(b & 0xFFu);
+            v_f16[i * 2u + 1u] = (uint8_t)(b >> 8u);
+        }
+        for (i = 0u; i < 64u * 8u; ++i) idx_ring[i] = mk_det_val(&rng, 1.0f);
+        for (i = 0u; i < 8u; ++i) idx_pool[i] = mk_det_val(&rng, 1.0f);
+        for (i = 0u; i < sizeof(gdn_conv) / sizeof(float); ++i) gdn_conv[i] = mk_det_val(&rng, 1.0f);
+        for (i = 0u; i < sizeof(gdn_state) / sizeof(float); ++i) gdn_state[i] = mk_det_val(&rng, 2.0f);
+        for (i = 0u; i < sizeof(ple_conv) / sizeof(float); ++i) ple_conv[i] = mk_det_val(&rng, 1.0f);
+        for (i = 0u; i < sizeof(nextn) / sizeof(float); ++i) nextn[i] = mk_det_val(&rng, 1.0f);
+
+        /* Row 0: QSA layer 0 */
+        layers[0].row.layer_id = 0u;
+        layers[0].row.layer_type = MK_MHSP_LAYER_TYPE_QSA;
+        layers[0].row.presence = MK_MHSP_PRESENCE_KV | MK_MHSP_PRESENCE_INDEXER;
+        layers[0].row.pool_stride = 4u;
+        layers[0].row.n_pool = 1u;
+        layers[0].k_bytes = k_f16;
+        layers[0].v_bytes = v_f16;
+        layers[0].kv_bytes_len = sizeof(k_f16);
+        layers[0].indexer_ring = idx_ring;
+        layers[0].indexer_ring_len = 64u * 8u;
+        layers[0].indexer_pooled_keys = idx_pool;
+        layers[0].indexer_pooled_len = 8u;
+
+        /* Row 1: GDN layer 1 */
+        layers[1].row.layer_id = 1u;
+        layers[1].row.layer_type = MK_MHSP_LAYER_TYPE_GDN;
+        layers[1].row.presence = MK_MHSP_PRESENCE_CONV | MK_MHSP_PRESENCE_GDN;
+        layers[1].row.pool_stride = 4u;
+        layers[1].row.n_pool = 1u;
+        layers[1].gdn_conv_state = gdn_conv;
+        layers[1].gdn_conv_len = sizeof(gdn_conv) / sizeof(float);
+        layers[1].gdn_state = gdn_state;
+        layers[1].gdn_state_len = sizeof(gdn_state) / sizeof(float);
+
+        /* Row 2: MTP layer (layer_id == n_layers == 2) */
+        layers[2].row.layer_id = 2u;
+        layers[2].row.layer_type = MK_MHSP_LAYER_TYPE_MTP;
+        layers[2].row.presence = MK_MHSP_PRESENCE_KV;
+        layers[2].row.pool_stride = 4u;
+        layers[2].row.n_pool = 1u;
+        layers[2].k_bytes = k_f16;
+        layers[2].v_bytes = v_f16;
+        layers[2].kv_bytes_len = sizeof(k_f16);
+
+        page.layers = layers;
+        page.n_layer_rows = 3u;
+        page.ple_conv = ple_conv;
+        page.ple_conv_len = sizeof(ple_conv) / sizeof(float);
+        page.tok_hist = tok_hist;
+        page.tok_hist_len = 4u;
+        page.last_h_nextn = nextn;
+        page.last_h_nextn_len = sizeof(nextn) / sizeof(float);
+
+        {
+            const mk_hybrid_recurrent_quant_t qs[3] = {
+                MK_RECURRENT_FP32, MK_RECURRENT_INT8_G32, MK_RECURRENT_BF16
+            };
+            size_t qi;
+            size_t len_v1 = 0u, len_v2 = 0u;
+            for (qi = 0u; qi < 3u; ++qi) {
+                uint8_t *bytes = NULL;
+                size_t blen = 0u;
+                mk_mhsp_page_t dec;
+                MK_ASSERT_STATUS(mk_mhsp_encode(&page, qs[qi], &bytes, &blen), MK_OK);
+                if (qi == 0u) len_v1 = blen;
+                if (qi == 1u) len_v2 = blen;
+                MK_ASSERT(mk_detect_format(bytes, blen) == MK_FORMAT_MHSP);
+                MK_ASSERT_STATUS(mk_mhsp_decode(bytes, blen, &dec), MK_OK);
+                MK_ASSERT(dec.envelope.recurrent_quant == qs[qi]);
+                MK_ASSERT(dec.n_layer_rows == 3u);
+                MK_ASSERT(memcmp(dec.layers[0].k_bytes, k_f16, sizeof(k_f16)) == 0);
+                MK_ASSERT(memcmp(dec.ple_conv, ple_conv, sizeof(ple_conv)) == 0);
+                MK_ASSERT(memcmp(dec.tok_hist, tok_hist, sizeof(tok_hist)) == 0);
+                MK_ASSERT(memcmp(dec.last_h_nextn, nextn, sizeof(nextn)) == 0);
+                for (i = 0u; i < dec.layers[1].gdn_state_len; ++i) {
+                    float tol = (qs[qi] == MK_RECURRENT_FP32) ? 0.0f : 0.025f;
+                    MK_ASSERT(fabsf(dec.layers[1].gdn_state[i] - gdn_state[i]) <= tol);
+                }
+                /* Envelope fingerprint verification */
+                MK_ASSERT_STATUS(
+                    mk_hybrid_envelope_verify_fingerprints(
+                        &dec.envelope, page.envelope.model_fingerprint,
+                        page.envelope.tokenizer_fingerprint, page.envelope.adapter_fingerprint),
+                    MK_OK);
+                MK_ASSERT_STATUS(
+                    mk_hybrid_envelope_verify_fingerprints(
+                        &dec.envelope, page.envelope.tokenizer_fingerprint,
+                        page.envelope.tokenizer_fingerprint, NULL),
+                    MK_ERR_DIGEST_MISMATCH);
+                mk_mhsp_page_free(&dec);
+                mk_free(bytes);
+            }
+            MK_ASSERT(len_v2 < len_v1);
+        }
+    }
+}
+
+static void test_chsp_v1_v2_roundtrip_and_pure_nope(void) {
+    mk_chsp_page_t page;
+    mk_chsp_mamba_layer_t mamba[2];
+    mk_chsp_attn_layer_t attn[1];
+    float conv0[2u * (8u + 2u * 1u * 4u)];
+    float conv1[2u * (8u + 2u * 1u * 4u)];
+    float ssm0[2u * 4u * 4u];
+    float ssm1[2u * 4u * 4u];
+    /* Q8_0: head_dim=64 -> 2 blocks/head * 34 bytes = 68 B/head; 4 pos * 2 heads = 544 B */
+    uint8_t k_q8[4u * 2u * 68u];
+    uint8_t v_q8[4u * 2u * 68u];
+    float last_h[16];
+    uint8_t contract[] = "engine_post_rope";
+    uint8_t pattern[] = "MMA";
+    uint32_t rng = 777u;
+    size_t i;
+
+    memset(&page, 0, sizeof(page));
+    memset(mamba, 0, sizeof(mamba));
+    memset(attn, 0, sizeof(attn));
+    memcpy(page.envelope.magic, "CHSP", 4u);
+    page.envelope.n_pos = 4u;
+    page.envelope.tmax = 128u;
+    memset(page.envelope.model_fingerprint, 0xA1, 32u);
+    memset(page.envelope.tokenizer_fingerprint, 0xB2, 32u);
+    memset(page.envelope.adapter_fingerprint, 0xC3, 32u);
+    memset(page.envelope.prefix_token_sha256, 0xD4, 32u);
+
+    page.header.hidden = 16u;
+    page.header.n_mamba = 2u;
+    page.header.n_attn = 1u;
+    page.header.n_heads = 4u;
+    page.header.n_kv_heads = 2u;
+    page.header.head_dim = 64u;
+    page.header.rope_dim = 0u; /* Pure NoPE (Cascade 3)! */
+    page.header.ssm_conv_kernel = 3u;
+    page.header.ssm_inner_size = 8u;
+    page.header.ssm_n_groups = 1u;
+    page.header.ssm_state_size = 4u;
+    page.header.ssm_n_heads = 2u;
+    page.header.ssm_head_dim = 4u;
+    page.header.kv_type = MK_HYBRID_KV_Q8_0;
+    page.header.last_hidden_valid = 1u;
+    page.header.position_contract = contract;
+    page.header.position_contract_len = (uint16_t)(sizeof(contract) - 1u);
+    page.header.layer_pattern = pattern;
+    page.header.layer_pattern_len = (uint16_t)(sizeof(pattern) - 1u);
+
+    for (i = 0u; i < sizeof(conv0) / sizeof(float); ++i) {
+        conv0[i] = mk_det_val(&rng, 1.0f);
+        conv1[i] = mk_det_val(&rng, 1.0f);
+    }
+    for (i = 0u; i < sizeof(ssm0) / sizeof(float); ++i) {
+        ssm0[i] = mk_det_val(&rng, 2.0f);
+        ssm1[i] = mk_det_val(&rng, 2.0f);
+    }
+    for (i = 0u; i < sizeof(k_q8); i += 34u) {
+        k_q8[i] = 0x00u; k_q8[i + 1u] = 0x38u; /* 0.5 in FP16 LE */
+        v_q8[i] = 0x00u; v_q8[i + 1u] = 0x38u;
+        memset(k_q8 + i + 2u, 3, 32u);
+        memset(v_q8 + i + 2u, (uint8_t)(int8_t)-2, 32u);
+    }
+    for (i = 0u; i < 16u; ++i) last_h[i] = mk_det_val(&rng, 1.0f);
+
+    mamba[0].conv_state = conv0; mamba[0].conv_len = sizeof(conv0) / sizeof(float);
+    mamba[0].ssm_state  = ssm0;  mamba[0].ssm_len  = sizeof(ssm0) / sizeof(float);
+    mamba[1].conv_state = conv1; mamba[1].conv_len = sizeof(conv1) / sizeof(float);
+    mamba[1].ssm_state  = ssm1;  mamba[1].ssm_len  = sizeof(ssm1) / sizeof(float);
+    attn[0].k_bytes = k_q8; attn[0].v_bytes = v_q8; attn[0].kv_bytes_len = sizeof(k_q8);
+
+    page.mamba_layers = mamba;
+    page.n_mamba_layers = 2u;
+    page.attn_layers = attn;
+    page.n_attn_layers = 1u;
+    page.last_hidden = last_h;
+    page.last_hidden_len = 16u;
+
+    {
+        uint8_t *v1 = NULL, *v2 = NULL;
+        size_t v1_len = 0u, v2_len = 0u;
+        mk_chsp_page_t dec1, dec2;
+        float dq_k[4u * 2u * 64u];
+
+        MK_ASSERT_STATUS(mk_chsp_encode(&page, MK_RECURRENT_FP32, &v1, &v1_len), MK_OK);
+        MK_ASSERT_STATUS(mk_chsp_encode(&page, MK_RECURRENT_INT8_G32, &v2, &v2_len), MK_OK);
+        MK_ASSERT(v2_len < v1_len);
+        MK_ASSERT(mk_detect_format(v2, v2_len) == MK_FORMAT_CHSP);
+
+        MK_ASSERT_STATUS(mk_chsp_decode(v1, v1_len, &dec1), MK_OK);
+        MK_ASSERT_STATUS(mk_chsp_decode(v2, v2_len, &dec2), MK_OK);
+        MK_ASSERT(dec2.header.rope_dim == 0u);
+        MK_ASSERT(dec2.header.layer_pattern_len == 3u);
+        MK_ASSERT(memcmp(dec2.header.layer_pattern, "MMA", 3u) == 0);
+        MK_ASSERT(memcmp(dec1.mamba_layers[0].ssm_state, ssm0, sizeof(ssm0)) == 0);
+        for (i = 0u; i < dec2.mamba_layers[0].ssm_len; ++i) {
+            MK_ASSERT(fabsf(dec2.mamba_layers[0].ssm_state[i] - ssm0[i]) <= 0.025f);
+        }
+        /* Q8_0 attention KV dequant: 3 * 0.5 == 1.5 */
+        MK_ASSERT_STATUS(
+            mk_hybrid_kv_dequantize(dec2.attn_layers[0].k_bytes, dec2.attn_layers[0].kv_bytes_len,
+                                    dec2.header.kv_type, dec2.envelope.n_pos,
+                                    dec2.header.n_kv_heads, dec2.header.head_dim,
+                                    dq_k, sizeof(dq_k) / sizeof(float)),
+            MK_OK);
+        MK_ASSERT(dq_k[0] == 1.5f && dq_k[511] == 1.5f);
+
+        /* Reject kv_type == 2 (F32) in CHSP */
+        v2[MK_HYBRID_ENVELOPE_BYTES + 52u] = MK_CHSP_KV_F32_REJECTED;
+        {
+            mk_chsp_page_t bad;
+            MK_ASSERT_STATUS(mk_chsp_decode(v2, v2_len, &bad), MK_ERR_BAD_QUANT);
+        }
+
+        mk_chsp_page_free(&dec1);
+        mk_chsp_page_free(&dec2);
+        mk_free(v1);
+        mk_free(v2);
+    }
+}
+
+static void test_rope_rebasing_all_styles_and_guards(void) {
+    /* 1. Proportional partial RoPE (Gemma4/Bolt: head_dim=512, rope_dim=128, base=1e6). */
+    {
+        float orig[512], cur[512], direct[512];
+        mk_rope_params_t p;
+        uint32_t rng = 42u;
+        size_t i;
+        for (i = 0u; i < 512u; ++i) {
+            orig[i] = mk_det_val(&rng, 2.0f);
+        }
+        memcpy(cur, orig, sizeof(orig));
+        memcpy(direct, orig, sizeof(orig));
+
+        memset(&p, 0, sizeof(p));
+        p.style = MK_ROPE_PROPORTIONAL;
+        p.head_dim = 512u;
+        p.rope_dim = 128u;
+        p.rope_base = 1000000.0;
+        p.freq_scale = 1.0;
+
+        /* Group composition: R(+17) then R(+29) == R(+46) */
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(cur, 1u, 17, &p), MK_OK);
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(cur, 1u, 29, &p), MK_OK);
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(direct, 1u, 46, &p), MK_OK);
+        for (i = 0u; i < 512u; ++i) {
+            MK_ASSERT(fabsf(cur[i] - direct[i]) < 1e-5f);
+        }
+        /* Unrotated dimensions [64..255] and [320..511] are bit-identical! */
+        for (i = 64u; i < 256u; ++i) {
+            MK_ASSERT(memcmp(&direct[i], &orig[i], sizeof(float)) == 0);
+            MK_ASSERT(memcmp(&direct[256u + i], &orig[256u + i], sizeof(float)) == 0);
+        }
+        /* Inverse R(-46) returns to orig */
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(direct, 1u, -46, &p), MK_OK);
+        for (i = 0u; i < 512u; ++i) {
+            MK_ASSERT(fabsf(direct[i] - orig[i]) < 1e-5f);
+        }
+        /* Post-RoPE K-norm guard fails closed on delta != 0, allows delta == 0 */
+        p.has_k_norm_after_rope = 1;
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(direct, 1u, 0, &p), MK_OK);
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(direct, 1u, 5, &p), MK_ERR_UNSUPPORTED);
+    }
+
+    /* 2. NeoX, NORM, and pure NoPE styles + NaN rejection */
+    {
+        float v[64], v_copy[64];
+        mk_rope_params_t p;
+        size_t i;
+        for (i = 0u; i < 64u; ++i) v[i] = (float)(i + 1u) * 0.1f;
+
+        memset(&p, 0, sizeof(p));
+        p.head_dim = 64u; p.rope_dim = 32u; p.rope_base = 10000.0; p.freq_scale = 1.0;
+
+        p.style = MK_ROPE_NEOX;
+        memcpy(v_copy, v, sizeof(v));
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(v_copy, 1u, 11, &p), MK_OK);
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(v_copy, 1u, -11, &p), MK_OK);
+        for (i = 0u; i < 64u; ++i) MK_ASSERT(fabsf(v_copy[i] - v[i]) < 1e-5f);
+
+        p.style = MK_ROPE_NORM;
+        memcpy(v_copy, v, sizeof(v));
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(v_copy, 1u, 13, &p), MK_OK);
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(v_copy, 1u, -13, &p), MK_OK);
+        for (i = 0u; i < 64u; ++i) MK_ASSERT(fabsf(v_copy[i] - v[i]) < 1e-5f);
+
+        p.style = MK_ROPE_NONE;
+        p.rope_dim = 0u;
+        memcpy(v_copy, v, sizeof(v));
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(v_copy, 1u, 99, &p), MK_OK);
+        MK_ASSERT(memcmp(v_copy, v, sizeof(v)) == 0);
+
+        v_copy[7] = (float)NAN;
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(v_copy, 1u, 0, &p), MK_ERR_NON_FINITE);
+    }
+
+    /* 3. Post-rotation FP32 overflow to Inf must fail closed atomically (no partial writes!). */
+    {
+        /* Vector 0 is normal; Vector 1 rotates (3e38, 3e38) by delta=1 -> > FLT_MAX (Inf). */
+        float keys[8] = {
+            1.0f, 2.0f, 3.0f, 4.0f,
+            3.0e38f, 0.0f, 3.0e38f, 0.0f
+        };
+        float orig[8];
+        mk_rope_params_t p;
+        memcpy(orig, keys, sizeof(orig));
+        memset(&p, 0, sizeof(p));
+        p.style = MK_ROPE_PROPORTIONAL;
+        p.head_dim = 4u;
+        p.rope_dim = 4u;
+        p.rope_base = 10000.0;
+        p.freq_scale = 1.0;
+
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(keys, 2u, 1, &p), MK_ERR_NON_FINITE);
+        /* Vector 0 AND Vector 1 must remain 100% untouched! */
+        MK_ASSERT(memcmp(keys, orig, sizeof(orig)) == 0);
+    }
+}
+
+static void test_adversarial_negatives_fail_closed(void) {
+    mk_mkkv_page_t mpage;
+    mk_mhsp_page_t hpage;
+    mk_chsp_page_t cpage;
+    uint8_t buf[256];
+
+    /* Bad magic, truncated header, bad version, non-zero flags */
+    memset(buf, 0, sizeof(buf));
+    MK_ASSERT_STATUS(mk_mkkv_parse(buf, 4u, 1, &mpage), MK_ERR_TRUNCATED);
+    MK_ASSERT_STATUS(mk_mkkv_parse(buf, 20u, 1, &mpage), MK_ERR_BAD_MAGIC);
+    memcpy(buf, "MKKV", 4u);
+    buf[4] = 99u; /* bad version */
+    buf[6] = (uint8_t)MK_SCOPE_DONOR_23_ONLY;
+    buf[10] = 2u; buf[12] = 1u; buf[16] = 1u;
+    MK_ASSERT_STATUS(mk_mkkv_parse(buf, 20u, 1, &mpage), MK_ERR_UNSUPPORTED_VERSION);
+    buf[4] = 1u; buf[18] = 1u; /* non-zero flags */
+    MK_ASSERT_STATUS(mk_mkkv_parse(buf, 20u, 1, &mpage), MK_ERR_BAD_FLAGS);
+
+    /* MKKV v2 with quant_id != 0xFF rejected */
+    buf[4] = 2u; buf[7] = 1u; buf[18] = 0u;
+    MK_ASSERT_STATUS(mk_mkkv_parse(buf, 20u, 1, &mpage), MK_ERR_BAD_QUANT);
+
+    /* Hybrid envelope: enable_thinking=1 fails closed */
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, "MHSP", 4u);
+    buf[4] = 1u; /* v1 */
+    buf[6] = 1u; /* enable_thinking = 1 */
+    buf[8] = (uint8_t)(MK_HYBRID_ENVELOPE_BYTES + MK_MHSP_FIXED_HEADER_BYTES);
+    buf[16] = 1u; buf[20] = 1u;
+    MK_ASSERT_STATUS(mk_mhsp_decode(buf, sizeof(buf), &hpage), MK_ERR_BAD_FLAGS);
+
+    /* CHSP v2 without recurrent quant flag fails closed */
+    memcpy(buf, "CHSP", 4u);
+    buf[4] = 2u; /* v2 */
+    buf[6] = 0u; /* missing quant flag */
+    MK_ASSERT_STATUS(mk_chsp_decode(buf, sizeof(buf), &cpage), MK_ERR_BAD_QUANT);
+
+    /* MKKV BF16 NaN inside valid page rejected on parse! */
+    {
+        float zeros[512u * 2u];
+        mk_mkkv_layer_input_t in;
+        uint8_t *blob = NULL;
+        size_t blen = 0u;
+        memset(zeros, 0, sizeof(zeros));
+        in.layer_id = 23u; in.head_dim = 512u; in.is_global = 1u;
+        in.quant = MK_MKKV_QUANT_BF16; in.k_f32 = zeros; in.v_f32 = zeros;
+        MK_ASSERT_STATUS(
+            mk_mkkv_encode_v1(MK_SCOPE_DONOR_23_ONLY, MK_MKKV_QUANT_BF16,
+                              1u, 2u, &in, 1u, 1, &blob, &blen),
+            MK_OK);
+        /* Inject BF16 qNaN (0x7FC0) into first K element */
+        blob[MK_MKKV_HEADER_BYTES + MK_MKKV_V1_LAYER_DESC_BYTES + 0u] = 0xC0u;
+        blob[MK_MKKV_HEADER_BYTES + MK_MKKV_V1_LAYER_DESC_BYTES + 1u] = 0x7Fu;
+        MK_ASSERT_STATUS(mk_mkkv_parse(blob, blen, 1, &mpage), MK_ERR_NON_FINITE);
+        /* Trailing byte rejected */
+        blob[MK_MKKV_HEADER_BYTES + MK_MKKV_V1_LAYER_DESC_BYTES + 0u] = 0x00u;
+        blob[MK_MKKV_HEADER_BYTES + MK_MKKV_V1_LAYER_DESC_BYTES + 1u] = 0x00u;
+        {
+            uint8_t *extended = (uint8_t *)malloc(blen + 1u);
+            MK_ASSERT(extended != NULL);
+            memcpy(extended, blob, blen);
+            extended[blen] = 0x00u;
+            MK_ASSERT_STATUS(mk_mkkv_parse(extended, blen + 1u, 1, &mpage), MK_ERR_TRAILING_BYTES);
+            free(extended);
+        }
+        mk_free(blob);
+    }
+}
+
+static void test_confined_posix_loader(void) {
+    char tmpl[] = "/tmp/mongrelkv-c-test-XXXXXX";
+    char *root = mkdtemp(tmpl);
+    char allowed[512], outside[512], subdir[512], good_file[512], out_file[512];
+    char link_file[512], link_dir[512], fifo_path[512];
+    uint8_t *data = NULL;
+    size_t len = 0u;
+    FILE *fp;
+
+    MK_ASSERT(root != NULL);
+    MK_ASSERT(snprintf(allowed, sizeof(allowed), "%s/allowed", root) < (int)sizeof(allowed));
+    MK_ASSERT(snprintf(outside, sizeof(outside), "%s/outside", root) < (int)sizeof(outside));
+    MK_ASSERT(snprintf(subdir, sizeof(subdir), "%s/allowed/sub", root) < (int)sizeof(subdir));
+    MK_ASSERT(snprintf(good_file, sizeof(good_file), "%s/allowed/sub/page.mkkv", root) < (int)sizeof(good_file));
+    MK_ASSERT(snprintf(out_file, sizeof(out_file), "%s/outside/secret.mkkv", root) < (int)sizeof(out_file));
+    MK_ASSERT(snprintf(link_file, sizeof(link_file), "%s/allowed/escape.mkkv", root) < (int)sizeof(link_file));
+    MK_ASSERT(snprintf(link_dir, sizeof(link_dir), "%s/allowed/dirlink", root) < (int)sizeof(link_dir));
+    MK_ASSERT(snprintf(fifo_path, sizeof(fifo_path), "%s/allowed/pipe.mkkv", root) < (int)sizeof(fifo_path));
+
+    MK_ASSERT(mkdir(allowed, 0700) == 0);
+    MK_ASSERT(mkdir(outside, 0700) == 0);
+    MK_ASSERT(mkdir(subdir, 0700) == 0);
+
+    fp = fopen(good_file, "wb");
+    MK_ASSERT(fp != NULL);
+    fwrite("MKKVtest1234", 1u, 12u, fp);
+    fclose(fp);
+
+    fp = fopen(out_file, "wb");
+    MK_ASSERT(fp != NULL);
+    fwrite("TOPSECRET", 1u, 9u, fp);
+    fclose(fp);
+
+    MK_ASSERT(symlink(out_file, link_file) == 0);
+    MK_ASSERT(symlink(outside, link_dir) == 0);
+    MK_ASSERT(mkfifo(fifo_path, 0600) == 0);
+
+    /* 1. Valid relative & confined absolute reads succeed */
+    MK_ASSERT_STATUS(mk_read_file_confined(allowed, "sub/page.mkkv", 1024u, &data, &len), MK_OK);
+    MK_ASSERT(len == 12u && memcmp(data, "MKKVtest1234", 12u) == 0);
+    mk_free(data);
+
+    MK_ASSERT_STATUS(mk_read_file_confined(allowed, good_file, 1024u, &data, &len), MK_OK);
+    MK_ASSERT(len == 12u);
+    mk_free(data);
+
+    /* 2. Ceiling exceeded fails closed */
+    MK_ASSERT_STATUS(mk_read_file_confined(allowed, "sub/page.mkkv", 8u, &data, &len), MK_ERR_SIZE_LIMIT);
+
+    /* 3. Traversal, symlink leaf escape, symlink intermediate dir escape, outside abs, tilde, dir, FIFO */
+    MK_ASSERT_STATUS(mk_read_file_confined(allowed, "../outside/secret.mkkv", 1024u, &data, &len), MK_ERR_SECURITY);
+    MK_ASSERT_STATUS(mk_read_file_confined(allowed, "sub/../../outside/secret.mkkv", 1024u, &data, &len), MK_ERR_SECURITY);
+    MK_ASSERT_STATUS(mk_read_file_confined(allowed, "escape.mkkv", 1024u, &data, &len), MK_ERR_SECURITY);
+    MK_ASSERT_STATUS(mk_read_file_confined(allowed, "dirlink/secret.mkkv", 1024u, &data, &len), MK_ERR_SECURITY);
+    MK_ASSERT_STATUS(mk_read_file_confined(allowed, out_file, 1024u, &data, &len), MK_ERR_SECURITY);
+    MK_ASSERT_STATUS(mk_read_file_confined(allowed, "~/secret.mkkv", 1024u, &data, &len), MK_ERR_SECURITY);
+    MK_ASSERT_STATUS(mk_read_file_confined(allowed, "sub", 1024u, &data, &len), MK_ERR_SECURITY);
+    MK_ASSERT_STATUS(mk_read_file_confined(allowed, "pipe.mkkv", 1024u, &data, &len), MK_ERR_SECURITY);
+
+    /* Cleanup temp tree */
+    unlink(fifo_path);
+    unlink(link_dir);
+    unlink(link_file);
+    unlink(out_file);
+    unlink(good_file);
+    rmdir(subdir);
+    rmdir(outside);
+    rmdir(allowed);
+    rmdir(root);
+}
+
+/* ============================================================================
+ * Official Conformance Suite Parity Runner (reads conformance/vectors.json)
+ * ========================================================================== */
+
+static const char *g_conformance_dir = "../conformance";
+
+static int json_find_key_in_span(
+    const char *s, size_t start, size_t end, const char *key, size_t *val_start) {
+    size_t klen = strlen(key);
+    size_t i = start;
+    int depth = 0;
+    while (i < end) {
+        if (s[i] == '"') {
+            size_t ks = i + 1u;
+            size_t ke = ks;
+            while (ke < end) {
+                if (s[ke] == '\\') { ke += 2u; }
+                else if (s[ke] == '"') { break; }
+                else { ke += 1u; }
+            }
+            if (ke >= end) { return 0; }
+            i = ke + 1u;
+            if (depth == 1 && (ke - ks) == klen && memcmp(s + ks, key, klen) == 0) {
+                while (i < end && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
+                    ++i;
+                }
+                if (i < end && s[i] == ':') {
+                    ++i;
+                    while (i < end && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
+                        ++i;
+                    }
+                    *val_start = i;
+                    return 1;
+                }
+            }
+            continue;
+        }
+        if (s[i] == '{' || s[i] == '[') { depth++; }
+        else if (s[i] == '}' || s[i] == ']') { depth--; }
+        ++i;
+    }
+    return 0;
+}
+
+static int json_get_string(
+    const char *s, size_t start, size_t end, const char *key, char *out, size_t out_cap) {
+    size_t vs = 0u, i, o = 0u;
+    if (!json_find_key_in_span(s, start, end, key, &vs)) { return 0; }
+    if (vs >= end || s[vs] != '"') { return 0; }
+    i = vs + 1u;
+    while (i < end && s[i] != '"') {
+        if (s[i] == '\\' && i + 1u < end) { ++i; }
+        if (o + 1u >= out_cap) { return 0; }
+        out[o++] = s[i++];
+    }
+    if (i >= end || s[i] != '"') { return 0; }
+    out[o] = '\0';
+    return 1;
+}
+
+static int json_get_i64(
+    const char *s, size_t start, size_t end, const char *key, int64_t *out) {
+    size_t vs = 0u;
+    char *endp = NULL;
+    long long v;
+    if (!json_find_key_in_span(s, start, end, key, &vs)) { return 0; }
+    v = strtoll(s + vs, &endp, 10);
+    if (endp == s + vs) { return 0; }
+    *out = (int64_t)v;
+    return 1;
+}
+
+static int json_get_f64(
+    const char *s, size_t start, size_t end, const char *key, double *out) {
+    size_t vs = 0u;
+    char *endp = NULL;
+    double v;
+    if (!json_find_key_in_span(s, start, end, key, &vs)) { return 0; }
+    v = strtod(s + vs, &endp);
+    if (endp == s + vs) { return 0; }
+    *out = v;
+    return 1;
+}
+
+static int json_find_container_span(
+    const char *s, size_t start, size_t end, const char *key,
+    char open_ch, char close_ch, size_t *out_s, size_t *out_e) {
+    size_t vs = 0u, i;
+    int depth = 0;
+    if (!json_find_key_in_span(s, start, end, key, &vs)) { return 0; }
+    if (vs >= end || s[vs] != open_ch) { return 0; }
+    *out_s = vs;
+    for (i = vs; i < end; ++i) {
+        if (s[i] == '"') {
+            ++i;
+            while (i < end && s[i] != '"') {
+                if (s[i] == '\\') { ++i; }
+                ++i;
+            }
+            continue;
+        }
+        if (s[i] == open_ch) { depth++; }
+        else if (s[i] == close_ch) {
+            depth--;
+            if (depth == 0) {
+                *out_e = i + 1u;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int json_next_array_obj(
+    const char *s, size_t arr_end, size_t *cursor, size_t *obj_s, size_t *obj_e) {
+    size_t i = *cursor;
+    int depth = 0;
+    while (i < arr_end && s[i] != '{') { ++i; }
+    if (i >= arr_end) { return 0; }
+    *obj_s = i;
+    for (; i < arr_end; ++i) {
+        if (s[i] == '"') {
+            ++i;
+            while (i < arr_end && s[i] != '"') {
+                if (s[i] == '\\') { ++i; }
+                ++i;
+            }
+            continue;
+        }
+        if (s[i] == '{') { depth++; }
+        else if (s[i] == '}') {
+            depth--;
+            if (depth == 0) {
+                *obj_e = i + 1u;
+                *cursor = i + 1u;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void sha256_f32_update(mk_sha256_ctx_t *ctx, const float *vals, size_t n) {
+    size_t i;
+    uint8_t le[4];
+    for (i = 0u; i < n; ++i) {
+        uint32_t u = 0u;
+        memcpy(&u, &vals[i], sizeof(u));
+        le[0] = (uint8_t)(u & 0xFFu);
+        le[1] = (uint8_t)((u >> 8u) & 0xFFu);
+        le[2] = (uint8_t)((u >> 16u) & 0xFFu);
+        le[3] = (uint8_t)((u >> 24u) & 0xFFu);
+        mk_sha256_update(ctx, le, 4u);
+    }
+}
+
+static void test_official_conformance_suite(void) {
+    uint8_t *vjson_bytes = NULL;
+    size_t vjson_len = 0u;
+    const char *vj;
+    size_t arr_s = 0u, arr_e = 0u, cur, os, oe;
+    int n_pos = 0, n_neg = 0, n_rope = 0, n_sec = 0;
+
+    if (mk_read_file_confined(g_conformance_dir, "vectors.json", 4u * 1024u * 1024u,
+                              &vjson_bytes, &vjson_len) != MK_OK) {
+        fprintf(stderr, "FAIL: could not load %s/vectors.json\n", g_conformance_dir);
+        g_tests_failed++;
+        return;
+    }
+    vj = (const char *)vjson_bytes;
+
+    /* 1. ALL positive binary fixtures (MKKV v1/v2, MHSP v1/v2, CHSP v1/v2) */
+    MK_ASSERT(json_find_container_span(vj, 0u, vjson_len, "positive", '[', ']', &arr_s, &arr_e));
+    cur = arr_s + 1u;
+    while (json_next_array_obj(vj, arr_e, &cur, &os, &oe)) {
+        char id[128], fmt[32], rel[256], exp_sha[80];
+        int64_t exp_len = 0, exp_crc = 0, exp_ver = 0;
+        uint8_t *raw = NULL;
+        size_t raw_len = 0u;
+        uint8_t dig[32];
+        char got_sha[65];
+
+        MK_ASSERT(json_get_string(vj, os, oe, "id", id, sizeof(id)));
+        MK_ASSERT(json_get_string(vj, os, oe, "format", fmt, sizeof(fmt)));
+        MK_ASSERT(json_get_string(vj, os, oe, "path", rel, sizeof(rel)));
+        MK_ASSERT(json_get_string(vj, os, oe, "sha256", exp_sha, sizeof(exp_sha)));
+        MK_ASSERT(json_get_i64(vj, os, oe, "byte_len", &exp_len));
+        MK_ASSERT(json_get_i64(vj, os, oe, "crc32", &exp_crc));
+        MK_ASSERT(json_get_i64(vj, os, oe, "version", &exp_ver));
+
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, rel, MK_MAX_PAGE_BYTES, &raw, &raw_len), MK_OK);
+        MK_ASSERT(raw_len == (size_t)exp_len);
+        MK_ASSERT_EQ_U32(mk_crc32(raw, raw_len), (uint32_t)exp_crc);
+        mk_sha256(raw, raw_len, dig);
+        mk_hex_encode(dig, 32u, got_sha);
+        MK_ASSERT(strcmp(got_sha, exp_sha) == 0);
+
+        if (strcmp(fmt, "MKKV") == 0) {
+            mk_mkkv_page_t page;
+            char exp_deq_sha[80];
+            mk_sha256_ctx_t sctx;
+            size_t li;
+            MK_ASSERT(json_get_string(vj, os, oe, "dequant_f32_le_sha256", exp_deq_sha, sizeof(exp_deq_sha)));
+            MK_ASSERT(mk_detect_format(raw, raw_len) == MK_FORMAT_MKKV);
+            MK_ASSERT_STATUS(mk_mkkv_parse(raw, raw_len, 1, &page), MK_OK);
+            MK_ASSERT(page.version == (uint16_t)exp_ver);
+
+            mk_sha256_init(&sctx);
+            {
+                mk_mkkv_layer_input_t *re_inputs =
+                    (mk_mkkv_layer_input_t *)calloc((size_t)page.n_layers, sizeof(mk_mkkv_layer_input_t));
+                float **re_ks = (float **)calloc((size_t)page.n_layers, sizeof(float *));
+                float **re_vs = (float **)calloc((size_t)page.n_layers, sizeof(float *));
+                MK_ASSERT(re_inputs != NULL && re_ks != NULL && re_vs != NULL);
+                for (li = 0u; li < (size_t)page.n_layers; ++li) {
+                    size_t n_el = (size_t)page.n_tokens * (size_t)page.n_kv_heads * (size_t)page.layers[li].head_dim;
+                    re_ks[li] = (float *)malloc(n_el * sizeof(float));
+                    re_vs[li] = (float *)malloc(n_el * sizeof(float));
+                    MK_ASSERT(re_ks[li] != NULL && re_vs[li] != NULL);
+                    MK_ASSERT_STATUS(mk_mkkv_dequantize_layer(&page, li, re_ks[li], re_vs[li], n_el), MK_OK);
+                    sha256_f32_update(&sctx, re_ks[li], n_el);
+                    sha256_f32_update(&sctx, re_vs[li], n_el);
+                    re_inputs[li].layer_id  = page.layers[li].layer_id;
+                    re_inputs[li].head_dim  = page.layers[li].head_dim;
+                    re_inputs[li].is_global = page.layers[li].is_global;
+                    re_inputs[li].quant     = page.layers[li].quant;
+                    re_inputs[li].k_f32     = re_ks[li];
+                    re_inputs[li].v_f32     = re_vs[li];
+                }
+                mk_sha256_final(&sctx, dig);
+                mk_hex_encode(dig, 32u, got_sha);
+                MK_ASSERT(strcmp(got_sha, exp_deq_sha) == 0);
+
+                /* Verify BF16 re-encode is 100% byte-identical and quantized re-encode parses cleanly */
+                {
+                    uint8_t *reenc = NULL;
+                    size_t reenc_len = 0u;
+                    mk_mkkv_page_t reparsed;
+                    if (page.is_mixed_v2) {
+                        MK_ASSERT_STATUS(
+                            mk_mkkv_encode_v2(page.scope, page.n_tokens, page.n_kv_heads,
+                                              re_inputs, (size_t)page.n_layers, 1, &reenc, &reenc_len),
+                            MK_OK);
+                    } else {
+                        MK_ASSERT_STATUS(
+                            mk_mkkv_encode_v1(page.scope, page.page_quant, page.n_tokens, page.n_kv_heads,
+                                              re_inputs, (size_t)page.n_layers, 1, &reenc, &reenc_len),
+                            MK_OK);
+                    }
+                    MK_ASSERT(reenc_len == raw_len);
+                    if (!page.is_mixed_v2 && page.page_quant == MK_MKKV_QUANT_BF16) {
+                        MK_ASSERT(memcmp(reenc, raw, raw_len) == 0);
+                    }
+                    MK_ASSERT_STATUS(mk_mkkv_parse(reenc, reenc_len, 1, &reparsed), MK_OK);
+                    mk_mkkv_page_free(&reparsed);
+                    mk_free(reenc);
+                }
+                for (li = 0u; li < (size_t)page.n_layers; ++li) {
+                    free(re_ks[li]);
+                    free(re_vs[li]);
+                }
+                free(re_ks);
+                free(re_vs);
+                free(re_inputs);
+            }
+            mk_mkkv_page_free(&page);
+        } else if (strcmp(fmt, "MHSP") == 0) {
+            mk_mhsp_page_t page;
+            char exp_state_sha[80], exp_kv_sha[80], exp_ple_sha[80];
+            mk_sha256_ctx_t s_ctx, kv_ctx, ple_ctx;
+            uint8_t *reenc = NULL;
+            size_t reenc_len = 0u;
+            size_t li;
+            MK_ASSERT(json_get_string(vj, os, oe, "decoded_state_f32_le_sha256", exp_state_sha, sizeof(exp_state_sha)));
+            MK_ASSERT(json_get_string(vj, os, oe, "decoded_kv_f32_le_sha256", exp_kv_sha, sizeof(exp_kv_sha)));
+            MK_ASSERT(json_get_string(vj, os, oe, "ple_conv_f32_le_sha256", exp_ple_sha, sizeof(exp_ple_sha)));
+
+            MK_ASSERT(mk_detect_format(raw, raw_len) == MK_FORMAT_MHSP);
+            MK_ASSERT_STATUS(mk_mhsp_decode(raw, raw_len, &page), MK_OK);
+            MK_ASSERT(page.envelope.version == (uint16_t)exp_ver);
+
+            mk_sha256_init(&s_ctx);
+            mk_sha256_init(&kv_ctx);
+            mk_sha256_init(&ple_ctx);
+            for (li = 0u; li < page.n_layer_rows; ++li) {
+                const mk_mhsp_layer_t *l = &page.layers[li];
+                if (l->gdn_state != NULL) {
+                    sha256_f32_update(&s_ctx, l->gdn_state, l->gdn_state_len);
+                }
+                if (l->k_bytes != NULL && l->v_bytes != NULL) {
+                    size_t n_el = (size_t)page.envelope.n_pos * (size_t)page.header.n_kv_heads * (size_t)page.header.head_dim;
+                    float *dk = (float *)malloc(n_el * sizeof(float));
+                    float *dv = (float *)malloc(n_el * sizeof(float));
+                    MK_ASSERT(dk != NULL && dv != NULL);
+                    MK_ASSERT_STATUS(mk_hybrid_kv_dequantize(l->k_bytes, l->kv_bytes_len, page.header.kv_type,
+                                                             page.envelope.n_pos, page.header.n_kv_heads,
+                                                             page.header.head_dim, dk, n_el), MK_OK);
+                    MK_ASSERT_STATUS(mk_hybrid_kv_dequantize(l->v_bytes, l->kv_bytes_len, page.header.kv_type,
+                                                             page.envelope.n_pos, page.header.n_kv_heads,
+                                                             page.header.head_dim, dv, n_el), MK_OK);
+                    sha256_f32_update(&kv_ctx, dk, n_el);
+                    sha256_f32_update(&kv_ctx, dv, n_el);
+                    free(dk);
+                    free(dv);
+                }
+            }
+            sha256_f32_update(&ple_ctx, page.ple_conv, page.ple_conv_len);
+
+            mk_sha256_final(&s_ctx, dig); mk_hex_encode(dig, 32u, got_sha);
+            MK_ASSERT(strcmp(got_sha, exp_state_sha) == 0);
+            mk_sha256_final(&kv_ctx, dig); mk_hex_encode(dig, 32u, got_sha);
+            MK_ASSERT(strcmp(got_sha, exp_kv_sha) == 0);
+            mk_sha256_final(&ple_ctx, dig); mk_hex_encode(dig, 32u, got_sha);
+            MK_ASSERT(strcmp(got_sha, exp_ple_sha) == 0);
+
+            /* Byte-exact re-encode parity for v1 FP32 & v2 BF16 / Int8Group32! */
+            MK_ASSERT_STATUS(mk_mhsp_encode(&page, page.envelope.recurrent_quant, &reenc, &reenc_len), MK_OK);
+            MK_ASSERT(reenc_len == raw_len && memcmp(reenc, raw, raw_len) == 0);
+            mk_free(reenc);
+            mk_mhsp_page_free(&page);
+        } else if (strcmp(fmt, "CHSP") == 0) {
+            mk_chsp_page_t page;
+            char exp_ssm_sha[80], exp_kv_sha[80], exp_lh_sha[80];
+            mk_sha256_ctx_t ssm_ctx, kv_ctx, lh_ctx;
+            uint8_t *reenc = NULL;
+            size_t reenc_len = 0u;
+            size_t li;
+            MK_ASSERT(json_get_string(vj, os, oe, "decoded_ssm_f32_le_sha256", exp_ssm_sha, sizeof(exp_ssm_sha)));
+            MK_ASSERT(json_get_string(vj, os, oe, "decoded_kv_f32_le_sha256", exp_kv_sha, sizeof(exp_kv_sha)));
+            MK_ASSERT(json_get_string(vj, os, oe, "last_hidden_f32_le_sha256", exp_lh_sha, sizeof(exp_lh_sha)));
+
+            MK_ASSERT(mk_detect_format(raw, raw_len) == MK_FORMAT_CHSP);
+            MK_ASSERT_STATUS(mk_chsp_decode(raw, raw_len, &page), MK_OK);
+            MK_ASSERT(page.envelope.version == (uint16_t)exp_ver);
+
+            mk_sha256_init(&ssm_ctx);
+            mk_sha256_init(&kv_ctx);
+            mk_sha256_init(&lh_ctx);
+            for (li = 0u; li < page.n_mamba_layers; ++li) {
+                sha256_f32_update(&ssm_ctx, page.mamba_layers[li].ssm_state, page.mamba_layers[li].ssm_len);
+            }
+            for (li = 0u; li < page.n_attn_layers; ++li) {
+                size_t n_el = (size_t)page.envelope.n_pos * (size_t)page.header.n_kv_heads * (size_t)page.header.head_dim;
+                float *dk = (float *)malloc(n_el * sizeof(float));
+                float *dv = (float *)malloc(n_el * sizeof(float));
+                MK_ASSERT(dk != NULL && dv != NULL);
+                MK_ASSERT_STATUS(mk_hybrid_kv_dequantize(page.attn_layers[li].k_bytes, page.attn_layers[li].kv_bytes_len,
+                                                         page.header.kv_type, page.envelope.n_pos,
+                                                         page.header.n_kv_heads, page.header.head_dim, dk, n_el), MK_OK);
+                MK_ASSERT_STATUS(mk_hybrid_kv_dequantize(page.attn_layers[li].v_bytes, page.attn_layers[li].kv_bytes_len,
+                                                         page.header.kv_type, page.envelope.n_pos,
+                                                         page.header.n_kv_heads, page.header.head_dim, dv, n_el), MK_OK);
+                sha256_f32_update(&kv_ctx, dk, n_el);
+                sha256_f32_update(&kv_ctx, dv, n_el);
+                free(dk);
+                free(dv);
+            }
+            sha256_f32_update(&lh_ctx, page.last_hidden, page.last_hidden_len);
+
+            mk_sha256_final(&ssm_ctx, dig); mk_hex_encode(dig, 32u, got_sha);
+            MK_ASSERT(strcmp(got_sha, exp_ssm_sha) == 0);
+            mk_sha256_final(&kv_ctx, dig); mk_hex_encode(dig, 32u, got_sha);
+            MK_ASSERT(strcmp(got_sha, exp_kv_sha) == 0);
+            mk_sha256_final(&lh_ctx, dig); mk_hex_encode(dig, 32u, got_sha);
+            MK_ASSERT(strcmp(got_sha, exp_lh_sha) == 0);
+
+            /* Byte-exact re-encode parity for v1 FP32 & v2 BF16 / Int8Group32! */
+            MK_ASSERT_STATUS(mk_chsp_encode(&page, page.envelope.recurrent_quant, &reenc, &reenc_len), MK_OK);
+            MK_ASSERT(reenc_len == raw_len && memcmp(reenc, raw, raw_len) == 0);
+            mk_free(reenc);
+            mk_chsp_page_free(&page);
+        } else {
+            MK_ASSERT(0);
+        }
+
+        mk_free(raw);
+        n_pos++;
+    }
+    MK_ASSERT(n_pos == 11);
+
+    /* 2. ALL 24 adversarial negative binary fixtures must fail closed with EXACT status! */
+    MK_ASSERT(json_find_container_span(vj, 0u, vjson_len, "negative", '[', ']', &arr_s, &arr_e));
+    cur = arr_s + 1u;
+    while (json_next_array_obj(vj, arr_e, &cur, &os, &oe)) {
+        char fmt[32], rel[256], exp_err[64];
+        int64_t exp_len = 0;
+        uint8_t *raw = NULL;
+        size_t raw_len = 0u;
+        mk_status_t st = MK_OK;
+        mk_status_t want = MK_ERR_BAD_HEADER;
+        mk_mkkv_page_t mp;
+        mk_mhsp_page_t hp;
+        mk_chsp_page_t cp;
+
+        MK_ASSERT(json_get_string(vj, os, oe, "format", fmt, sizeof(fmt)));
+        MK_ASSERT(json_get_string(vj, os, oe, "path", rel, sizeof(rel)));
+        MK_ASSERT(json_get_string(vj, os, oe, "expected_error", exp_err, sizeof(exp_err)));
+        MK_ASSERT(json_get_i64(vj, os, oe, "byte_len", &exp_len));
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, rel, MK_MAX_PAGE_BYTES, &raw, &raw_len), MK_OK);
+        MK_ASSERT(raw_len == (size_t)exp_len);
+
+        if (strcmp(exp_err, "bad_magic") == 0) want = MK_ERR_BAD_MAGIC;
+        else if (strcmp(exp_err, "bad_version") == 0) want = MK_ERR_UNSUPPORTED_VERSION;
+        else if (strcmp(exp_err, "truncated") == 0) want = MK_ERR_TRUNCATED;
+        else if (strcmp(exp_err, "trailing_bytes") == 0) want = MK_ERR_TRAILING_BYTES;
+        else if (strcmp(exp_err, "nonzero_flags") == 0 ||
+                 strcmp(exp_err, "enable_thinking_forbidden") == 0) want = MK_ERR_BAD_FLAGS;
+        else if (strcmp(exp_err, "invalid_quant_id") == 0 ||
+                 strcmp(exp_err, "unsupported_kv_type") == 0 ||
+                 strcmp(exp_err, "non_canonical_int8") == 0 ||
+                 strcmp(exp_err, "negative_scale") == 0 ||
+                 strcmp(exp_err, "non_canonical_zero_scale") == 0) want = MK_ERR_BAD_QUANT;
+        else if (strcmp(exp_err, "non_finite") == 0) want = MK_ERR_NON_FINITE;
+        else if (strcmp(exp_err, "invalid_layer_id") == 0 ||
+                 strcmp(exp_err, "n_pos_exceeds_tmax") == 0) want = MK_ERR_BAD_HEADER;
+        else MK_ASSERT(0);
+
+        if (strcmp(fmt, "MKKV") == 0) {
+            st = mk_mkkv_parse(raw, raw_len, 1, &mp);
+            MK_ASSERT_STATUS(st, want);
+        } else if (strcmp(fmt, "MHSP") == 0) {
+            st = mk_mhsp_decode(raw, raw_len, &hp);
+            MK_ASSERT_STATUS(st, want);
+        } else if (strcmp(fmt, "CHSP") == 0) {
+            st = mk_chsp_decode(raw, raw_len, &cp);
+            MK_ASSERT_STATUS(st, want);
+        } else {
+            MK_ASSERT(mk_detect_format(raw, raw_len) == MK_FORMAT_UNKNOWN);
+            MK_ASSERT_STATUS(mk_mkkv_parse(raw, raw_len, 1, &mp), want);
+            MK_ASSERT_STATUS(mk_mhsp_decode(raw, raw_len, &hp), want);
+            MK_ASSERT_STATUS(mk_chsp_decode(raw, raw_len, &cp), want);
+        }
+        mk_free(raw);
+        n_neg++;
+    }
+    MK_ASSERT(n_neg == 24);
+
+    /* 3. ALL 3 RoPE reference vectors */
+    MK_ASSERT(json_find_container_span(vj, 0u, vjson_len, "rope", '[', ']', &arr_s, &arr_e));
+    cur = arr_s + 1u;
+    while (json_next_array_obj(vj, arr_e, &cur, &os, &oe)) {
+        char style_s[64], in_rel[256], out_rel[256], in_sha[80], out_sha[80];
+        int64_t delta_pos = 0, hd = 0, rd = 0, n_vecs = 0;
+        double base = 0.0, fscale = 0.0, tol = 1e-6;
+        uint8_t *in_b = NULL, *out_b = NULL;
+        size_t in_len = 0u, out_len = 0u;
+        uint8_t dig[32];
+        char got_sha[65];
+        size_t n_el, idx;
+        float *work, *orig, *exp_f;
+        mk_rope_params_t rp;
+
+        MK_ASSERT(json_get_string(vj, os, oe, "style", style_s, sizeof(style_s)));
+        MK_ASSERT(json_get_string(vj, os, oe, "input_f32_path", in_rel, sizeof(in_rel)));
+        MK_ASSERT(json_get_string(vj, os, oe, "expected_f32_path", out_rel, sizeof(out_rel)));
+        MK_ASSERT(json_get_string(vj, os, oe, "input_sha256", in_sha, sizeof(in_sha)));
+        MK_ASSERT(json_get_string(vj, os, oe, "expected_sha256", out_sha, sizeof(out_sha)));
+        MK_ASSERT(json_get_i64(vj, os, oe, "delta_pos", &delta_pos));
+        MK_ASSERT(json_get_i64(vj, os, oe, "head_dim", &hd));
+        MK_ASSERT(json_get_i64(vj, os, oe, "rope_dim", &rd));
+        MK_ASSERT(json_get_i64(vj, os, oe, "n_vectors", &n_vecs));
+        MK_ASSERT(json_get_f64(vj, os, oe, "rope_base", &base));
+        MK_ASSERT(json_get_f64(vj, os, oe, "freq_scale", &fscale));
+        MK_ASSERT(json_get_f64(vj, os, oe, "max_abs_tol", &tol));
+
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, in_rel, MK_MAX_PAGE_BYTES, &in_b, &in_len), MK_OK);
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, out_rel, MK_MAX_PAGE_BYTES, &out_b, &out_len), MK_OK);
+        mk_sha256(in_b, in_len, dig); mk_hex_encode(dig, 32u, got_sha);
+        MK_ASSERT(strcmp(got_sha, in_sha) == 0);
+        mk_sha256(out_b, out_len, dig); mk_hex_encode(dig, 32u, got_sha);
+        MK_ASSERT(strcmp(got_sha, out_sha) == 0);
+
+        n_el = (size_t)n_vecs * (size_t)hd;
+        MK_ASSERT(in_len == n_el * 4u && out_len == n_el * 4u);
+        work = (float *)malloc(n_el * sizeof(float));
+        orig = (float *)malloc(n_el * sizeof(float));
+        exp_f = (float *)malloc(n_el * sizeof(float));
+        MK_ASSERT(work != NULL && orig != NULL && exp_f != NULL);
+        for (idx = 0u; idx < n_el; ++idx) {
+            orig[idx] = mk_read_f32_le(in_b + idx * 4u);
+            work[idx] = orig[idx];
+            exp_f[idx] = mk_read_f32_le(out_b + idx * 4u);
+        }
+
+        memset(&rp, 0, sizeof(rp));
+        if (strcmp(style_s, "gemma4_proportional") == 0) rp.style = MK_ROPE_PROPORTIONAL;
+        else if (strcmp(style_s, "neox") == 0) rp.style = MK_ROPE_NEOX;
+        else if (strcmp(style_s, "norm") == 0) rp.style = MK_ROPE_NORM;
+        else MK_ASSERT(0);
+        rp.head_dim = (size_t)hd;
+        rp.rope_dim = (size_t)rd;
+        rp.rope_base = base;
+        rp.freq_scale = fscale;
+
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(work, (size_t)n_vecs, delta_pos, &rp), MK_OK);
+        for (idx = 0u; idx < n_el; ++idx) {
+            MK_ASSERT(fabs((double)work[idx] - (double)exp_f[idx]) <= tol);
+        }
+        /* Verify bit-identical unrotated dims! */
+        if (rp.style == MK_ROPE_PROPORTIONAL) {
+            size_t v_i;
+            for (v_i = 0u; v_i < (size_t)n_vecs; ++v_i) {
+                for (idx = (size_t)rd / 2u; idx < (size_t)hd / 2u; ++idx) {
+                    MK_ASSERT(memcmp(&work[v_i * (size_t)hd + idx],
+                                     &orig[v_i * (size_t)hd + idx], 4u) == 0);
+                    MK_ASSERT(memcmp(&work[v_i * (size_t)hd + (size_t)hd / 2u + idx],
+                                     &orig[v_i * (size_t)hd + (size_t)hd / 2u + idx], 4u) == 0);
+                }
+            }
+        } else {
+            size_t v_i;
+            for (v_i = 0u; v_i < (size_t)n_vecs; ++v_i) {
+                for (idx = (size_t)rd; idx < (size_t)hd; ++idx) {
+                    MK_ASSERT(memcmp(&work[v_i * (size_t)hd + idx],
+                                     &orig[v_i * (size_t)hd + idx], 4u) == 0);
+                }
+            }
+        }
+        free(work); free(orig); free(exp_f);
+        mk_free(in_b); mk_free(out_b);
+        n_rope++;
+    }
+    MK_ASSERT(n_rope == 3);
+
+    /* 4. Security / HMAC golden + bound bundle + negative_security */
+    {
+        size_t sec_s = 0u, sec_e = 0u, hg_s = 0u, hg_e = 0u, bb_s = 0u, bb_e = 0u;
+        char mpath[256], key_s[128], ppath[256], rpath[256], fppath[256];
+        char exp_comb[80], exp_psha[80], exp_rsha[80], exp_sys[80], exp_vob[80];
+        int64_t exp_crc = 0;
+        uint8_t *mb = NULL, *pb = NULL, *rb = NULL, *fpb = NULL;
+        size_t ml = 0u, pl = 0u, rl = 0u, fpl = 0u;
+        uint8_t dig[32];
+        char got_hex[65], obs_vob[80];
+        mk_security_expectations_t exp;
+
+        MK_ASSERT(json_find_container_span(vj, 0u, vjson_len, "security", '{', '}', &sec_s, &sec_e));
+        MK_ASSERT(json_find_container_span(vj, sec_s, sec_e, "hmac_golden", '{', '}', &hg_s, &hg_e));
+        MK_ASSERT(json_get_string(vj, hg_s, hg_e, "manifest_path", mpath, sizeof(mpath)));
+        MK_ASSERT(json_get_string(vj, hg_s, hg_e, "hmac_key_utf8", key_s, sizeof(key_s)));
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, mpath, 1024u * 1024u, &mb, &ml), MK_OK);
+        MK_ASSERT_STATUS(mk_verify_manifest_json_hmac(mb, ml, (const uint8_t *)key_s, strlen(key_s)), MK_OK);
+        /* Also verify compact JSON manifest with trailing newline passes (whitespace sliced cleanly) */
+        {
+            uint8_t *mb_nl = (uint8_t *)malloc(ml + 2u);
+            MK_ASSERT(mb_nl != NULL);
+            memcpy(mb_nl, mb, ml);
+            mb_nl[ml] = '\n';
+            mb_nl[ml + 1u] = '\0';
+            MK_ASSERT_STATUS(
+                mk_verify_manifest_json_hmac(mb_nl, ml + 1u, (const uint8_t *)key_s, strlen(key_s)),
+                MK_OK);
+            /* Trailing non-whitespace garbage still fails closed */
+            mb_nl[ml] = 'X';
+            MK_ASSERT_STATUS(
+                mk_verify_manifest_json_hmac(mb_nl, ml + 1u, (const uint8_t *)key_s, strlen(key_s)),
+                MK_ERR_TRAILING_BYTES);
+            free(mb_nl);
+        }
+        /* Negative: wrong_hmac_key must fail closed */
+        MK_ASSERT_STATUS(mk_verify_manifest_json_hmac(mb, ml, (const uint8_t *)"wrong-hmac-key", 14u), MK_ERR_HMAC_MISMATCH);
+        mk_free(mb);
+        n_sec++;
+
+        MK_ASSERT(json_find_container_span(vj, sec_s, sec_e, "bound_bundle", '{', '}', &bb_s, &bb_e));
+        MK_ASSERT(json_get_string(vj, bb_s, bb_e, "manifest_path", mpath, sizeof(mpath)));
+        MK_ASSERT(json_get_string(vj, bb_s, bb_e, "page_path", ppath, sizeof(ppath)));
+        MK_ASSERT(json_get_string(vj, bb_s, bb_e, "raw_path", rpath, sizeof(rpath)));
+        MK_ASSERT(json_get_string(vj, bb_s, bb_e, "base_fingerprint_path", fppath, sizeof(fppath)));
+        MK_ASSERT(json_get_string(vj, bb_s, bb_e, "hmac_key_utf8", key_s, sizeof(key_s)));
+        MK_ASSERT(json_get_string(vj, bb_s, bb_e, "expected_combined_checksum", exp_comb, sizeof(exp_comb)));
+        MK_ASSERT(json_get_string(vj, bb_s, bb_e, "expected_page_sha256", exp_psha, sizeof(exp_psha)));
+        MK_ASSERT(json_get_string(vj, bb_s, bb_e, "expected_raw_sha256", exp_rsha, sizeof(exp_rsha)));
+        MK_ASSERT(json_get_string(vj, bb_s, bb_e, "expected_system_prompt_sha256", exp_sys, sizeof(exp_sys)));
+        MK_ASSERT(json_get_string(vj, bb_s, bb_e, "expected_vo_basis_sha256", exp_vob, sizeof(exp_vob)));
+        MK_ASSERT(json_get_i64(vj, bb_s, bb_e, "expected_crc32", &exp_crc));
+
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, mpath, 1024u * 1024u, &mb, &ml), MK_OK);
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, ppath, MK_MAX_PAGE_BYTES, &pb, &pl), MK_OK);
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, rpath, 1024u * 1024u, &rb, &rl), MK_OK);
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, fppath, 1024u * 1024u, &fpb, &fpl), MK_OK);
+
+        /* Verify manifest HMAC-SHA256 */
+        MK_ASSERT_STATUS(mk_verify_manifest_json_hmac(mb, ml, (const uint8_t *)key_s, strlen(key_s)), MK_OK);
+        /* Verify raw SHA-256 & combined checksum sha256(raw || 0x01 || page) */
+        mk_sha256(rb, rl, dig); mk_hex_encode(dig, 32u, got_hex);
+        MK_ASSERT(strcmp(got_hex, exp_rsha) == 0);
+        MK_ASSERT_STATUS(mk_combined_page_checksum(rb, rl, pb, pl, dig), MK_OK);
+        mk_hex_encode(dig, 32u, got_hex);
+        MK_ASSERT(strcmp(got_hex, exp_comb) == 0);
+        /* Verify mindfall_base_fingerprint.json vo_basis_sha256 + full page security */
+        MK_ASSERT(json_get_string((const char *)fpb, 0u, fpl, "vo_basis_sha256", obs_vob, sizeof(obs_vob)));
+        memset(&exp, 0, sizeof(exp));
+        exp.check_crc32 = 1;
+        exp.expected_crc32 = (uint32_t)exp_crc;
+        exp.expected_sha256_hex = exp_psha;
+        exp.expected_system_prompt_sha256 = exp_sys;
+        exp.observed_system_prompt_sha256 = exp_sys;
+        exp.expected_base_fingerprint_hex = exp_vob;
+        exp.observed_base_fingerprint_hex = obs_vob;
+        MK_ASSERT_STATUS(mk_verify_page_security(pb, pl, &exp), MK_OK);
+
+        /* Negative security: system_prompt_sha256 mismatch, base_fingerprint mismatch, missing provenance */
+        exp.observed_system_prompt_sha256 = "0000000000000000000000000000000000000000000000000000000000000000";
+        MK_ASSERT_STATUS(mk_verify_page_security(pb, pl, &exp), MK_ERR_SECURITY);
+        exp.observed_system_prompt_sha256 = exp_sys;
+        exp.observed_base_fingerprint_hex = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        MK_ASSERT_STATUS(mk_verify_page_security(pb, pl, &exp), MK_ERR_SECURITY);
+        exp.observed_base_fingerprint_hex = NULL;
+        MK_ASSERT_STATUS(mk_verify_page_security(pb, pl, &exp), MK_ERR_SECURITY);
+
+        /* Negative security: corrupt_crc32 fixture */
+        {
+            uint8_t *cb = NULL;
+            size_t cl = 0u;
+            MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, "negative/mkkv_corrupt_crc32.mkkv",
+                                                   MK_MAX_PAGE_BYTES, &cb, &cl), MK_OK);
+            exp.expected_sha256_hex = NULL;
+            exp.observed_base_fingerprint_hex = obs_vob;
+            MK_ASSERT_STATUS(mk_verify_page_security(cb, cl, &exp), MK_ERR_CRC_MISMATCH);
+            mk_free(cb);
+        }
+
+        mk_free(mb); mk_free(pb); mk_free(rb); mk_free(fpb);
+        n_sec++;
+    }
+    MK_ASSERT(n_sec == 2);
+
+    mk_free(vjson_bytes);
+    printf("    conformance parity verified: %d positive, %d negative, %d RoPE, %d security bundles\n",
+           n_pos, n_neg, n_rope, n_sec);
+}
+
+int main(int argc, char **argv) {
+    const char *env_dir = getenv("MONGRELKV_CONFORMANCE_DIR");
+    int i;
+    if (env_dir != NULL && env_dir[0] != '\0') {
+        g_conformance_dir = env_dir;
+    }
+    for (i = 1; i + 1 < argc; ++i) {
+        if (strcmp(argv[i], "--conformance") == 0) {
+            g_conformance_dir = argv[i + 1];
+            ++i;
+        }
+    }
+
+    printf("Running mongrelkv.h C11 unit, security, & conformance tests...\n");
+    RUN_TEST(test_crypto_crc_sha_hmac_and_security);
+    RUN_TEST(test_fp16_bf16_and_nan_inf_rejection);
+    RUN_TEST(test_mkkv_v1_and_v2_roundtrip_and_signed_int4_nibbles);
+    RUN_TEST(test_mhsp_v1_v2_and_subnormal_tail_quant);
+    RUN_TEST(test_chsp_v1_v2_roundtrip_and_pure_nope);
+    RUN_TEST(test_rope_rebasing_all_styles_and_guards);
+    RUN_TEST(test_adversarial_negatives_fail_closed);
+    RUN_TEST(test_confined_posix_loader);
+    RUN_TEST(test_official_conformance_suite);
+
+    printf("C11 tests: %d run, %d failed\n", g_tests_run, g_tests_failed);
+    return (g_tests_failed == 0) ? 0 : 1;
+}

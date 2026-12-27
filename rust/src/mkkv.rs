@@ -1,0 +1,1099 @@
+//! Canonical `MKKV` v1 / v2 binary sparse attention KV-cache page codec.
+//!
+//! Wire format (all integers little-endian):
+//! - Fixed 20-byte header (`<4sHBBHHIHH`):
+//!   `magic="MKKV"`, `version` (`1` or `2`), `scope_id`, `quant_id`,
+//!   `group_size`, `n_kv_heads`, `n_tokens`, `n_layers`, `flags` (`0`).
+//! - `MKKV` v1 (`version=1`): `quant_id` in `{0=bf16, 1=int8_g32, 2=int4_g32}`;
+//!   each layer has a 22-byte descriptor (`<HHBBIIII`: `layer_id`, `head_dim`,
+//!   `is_global`, `reserved=0`, `k_len`, `v_len`, `ks_len`, `vs_len`).
+//! - `MKKV` v2 (`version=2`, mixed per-layer precision): header `quant_id=0xFF`,
+//!   `group_size=0`; each layer has a 24-byte descriptor (`<HHBBBBIIII`:
+//!   `layer_id`, `head_dim`, `layer_quant_id` in `{1=bf16, 2=int8_g32, 3=int4_g32}`,
+//!   `layer_group_size` in `{0, 32}`, `reserved0=0`, `reserved1=0`, `k_len`,
+//!   `v_len`, `ks_len`, `vs_len`).
+//! - Immediately after each descriptor follow `k_data`, `v_data`, `k_scales_f16`,
+//!   and `v_scales_f16`.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    bf16_is_non_finite, bf16_to_f32, f16_is_non_finite, f16_to_f32, f32_to_bf16, f32_to_f16, Error,
+    Result,
+};
+
+/// 4-byte binary header magic for `MKKV` v1/v2 pages.
+pub const MKKV_MAGIC: [u8; 4] = *b"MKKV";
+/// Wire version 1 (uniform page-level quantization).
+pub const MKKV_VERSION_V1: u16 = 1;
+/// Wire version 2 (mixed per-layer quantization).
+pub const MKKV_VERSION_V2: u16 = 2;
+/// Header `quant_id` sentinel for mixed per-layer v2 pages.
+pub const MKKV_QUANT_MIXED_V2: u8 = 0xFF;
+/// Hard ceiling on one encoded or decoded `MKKV` blob (256 MiB).
+pub const MAX_MKKV_BLOB_BYTES: usize = 256 * 1024 * 1024;
+/// Fixed header size in bytes (`<4sHBBHHIHH`).
+pub const MKKV_HEADER_BYTES: usize = 20;
+/// Fixed v1 per-layer descriptor size in bytes (`<HHBBIIII`).
+pub const MKKV_V1_LAYER_DESC_BYTES: usize = 22;
+/// Fixed v2 per-layer descriptor size in bytes (`<HHBBBBIIII`).
+pub const MKKV_V2_LAYER_DESC_BYTES: usize = 24;
+
+/// Default Bolt E4B KV-cache geometry constants.
+pub const BOLT_KV_HEADS: u16 = 2;
+pub const BOLT_LOCAL_HEAD_DIM: u16 = 256;
+pub const BOLT_GLOBAL_HEAD_DIM: u16 = 512;
+pub const BOLT_SLIDING_WINDOW_TOKENS: usize = 512;
+pub const BOLT_GLOBAL_ROPE_DIM: usize = 128;
+pub const BOLT_GLOBAL_ROPE_BASE: f64 = 1_000_000.0;
+
+/// Quantization layout for `MKKV` v1/v2 K and V tensors.
+///
+/// NOTE: Wire IDs intentionally differ between v1 headers and v2 layer descriptors:
+/// - v1 header `quant_id` (`from_v1_u8` / `as_v1_u8`): `0=bf16, 1=int8_g32, 2=int4_g32`.
+/// - v2 layer `layer_quant_id` (`from_v2_u8` / `as_v2_u8`): `1=bf16, 2=int8_g32, 3=int4_g32`
+///   (`0` fails closed in v2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KvQuantKind {
+    Bf16 = 0,
+    Int8Group32 = 1,
+    Int4Group32 = 2,
+}
+
+impl KvQuantKind {
+    /// Decode a v1 header `quant_id` (`0=bf16, 1=int8_g32, 2=int4_g32`).
+    pub const fn from_v1_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Bf16),
+            1 => Some(Self::Int8Group32),
+            2 => Some(Self::Int4Group32),
+            _ => None,
+        }
+    }
+
+    /// Encode a v1 header `quant_id` (`0=bf16, 1=int8_g32, 2=int4_g32`).
+    pub const fn as_v1_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decode a v2 per-layer `layer_quant_id` (`1=bf16, 2=int8_g32, 3=int4_g32`; `0` fails closed).
+    pub const fn from_v2_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Bf16),
+            2 => Some(Self::Int8Group32),
+            3 => Some(Self::Int4Group32),
+            _ => None,
+        }
+    }
+
+    /// Encode a v2 per-layer `layer_quant_id` (`1=bf16, 2=int8_g32, 3=int4_g32`).
+    pub const fn as_v2_u8(self) -> u8 {
+        match self {
+            Self::Bf16 => 1,
+            Self::Int8Group32 => 2,
+            Self::Int4Group32 => 3,
+        }
+    }
+
+    pub const fn group_size(self) -> u16 {
+        match self {
+            Self::Bf16 => 0,
+            Self::Int8Group32 | Self::Int4Group32 => 32,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Int8Group32 => "int8_g32",
+            Self::Int4Group32 => "int4_g32",
+        }
+    }
+}
+
+/// Canonical layer-scope presets encoded in the `scope_id` header byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MongrelKvScope {
+    #[serde(rename = "full_0_23")]
+    Full0To23,
+    #[serde(rename = "top_17_23")]
+    Top17To23,
+    #[serde(rename = "donor_22_23")]
+    Donor22To23,
+    #[serde(rename = "donor_23_only")]
+    Donor23Only,
+    #[serde(rename = "fa_5_11_17_23")]
+    Fa5To23GlobalOnly,
+    #[serde(rename = "fa_plus_22")]
+    FaPlus22,
+    #[serde(rename = "fa_plus_top17")]
+    FaPlusTop17,
+    #[serde(rename = "top_11_23")]
+    Top11To23,
+}
+
+impl MongrelKvScope {
+    /// Owning decoder layer indices included in this scope, sorted ascending.
+    pub const fn layer_ids(self) -> &'static [u16] {
+        match self {
+            Self::Full0To23 => &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23,
+            ],
+            Self::Top17To23 => &[17, 18, 19, 20, 21, 22, 23],
+            Self::Donor22To23 => &[22, 23],
+            Self::Donor23Only => &[23],
+            Self::Fa5To23GlobalOnly => &[5, 11, 17, 23],
+            Self::FaPlus22 => &[5, 11, 17, 22, 23],
+            Self::FaPlusTop17 => &[5, 11, 17, 18, 19, 20, 21, 22, 23],
+            Self::Top11To23 => &[11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
+        }
+    }
+
+    /// Returns `true` for Bolt E4B global full-attention layers.
+    pub const fn is_global_layer(layer: u16) -> bool {
+        matches!(layer, 5 | 11 | 17 | 23 | 29 | 35 | 41)
+    }
+
+    /// Canonical wire `scope_id`.
+    pub const fn to_wire_id(self) -> u8 {
+        match self {
+            Self::Full0To23 => 0,
+            Self::Top17To23 => 1,
+            Self::Donor22To23 => 2,
+            Self::Donor23Only => 3,
+            Self::Fa5To23GlobalOnly => 4,
+            Self::FaPlus22 => 5,
+            Self::FaPlusTop17 => 6,
+            Self::Top11To23 => 7,
+        }
+    }
+
+    /// Decode a wire `scope_id`; unknown IDs fail closed.
+    pub fn from_wire_id(id: u8) -> Result<Self> {
+        match id {
+            0 => Ok(Self::Full0To23),
+            1 => Ok(Self::Top17To23),
+            2 => Ok(Self::Donor22To23),
+            3 => Ok(Self::Donor23Only),
+            4 => Ok(Self::Fa5To23GlobalOnly),
+            5 => Ok(Self::FaPlus22),
+            6 => Ok(Self::FaPlusTop17),
+            7 => Ok(Self::Top11To23),
+            other => Err(Error::Validation(format!("unknown MKKV scope_id {other}"))),
+        }
+    }
+
+    /// Stable manifest / CLI name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full0To23 => "full_0_23",
+            Self::Top17To23 => "top_17_23",
+            Self::Donor22To23 => "donor_22_23",
+            Self::Donor23Only => "donor_23_only",
+            Self::Fa5To23GlobalOnly => "fa_5_11_17_23",
+            Self::FaPlus22 => "fa_plus_22",
+            Self::FaPlusTop17 => "fa_plus_top17",
+            Self::Top11To23 => "top_11_23",
+        }
+    }
+}
+
+/// KV-cache geometry describing owning local/global attention layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoltKvGeometry {
+    pub local_owning_layers: usize,
+    pub global_owning_layers: usize,
+    pub local_nkv: usize,
+    pub local_head_dim: usize,
+    pub global_nkv: usize,
+    pub global_head_dim: usize,
+    pub sliding_window_tokens: usize,
+}
+
+impl BoltKvGeometry {
+    pub const fn bolt_e4b() -> Self {
+        Self {
+            local_owning_layers: 20,
+            global_owning_layers: 4,
+            local_nkv: BOLT_KV_HEADS as usize,
+            local_head_dim: BOLT_LOCAL_HEAD_DIM as usize,
+            global_nkv: BOLT_KV_HEADS as usize,
+            global_head_dim: BOLT_GLOBAL_HEAD_DIM as usize,
+            sliding_window_tokens: BOLT_SLIDING_WINDOW_TOKENS,
+        }
+    }
+}
+
+/// One owning decoder layer's packed K/V payload inside an `MKKV` v1 or v2 page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MkkvLayer {
+    pub layer_id: u16,
+    pub head_dim: u16,
+    pub is_global: bool,
+    /// `None` for v1 uniform pages, `Some(layer_quant)` for v2 mixed-precision pages.
+    pub quant: Option<KvQuantKind>,
+    pub k_data: Vec<u8>,
+    pub v_data: Vec<u8>,
+    pub k_scales_f16: Vec<u8>,
+    pub v_scales_f16: Vec<u8>,
+}
+
+impl MkkvLayer {
+    /// Effective quantization kind for this layer given the page-level default.
+    pub const fn effective_quant(&self, page_quant: KvQuantKind) -> KvQuantKind {
+        match self.quant {
+            Some(q) => q,
+            None => page_quant,
+        }
+    }
+}
+
+/// Decoded and validated `MKKV` v1 or v2 page payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MkkvPage {
+    pub scope: MongrelKvScope,
+    pub quant: KvQuantKind,
+    pub group_size: u16,
+    pub n_tokens: u32,
+    pub n_kv_heads: u16,
+    pub is_mixed_v2: bool,
+    pub layers: Vec<MkkvLayer>,
+}
+
+impl MkkvPage {
+    /// Canonical quantization label (`"mixed_v2"` for v2, otherwise v1 quant name).
+    pub const fn effective_quant_str(&self) -> &'static str {
+        if self.is_mixed_v2 {
+            "mixed_v2"
+        } else {
+            self.quant.as_str()
+        }
+    }
+
+    /// Returns `true` if any layer in this page is a local SWA layer (`!is_global`).
+    pub fn has_local_layers(&self) -> bool {
+        self.layers.iter().any(|l| !l.is_global)
+    }
+
+    /// Total byte size if all K and V tensors are materialized in FP32.
+    pub fn decoded_f32_bytes(&self) -> Result<usize> {
+        let mut total = 0usize;
+        for l in &self.layers {
+            let n_el = (self.n_tokens as usize)
+                .checked_mul(self.n_kv_heads as usize)
+                .and_then(|v| v.checked_mul(l.head_dim as usize))
+                .ok_or_else(|| Error::Validation("MKKV element count overflow".into()))?;
+            let layer_bytes = n_el
+                .checked_mul(8) // K (4 B) + V (4 B)
+                .ok_or_else(|| Error::Validation("MKKV FP32 byte size overflow".into()))?;
+            total = total
+                .checked_add(layer_bytes)
+                .ok_or_else(|| Error::Validation("MKKV total FP32 byte size overflow".into()))?;
+        }
+        Ok(total)
+    }
+}
+
+/// Decoded `(layers_k_f32, layers_v_f32)` FP32 tensor pair.
+pub type DecodedMkkvPage = (Vec<Vec<f32>>, Vec<Vec<f32>>);
+
+/// Exact `(data_len, scales_len)` expected for one K (or V) tensor.
+pub fn expected_layer_lengths(
+    quant: KvQuantKind,
+    n_tokens: u32,
+    n_kv_heads: u16,
+    head_dim: u16,
+) -> Result<(usize, usize)> {
+    if n_tokens == 0 {
+        return Err(Error::Validation("MKKV n_tokens must be >= 1".into()));
+    }
+    if n_kv_heads == 0 || head_dim == 0 {
+        return Err(Error::Validation(
+            "MKKV n_kv_heads and head_dim must be >= 1".into(),
+        ));
+    }
+    let n_el = (n_tokens as usize)
+        .checked_mul(n_kv_heads as usize)
+        .and_then(|v| v.checked_mul(head_dim as usize))
+        .ok_or_else(|| Error::Validation("MKKV element count overflow".into()))?;
+    match quant {
+        KvQuantKind::Bf16 => {
+            let data_len = n_el
+                .checked_mul(2)
+                .ok_or_else(|| Error::Validation("MKKV BF16 byte size overflow".into()))?;
+            Ok((data_len, 0))
+        }
+        KvQuantKind::Int8Group32 => {
+            if !head_dim.is_multiple_of(32) {
+                return Err(Error::Validation(format!(
+                    "MKKV int8_g32 head_dim ({head_dim}) must be a multiple of 32"
+                )));
+            }
+            let scales_len = (n_el / 32)
+                .checked_mul(2)
+                .ok_or_else(|| Error::Validation("MKKV int8_g32 scales size overflow".into()))?;
+            Ok((n_el, scales_len))
+        }
+        KvQuantKind::Int4Group32 => {
+            if !head_dim.is_multiple_of(32) {
+                return Err(Error::Validation(format!(
+                    "MKKV int4_g32 head_dim ({head_dim}) must be a multiple of 32"
+                )));
+            }
+            if !n_el.is_multiple_of(2) {
+                return Err(Error::Validation(
+                    "MKKV int4_g32 element count must be even".into(),
+                ));
+            }
+            let scales_len = (n_el / 32)
+                .checked_mul(2)
+                .ok_or_else(|| Error::Validation("MKKV int4_g32 scales size overflow".into()))?;
+            Ok((n_el / 2, scales_len))
+        }
+    }
+}
+
+fn validate_tensor_numeric(
+    data: &[u8],
+    scales_f16: &[u8],
+    quant: KvQuantKind,
+    label: &str,
+) -> Result<()> {
+    match quant {
+        KvQuantKind::Bf16 => {
+            for chunk in data.chunks_exact(2) {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                if bf16_is_non_finite(bits) {
+                    return Err(Error::Validation(format!(
+                        "{label} contains non-finite BF16 value (0x{bits:04x})"
+                    )));
+                }
+            }
+        }
+        KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => {
+            for chunk in scales_f16.chunks_exact(2) {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                if f16_is_non_finite(bits) {
+                    return Err(Error::Validation(format!(
+                        "{label} contains non-finite FP16 scale (0x{bits:04x})"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_mkkv_page(page: &MkkvPage, strict_bolt_geometry: bool) -> Result<()> {
+    let geom = BoltKvGeometry::bolt_e4b();
+    if page.n_tokens == 0 {
+        return Err(Error::Validation("MKKV n_tokens must be >= 1".into()));
+    }
+    if page.n_kv_heads == 0 {
+        return Err(Error::Validation("MKKV n_kv_heads must be >= 1".into()));
+    }
+    if strict_bolt_geometry
+        && (page.n_kv_heads as usize != geom.local_nkv
+            || page.n_kv_heads as usize != geom.global_nkv)
+    {
+        return Err(Error::Validation(format!(
+            "MKKV n_kv_heads ({}) does not match Bolt E4B ({})",
+            page.n_kv_heads, geom.local_nkv
+        )));
+    }
+    if page.is_mixed_v2 {
+        if page.group_size != 0 {
+            return Err(Error::Validation(format!(
+                "MKKV v2 header group_size ({}) must be 0",
+                page.group_size
+            )));
+        }
+    } else {
+        let expected_gs = page.quant.group_size();
+        if page.group_size != expected_gs {
+            return Err(Error::Validation(format!(
+                "MKKV group_size ({}) does not match {} (expected {expected_gs})",
+                page.group_size,
+                page.quant.as_str()
+            )));
+        }
+    }
+
+    let expected_layers = page.scope.layer_ids();
+    if page.layers.len() != expected_layers.len() {
+        return Err(Error::Validation(format!(
+            "MKKV layer count ({}) does not match scope {} ({})",
+            page.layers.len(),
+            page.scope.as_str(),
+            expected_layers.len()
+        )));
+    }
+
+    let mut seen = BTreeSet::new();
+    for (idx, layer) in page.layers.iter().enumerate() {
+        let exp_id = expected_layers[idx];
+        if layer.layer_id != exp_id {
+            return Err(Error::Validation(format!(
+                "MKKV layer[{idx}] id ({}) does not match expected {exp_id} for scope {}",
+                layer.layer_id,
+                page.scope.as_str()
+            )));
+        }
+        if !seen.insert(layer.layer_id) {
+            return Err(Error::Validation(format!(
+                "MKKV duplicate layer_id {}",
+                layer.layer_id
+            )));
+        }
+        let eff_quant = if page.is_mixed_v2 {
+            layer.quant.ok_or_else(|| {
+                Error::Validation(format!(
+                    "MKKV v2 layer {exp_id} missing explicit per-layer quant"
+                ))
+            })?
+        } else {
+            if let Some(lq) = layer.quant {
+                if lq != page.quant {
+                    return Err(Error::Validation(format!(
+                        "MKKV v1 layer {exp_id} quant {} conflicts with page quant {}",
+                        lq.as_str(),
+                        page.quant.as_str()
+                    )));
+                }
+            }
+            page.quant
+        };
+
+        let exp_global = MongrelKvScope::is_global_layer(exp_id);
+        if strict_bolt_geometry {
+            if layer.is_global != exp_global {
+                return Err(Error::Validation(format!(
+                    "MKKV layer {exp_id} is_global={} does not match expected {exp_global}",
+                    layer.is_global
+                )));
+            }
+            let exp_head_dim = if exp_global {
+                geom.global_head_dim
+            } else {
+                geom.local_head_dim
+            } as u16;
+            if layer.head_dim != exp_head_dim {
+                return Err(Error::Validation(format!(
+                    "MKKV layer {exp_id} head_dim ({}) does not match expected {exp_head_dim}",
+                    layer.head_dim
+                )));
+            }
+        }
+
+        let (exp_data_len, exp_scales_len) =
+            expected_layer_lengths(eff_quant, page.n_tokens, page.n_kv_heads, layer.head_dim)?;
+        if layer.k_data.len() != exp_data_len || layer.v_data.len() != exp_data_len {
+            return Err(Error::Validation(format!(
+                "MKKV layer {exp_id} k/v byte length ({}/{}) != expected {exp_data_len}",
+                layer.k_data.len(),
+                layer.v_data.len()
+            )));
+        }
+        if layer.k_scales_f16.len() != exp_scales_len || layer.v_scales_f16.len() != exp_scales_len
+        {
+            return Err(Error::Validation(format!(
+                "MKKV layer {exp_id} k/v scale byte length ({}/{}) != expected {exp_scales_len}",
+                layer.k_scales_f16.len(),
+                layer.v_scales_f16.len()
+            )));
+        }
+        validate_tensor_numeric(
+            &layer.k_data,
+            &layer.k_scales_f16,
+            eff_quant,
+            &format!("MKKV layer {exp_id} K"),
+        )?;
+        validate_tensor_numeric(
+            &layer.v_data,
+            &layer.v_scales_f16,
+            eff_quant,
+            &format!("MKKV layer {exp_id} V"),
+        )?;
+    }
+    Ok(())
+}
+
+/// Pack a contiguous FP32 tensor into canonical `MKKV` `(data, scales_f16)` bytes.
+///
+/// Rejects any non-finite FP32 input or FP16 scale overflow.
+pub fn quantize_mkkv_tensor(values: &[f32], quant: KvQuantKind) -> Result<(Vec<u8>, Vec<u8>)> {
+    match quant {
+        KvQuantKind::Bf16 => {
+            let cap = values
+                .len()
+                .checked_mul(2)
+                .ok_or_else(|| Error::Validation("MKKV bf16 byte length overflow".into()))?;
+            let mut data = Vec::with_capacity(cap);
+            for &v in values {
+                if !v.is_finite() {
+                    return Err(Error::Validation(
+                        "MKKV quantization input contains non-finite value".into(),
+                    ));
+                }
+                let bits = f32_to_bf16(v);
+                if bf16_is_non_finite(bits) {
+                    return Err(Error::Validation(format!(
+                        "MKKV BF16 quantization overflowed to non-finite (value={v})"
+                    )));
+                }
+                data.extend_from_slice(&bits.to_le_bytes());
+            }
+            Ok((data, Vec::new()))
+        }
+        KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => {
+            if !values.len().is_multiple_of(32) {
+                return Err(Error::Validation(format!(
+                    "MKKV {} element count {} must be divisible by group_size=32",
+                    quant.as_str(),
+                    values.len()
+                )));
+            }
+            let qmax = if quant == KvQuantKind::Int8Group32 {
+                127.0f32
+            } else {
+                7.0f32
+            };
+            let n_groups = values.len() / 32;
+            let data_cap = if quant == KvQuantKind::Int8Group32 {
+                values.len()
+            } else {
+                values.len() / 2
+            };
+            let mut data = Vec::with_capacity(data_cap);
+            let mut scales = Vec::with_capacity(n_groups * 2);
+            for grp in values.chunks_exact(32) {
+                let mut amax = 0.0f32;
+                for &x in grp {
+                    if !x.is_finite() {
+                        return Err(Error::Validation(
+                            "MKKV quantization input contains non-finite value".into(),
+                        ));
+                    }
+                    amax = amax.max(x.abs());
+                }
+                let raw_scale = if amax > 0.0 { amax / qmax } else { 1.0 };
+                let s_bits = f32_to_f16(raw_scale);
+                let s_eff_raw = f16_to_f32(s_bits);
+                if !s_eff_raw.is_finite() {
+                    return Err(Error::Validation(format!(
+                        "MKKV quantization scale overflowed FP16 (amax={amax})"
+                    )));
+                }
+                scales.extend_from_slice(&s_bits.to_le_bytes());
+                let s_eff = if s_eff_raw > 0.0 { s_eff_raw } else { 1.0 };
+                if quant == KvQuantKind::Int8Group32 {
+                    for &x in grp {
+                        let q = (x / s_eff).round_ties_even().clamp(-127.0, 127.0) as i8;
+                        data.push(q as u8);
+                    }
+                } else {
+                    for pair in grp.chunks_exact(2) {
+                        let q0 = (pair[0] / s_eff).round_ties_even().clamp(-8.0, 7.0) as i8;
+                        let q1 = (pair[1] / s_eff).round_ties_even().clamp(-8.0, 7.0) as i8;
+                        let packed = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
+                        data.push(packed);
+                    }
+                }
+            }
+            Ok((data, scales))
+        }
+    }
+}
+
+/// Dequantize one packed `MKKV` tensor into finite FP32 values.
+pub fn dequantize_mkkv_tensor_to_f32(
+    data: &[u8],
+    scales_f16: &[u8],
+    quant: KvQuantKind,
+    n_elements: usize,
+) -> Result<Vec<f32>> {
+    match quant {
+        KvQuantKind::Bf16 => {
+            let exp_bytes = n_elements
+                .checked_mul(2)
+                .ok_or_else(|| Error::Validation("MKKV bf16 size overflow".into()))?;
+            if data.len() != exp_bytes || !scales_f16.is_empty() {
+                return Err(Error::Validation(format!(
+                    "MKKV bf16 buffer length mismatch (data={}, scales={}, expected {exp_bytes}/0)",
+                    data.len(),
+                    scales_f16.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(n_elements);
+            for chunk in data.chunks_exact(2) {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                if bf16_is_non_finite(bits) {
+                    return Err(Error::Validation(format!(
+                        "MKKV BF16 payload contains non-finite value (0x{bits:04x})"
+                    )));
+                }
+                out.push(bf16_to_f32(bits));
+            }
+            Ok(out)
+        }
+        KvQuantKind::Int8Group32 => {
+            if !n_elements.is_multiple_of(32) {
+                return Err(Error::Validation(
+                    "MKKV int8_g32 n_elements must be divisible by 32".into(),
+                ));
+            }
+            let n_groups = n_elements / 32;
+            let exp_scales = n_groups
+                .checked_mul(2)
+                .ok_or_else(|| Error::Validation("MKKV int8_g32 scales overflow".into()))?;
+            if data.len() != n_elements || scales_f16.len() != exp_scales {
+                return Err(Error::Validation(format!(
+                    "MKKV int8_g32 buffer length mismatch (data={}, scales={}, expected {n_elements}/{exp_scales})",
+                    data.len(),
+                    scales_f16.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(n_elements);
+            for (grp, sb) in data.chunks_exact(32).zip(scales_f16.chunks_exact(2)) {
+                let s_bits = u16::from_le_bytes([sb[0], sb[1]]);
+                if f16_is_non_finite(s_bits) {
+                    return Err(Error::Validation(format!(
+                        "MKKV int8_g32 scale contains non-finite FP16 value (0x{s_bits:04x})"
+                    )));
+                }
+                let scale = f16_to_f32(s_bits);
+                for &b in grp {
+                    let v = (b as i8 as f32) * scale;
+                    if !v.is_finite() {
+                        return Err(Error::Validation(
+                            "MKKV int8_g32 dequantized non-finite value".into(),
+                        ));
+                    }
+                    out.push(v);
+                }
+            }
+            Ok(out)
+        }
+        KvQuantKind::Int4Group32 => {
+            if !n_elements.is_multiple_of(32) {
+                return Err(Error::Validation(
+                    "MKKV int4_g32 n_elements must be divisible by 32".into(),
+                ));
+            }
+            let n_groups = n_elements / 32;
+            let exp_scales = n_groups
+                .checked_mul(2)
+                .ok_or_else(|| Error::Validation("MKKV int4_g32 scales overflow".into()))?;
+            if data.len() != n_elements / 2 || scales_f16.len() != exp_scales {
+                return Err(Error::Validation(format!(
+                    "MKKV int4_g32 buffer length mismatch (data={}, scales={}, expected {}/{exp_scales})",
+                    data.len(),
+                    scales_f16.len(),
+                    n_elements / 2
+                )));
+            }
+            let mut out = Vec::with_capacity(n_elements);
+            for (grp, sb) in data.chunks_exact(16).zip(scales_f16.chunks_exact(2)) {
+                let s_bits = u16::from_le_bytes([sb[0], sb[1]]);
+                if f16_is_non_finite(s_bits) {
+                    return Err(Error::Validation(format!(
+                        "MKKV int4_g32 scale contains non-finite FP16 value (0x{s_bits:04x})"
+                    )));
+                }
+                let scale = f16_to_f32(s_bits);
+                for &packed in grp {
+                    let lo = ((packed as i8) << 4) >> 4;
+                    let hi = (packed as i8) >> 4;
+                    let v0 = (lo as f32) * scale;
+                    let v1 = (hi as f32) * scale;
+                    if !v0.is_finite() || !v1.is_finite() {
+                        return Err(Error::Validation(
+                            "MKKV int4_g32 dequantized non-finite value".into(),
+                        ));
+                    }
+                    out.push(v0);
+                    out.push(v1);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Encode a uniform-precision `MKKV` v1 page.
+pub fn encode_mkkv_v1(page: &MkkvPage) -> Result<Vec<u8>> {
+    if page.is_mixed_v2 {
+        return Err(Error::Validation(
+            "use encode_mkkv_v2 for mixed-precision MKKV v2 pages".into(),
+        ));
+    }
+    validate_mkkv_page(page, true)?;
+    let mut total = MKKV_HEADER_BYTES;
+    for l in &page.layers {
+        total = total
+            .checked_add(MKKV_V1_LAYER_DESC_BYTES)
+            .and_then(|v| v.checked_add(l.k_data.len()))
+            .and_then(|v| v.checked_add(l.v_data.len()))
+            .and_then(|v| v.checked_add(l.k_scales_f16.len()))
+            .and_then(|v| v.checked_add(l.v_scales_f16.len()))
+            .ok_or_else(|| Error::Validation("MKKV v1 encoded size overflow".into()))?;
+    }
+    if total > MAX_MKKV_BLOB_BYTES {
+        return Err(Error::Validation(format!(
+            "MKKV v1 blob size {total} exceeds limit {MAX_MKKV_BLOB_BYTES}"
+        )));
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&MKKV_MAGIC);
+    out.extend_from_slice(&MKKV_VERSION_V1.to_le_bytes());
+    out.push(page.scope.to_wire_id());
+    out.push(page.quant.as_v1_u8());
+    out.extend_from_slice(&page.group_size.to_le_bytes());
+    out.extend_from_slice(&page.n_kv_heads.to_le_bytes());
+    out.extend_from_slice(&page.n_tokens.to_le_bytes());
+    out.extend_from_slice(&(page.layers.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    for l in &page.layers {
+        let k_len = u32::try_from(l.k_data.len())
+            .map_err(|_| Error::Validation("MKKV k_data length exceeds u32".into()))?;
+        let v_len = u32::try_from(l.v_data.len())
+            .map_err(|_| Error::Validation("MKKV v_data length exceeds u32".into()))?;
+        let ks_len = u32::try_from(l.k_scales_f16.len())
+            .map_err(|_| Error::Validation("MKKV k_scales length exceeds u32".into()))?;
+        let vs_len = u32::try_from(l.v_scales_f16.len())
+            .map_err(|_| Error::Validation("MKKV v_scales length exceeds u32".into()))?;
+        out.extend_from_slice(&l.layer_id.to_le_bytes());
+        out.extend_from_slice(&l.head_dim.to_le_bytes());
+        out.push(u8::from(l.is_global));
+        out.push(0u8);
+        out.extend_from_slice(&k_len.to_le_bytes());
+        out.extend_from_slice(&v_len.to_le_bytes());
+        out.extend_from_slice(&ks_len.to_le_bytes());
+        out.extend_from_slice(&vs_len.to_le_bytes());
+        out.extend_from_slice(&l.k_data);
+        out.extend_from_slice(&l.v_data);
+        out.extend_from_slice(&l.k_scales_f16);
+        out.extend_from_slice(&l.v_scales_f16);
+    }
+    Ok(out)
+}
+
+/// Encode a mixed-precision `MKKV` v2 page.
+pub fn encode_mkkv_v2(page: &MkkvPage) -> Result<Vec<u8>> {
+    if !page.is_mixed_v2 {
+        return Err(Error::Validation(
+            "MKKV v2 page must have is_mixed_v2=true".into(),
+        ));
+    }
+    validate_mkkv_page(page, true)?;
+    let mut total = MKKV_HEADER_BYTES;
+    for l in &page.layers {
+        total = total
+            .checked_add(MKKV_V2_LAYER_DESC_BYTES)
+            .and_then(|v| v.checked_add(l.k_data.len()))
+            .and_then(|v| v.checked_add(l.v_data.len()))
+            .and_then(|v| v.checked_add(l.k_scales_f16.len()))
+            .and_then(|v| v.checked_add(l.v_scales_f16.len()))
+            .ok_or_else(|| Error::Validation("MKKV v2 encoded size overflow".into()))?;
+    }
+    if total > MAX_MKKV_BLOB_BYTES {
+        return Err(Error::Validation(format!(
+            "MKKV v2 blob size {total} exceeds limit {MAX_MKKV_BLOB_BYTES}"
+        )));
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&MKKV_MAGIC);
+    out.extend_from_slice(&MKKV_VERSION_V2.to_le_bytes());
+    out.push(page.scope.to_wire_id());
+    out.push(MKKV_QUANT_MIXED_V2);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&page.n_kv_heads.to_le_bytes());
+    out.extend_from_slice(&page.n_tokens.to_le_bytes());
+    out.extend_from_slice(&(page.layers.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    for l in &page.layers {
+        let lq = l.quant.ok_or_else(|| {
+            Error::Validation(format!("MKKV v2 layer {} missing quant", l.layer_id))
+        })?;
+        let k_len = u32::try_from(l.k_data.len())
+            .map_err(|_| Error::Validation("MKKV v2 k_data length exceeds u32".into()))?;
+        let v_len = u32::try_from(l.v_data.len())
+            .map_err(|_| Error::Validation("MKKV v2 v_data length exceeds u32".into()))?;
+        let ks_len = u32::try_from(l.k_scales_f16.len())
+            .map_err(|_| Error::Validation("MKKV v2 k_scales length exceeds u32".into()))?;
+        let vs_len = u32::try_from(l.v_scales_f16.len())
+            .map_err(|_| Error::Validation("MKKV v2 v_scales length exceeds u32".into()))?;
+        out.extend_from_slice(&l.layer_id.to_le_bytes());
+        out.extend_from_slice(&l.head_dim.to_le_bytes());
+        out.push(lq.as_v2_u8());
+        out.push(lq.group_size() as u8);
+        out.push(0u8);
+        out.push(0u8);
+        out.extend_from_slice(&k_len.to_le_bytes());
+        out.extend_from_slice(&v_len.to_le_bytes());
+        out.extend_from_slice(&ks_len.to_le_bytes());
+        out.extend_from_slice(&vs_len.to_le_bytes());
+        out.extend_from_slice(&l.k_data);
+        out.extend_from_slice(&l.v_data);
+        out.extend_from_slice(&l.k_scales_f16);
+        out.extend_from_slice(&l.v_scales_f16);
+    }
+    Ok(out)
+}
+
+/// Decode and strictly validate an `MKKV` v1 or v2 binary page (strict Bolt E4B geometry).
+pub fn decode_mkkv(bytes: &[u8]) -> Result<MkkvPage> {
+    decode_mkkv_with_options(bytes, true)
+}
+
+/// Decode and validate an `MKKV` v1 or v2 binary page, with optional Bolt E4B geometry enforcement.
+pub fn decode_mkkv_with_options(bytes: &[u8], strict_bolt_geometry: bool) -> Result<MkkvPage> {
+    if bytes.len() > MAX_MKKV_BLOB_BYTES {
+        return Err(Error::Validation(format!(
+            "MKKV blob length {} exceeds limit {MAX_MKKV_BLOB_BYTES}",
+            bytes.len()
+        )));
+    }
+    if bytes.len() < MKKV_HEADER_BYTES {
+        return Err(Error::Validation(format!(
+            "MKKV blob truncated: {} bytes < {MKKV_HEADER_BYTES}-byte header",
+            bytes.len()
+        )));
+    }
+    if bytes[0..4] != MKKV_MAGIC {
+        return Err(Error::Validation(
+            "MKKV magic mismatch (expected 'MKKV')".into(),
+        ));
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let scope = MongrelKvScope::from_wire_id(bytes[6])?;
+    let quant_byte = bytes[7];
+    let group_size = u16::from_le_bytes([bytes[8], bytes[9]]);
+    let n_kv_heads = u16::from_le_bytes([bytes[10], bytes[11]]);
+    let n_tokens = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let n_layers = u16::from_le_bytes([bytes[16], bytes[17]]) as usize;
+    let flags = u16::from_le_bytes([bytes[18], bytes[19]]);
+    if flags != 0 {
+        return Err(Error::Validation(format!(
+            "unsupported non-zero MKKV flags 0x{flags:04x}"
+        )));
+    }
+    let expected_layers = scope.layer_ids();
+    if n_layers != expected_layers.len() {
+        return Err(Error::Validation(format!(
+            "MKKV header n_layers ({n_layers}) != expected {} for scope {}",
+            expected_layers.len(),
+            scope.as_str()
+        )));
+    }
+
+    let take_slice = |cursor: &mut usize, len: usize, label: &str| -> Result<Vec<u8>> {
+        let end = cursor
+            .checked_add(len)
+            .ok_or_else(|| Error::Validation("MKKV slice offset overflow".into()))?;
+        if end > bytes.len() {
+            return Err(Error::Validation(format!(
+                "MKKV truncated {label}: need {len} bytes at offset {}",
+                *cursor
+            )));
+        }
+        let out = bytes[*cursor..end].to_vec();
+        *cursor = end;
+        Ok(out)
+    };
+
+    match version {
+        MKKV_VERSION_V1 => {
+            let quant = KvQuantKind::from_v1_u8(quant_byte).ok_or_else(|| {
+                Error::Validation(format!("unknown MKKV v1 quant_id {quant_byte}"))
+            })?;
+            let mut pos = MKKV_HEADER_BYTES;
+            let mut layers = Vec::with_capacity(n_layers);
+            for _ in 0..n_layers {
+                let desc_end = pos
+                    .checked_add(MKKV_V1_LAYER_DESC_BYTES)
+                    .ok_or_else(|| Error::Validation("MKKV offset overflow".into()))?;
+                if desc_end > bytes.len() {
+                    return Err(Error::Validation(
+                        "MKKV truncated v1 layer descriptor".into(),
+                    ));
+                }
+                let d = &bytes[pos..desc_end];
+                let layer_id = u16::from_le_bytes([d[0], d[1]]);
+                let head_dim = u16::from_le_bytes([d[2], d[3]]);
+                let is_global_byte = d[4];
+                if is_global_byte > 1 {
+                    return Err(Error::Validation(format!(
+                        "MKKV invalid is_global byte {is_global_byte}"
+                    )));
+                }
+                if d[5] != 0 {
+                    return Err(Error::Validation(format!(
+                        "MKKV non-zero reserved descriptor byte 0x{:02x}",
+                        d[5]
+                    )));
+                }
+                let k_len = u32::from_le_bytes([d[6], d[7], d[8], d[9]]) as usize;
+                let v_len = u32::from_le_bytes([d[10], d[11], d[12], d[13]]) as usize;
+                let ks_len = u32::from_le_bytes([d[14], d[15], d[16], d[17]]) as usize;
+                let vs_len = u32::from_le_bytes([d[18], d[19], d[20], d[21]]) as usize;
+                pos = desc_end;
+
+                let k_data = take_slice(&mut pos, k_len, "k_data")?;
+                let v_data = take_slice(&mut pos, v_len, "v_data")?;
+                let k_scales_f16 = take_slice(&mut pos, ks_len, "k_scales_f16")?;
+                let v_scales_f16 = take_slice(&mut pos, vs_len, "v_scales_f16")?;
+
+                layers.push(MkkvLayer {
+                    layer_id,
+                    head_dim,
+                    is_global: is_global_byte == 1,
+                    quant: None,
+                    k_data,
+                    v_data,
+                    k_scales_f16,
+                    v_scales_f16,
+                });
+            }
+            if pos != bytes.len() {
+                return Err(Error::Validation(format!(
+                    "MKKV trailing bytes after payload: {} unexpected byte(s)",
+                    bytes.len() - pos
+                )));
+            }
+            let page = MkkvPage {
+                scope,
+                quant,
+                group_size,
+                n_tokens,
+                n_kv_heads,
+                is_mixed_v2: false,
+                layers,
+            };
+            validate_mkkv_page(&page, strict_bolt_geometry)?;
+            Ok(page)
+        }
+        MKKV_VERSION_V2 => {
+            if quant_byte != MKKV_QUANT_MIXED_V2 {
+                return Err(Error::Validation(format!(
+                    "MKKV v2 header quant_id (0x{quant_byte:02x}) must be 0x{MKKV_QUANT_MIXED_V2:02x}"
+                )));
+            }
+            if group_size != 0 {
+                return Err(Error::Validation(format!(
+                    "MKKV v2 header group_size ({group_size}) must be 0"
+                )));
+            }
+            let mut pos = MKKV_HEADER_BYTES;
+            let mut layers = Vec::with_capacity(n_layers);
+            for _ in 0..n_layers {
+                let desc_end = pos
+                    .checked_add(MKKV_V2_LAYER_DESC_BYTES)
+                    .ok_or_else(|| Error::Validation("MKKV v2 offset overflow".into()))?;
+                if desc_end > bytes.len() {
+                    return Err(Error::Validation(
+                        "MKKV v2 truncated layer descriptor".into(),
+                    ));
+                }
+                let d = &bytes[pos..desc_end];
+                let layer_id = u16::from_le_bytes([d[0], d[1]]);
+                let head_dim = u16::from_le_bytes([d[2], d[3]]);
+                let lq = KvQuantKind::from_v2_u8(d[4]).ok_or_else(|| {
+                    Error::Validation(format!(
+                        "MKKV v2 layer {layer_id} invalid layer_quant_id {} (expected 1=bf16, 2=int8_g32, 3=int4_g32)",
+                        d[4]
+                    ))
+                })?;
+                let layer_gs = d[5];
+                let exp_gs = lq.group_size() as u8;
+                if layer_gs != exp_gs {
+                    return Err(Error::Validation(format!(
+                        "MKKV v2 layer {layer_id} layer_group_size ({layer_gs}) != expected {exp_gs} for {}",
+                        lq.as_str()
+                    )));
+                }
+                if d[6] != 0 || d[7] != 0 {
+                    return Err(Error::Validation(format!(
+                        "MKKV v2 layer {layer_id} non-zero reserved bytes (0x{:02x}, 0x{:02x})",
+                        d[6], d[7]
+                    )));
+                }
+                let k_len = u32::from_le_bytes([d[8], d[9], d[10], d[11]]) as usize;
+                let v_len = u32::from_le_bytes([d[12], d[13], d[14], d[15]]) as usize;
+                let ks_len = u32::from_le_bytes([d[16], d[17], d[18], d[19]]) as usize;
+                let vs_len = u32::from_le_bytes([d[20], d[21], d[22], d[23]]) as usize;
+                pos = desc_end;
+
+                let k_data = take_slice(&mut pos, k_len, "k_data")?;
+                let v_data = take_slice(&mut pos, v_len, "v_data")?;
+                let k_scales_f16 = take_slice(&mut pos, ks_len, "k_scales_f16")?;
+                let v_scales_f16 = take_slice(&mut pos, vs_len, "v_scales_f16")?;
+
+                layers.push(MkkvLayer {
+                    layer_id,
+                    head_dim,
+                    is_global: MongrelKvScope::is_global_layer(layer_id),
+                    quant: Some(lq),
+                    k_data,
+                    v_data,
+                    k_scales_f16,
+                    v_scales_f16,
+                });
+            }
+            if pos != bytes.len() {
+                return Err(Error::Validation(format!(
+                    "MKKV v2 trailing bytes after payload: {} unexpected byte(s)",
+                    bytes.len() - pos
+                )));
+            }
+            let page = MkkvPage {
+                scope,
+                quant: KvQuantKind::Bf16,
+                group_size: 0,
+                n_tokens,
+                n_kv_heads,
+                is_mixed_v2: true,
+                layers,
+            };
+            validate_mkkv_page(&page, strict_bolt_geometry)?;
+            Ok(page)
+        }
+        other => Err(Error::Validation(format!(
+            "unsupported MKKV version {other} (expected {MKKV_VERSION_V1} or {MKKV_VERSION_V2})"
+        ))),
+    }
+}
+
+/// Dequantize a single `MkkvLayer` into finite FP32 `(K, V)` vectors.
+pub fn dequantize_mkkv_layer_to_f32(
+    layer: &MkkvLayer,
+    page_quant: KvQuantKind,
+    n_tokens: u32,
+    n_kv_heads: u16,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let eff_quant = layer.effective_quant(page_quant);
+    let n_el = (n_tokens as usize)
+        .checked_mul(n_kv_heads as usize)
+        .and_then(|v| v.checked_mul(layer.head_dim as usize))
+        .ok_or_else(|| Error::Validation("MKKV layer element count overflow".into()))?;
+    let k = dequantize_mkkv_tensor_to_f32(&layer.k_data, &layer.k_scales_f16, eff_quant, n_el)?;
+    let v = dequantize_mkkv_tensor_to_f32(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?;
+    Ok((k, v))
+}
+
+/// Dequantize all layers in an `MkkvPage` into finite FP32 `(layers_k, layers_v)`.
+pub fn dequantize_mkkv_page_to_f32(page: &MkkvPage) -> Result<DecodedMkkvPage> {
+    let mut layers_k = Vec::with_capacity(page.layers.len());
+    let mut layers_v = Vec::with_capacity(page.layers.len());
+    for l in &page.layers {
+        let (k, v) = dequantize_mkkv_layer_to_f32(l, page.quant, page.n_tokens, page.n_kv_heads)?;
+        layers_k.push(k);
+        layers_v.push(v);
+    }
+    Ok((layers_k, layers_v))
+}

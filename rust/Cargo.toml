@@ -1,0 +1,24 @@
+[package]
+name = "mongrelkv"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT OR Apache-2.0"
+description = "Open-standard binary KV-cache (MKKV v1/v2) and hybrid recurrent-state (MHSP v1/v2, CHSP v1/v2) page codec, verifier, and RoPE rebaser."
+repository = "https://github.com/VisorCraft/MongrelKV"
+keywords = ["llm", "kv-cache", "inference", "mamba", "gdn"]
+categories = ["encoding", "science"]
+
+[dependencies]
+crc32fast = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
+thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

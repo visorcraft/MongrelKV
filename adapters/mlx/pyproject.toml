@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mongrelkv-mlx"
+version = "0.1.0"
+description = "Standalone Apple Silicon mlx-lm adapter for the MongrelKV (.mkkv v1/v2, MHSP, CHSP) open standard"
+readme = "README.md"
+license = { text = "MIT OR Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "mongrelkv>=0.1.0",
+    "mlx-lm>=0.22.0",
+    "numpy>=1.24.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/VisorCraft/MongrelKV"
+Repository = "https://github.com/VisorCraft/MongrelKV"
+
+[project.optional-dependencies]
+cpu = ["mlx[cpu]"]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+mongrelkv-mlx-generate = "mongrelkv_mlx.cli:main"
+mongrelkv-mlx-server = "mongrelkv_mlx.server:main"
+
+[tool.setuptools.packages.find]
+include = ["mongrelkv_mlx*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["F", "B006", "B007", "B904", "PLW0127"]

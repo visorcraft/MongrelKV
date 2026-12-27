@@ -1,0 +1,673 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+"""MongrelKV MKKV v1 (uniform) and v2 (mixed per-layer precision) binary codec."""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass
+from enum import IntEnum
+from typing import Dict, List, Mapping, Tuple, Union
+
+import numpy as np
+
+from .security import (
+    MAX_DECODED_BYTES,
+    MAX_HEAD_DIM,
+    MAX_MONGREL_KV_BLOB_BYTES,
+    MongrelKVValidationError,
+    bf16_bytes_to_f32,
+    f32_to_bf16_bytes,
+)
+
+MKKV_MAGIC = b"MKKV"
+MKKV_VERSION_V1 = 1
+MKKV_VERSION_V2 = 2
+MKKV_QUANT_MIXED_V2 = 0xFF
+MKKV_HEADER_FMT = "<4sHBBHHIHH"
+MKKV_HEADER_BYTES = struct.calcsize(MKKV_HEADER_FMT)  # 20
+MKKV_V1_LAYER_DESC_FMT = "<HHBBIIII"
+MKKV_V1_LAYER_DESC_BYTES = struct.calcsize(MKKV_V1_LAYER_DESC_FMT)  # 22
+MKKV_V2_LAYER_DESC_FMT = "<HHBBBBIIII"
+MKKV_V2_LAYER_DESC_BYTES = struct.calcsize(MKKV_V2_LAYER_DESC_FMT)  # 24
+
+BOLT_KV_HEADS = 2
+BOLT_LOCAL_HEAD_DIM = 256
+BOLT_GLOBAL_HEAD_DIM = 512
+
+GLOBAL_LAYERS = frozenset({5, 11, 17, 23, 29, 35, 41})
+
+SCOPE_LAYERS: Dict[str, Tuple[int, ...]] = {
+    "full_0_23": tuple(range(24)),
+    "top_17_23": (17, 18, 19, 20, 21, 22, 23),
+    "donor_22_23": (22, 23),
+    "donor_23_only": (23,),
+    "fa_5_11_17_23": (5, 11, 17, 23),
+    "fa_plus_22": (5, 11, 17, 22, 23),
+    "fa_plus_top17": (5, 11, 17, 18, 19, 20, 21, 22, 23),
+    "top_11_23": tuple(range(11, 24)),
+}
+
+SCOPE_TO_WIRE_ID: Dict[str, int] = {
+    "full_0_23": 0,
+    "top_17_23": 1,
+    "donor_22_23": 2,
+    "donor_23_only": 3,
+    "fa_5_11_17_23": 4,
+    "fa_plus_22": 5,
+    "fa_plus_top17": 6,
+    "top_11_23": 7,
+}
+WIRE_ID_TO_SCOPE: Dict[int, str] = {v: k for k, v in SCOPE_TO_WIRE_ID.items()}
+
+
+class KvQuantKind(IntEnum):
+    """MKKV tensor quantization kinds (v1 wire IDs are 0/1/2; v2 IDs are 1/2/3)."""
+
+    BF16 = 0
+    INT8_G32 = 1
+    INT4_G32 = 2
+
+    @classmethod
+    def from_v1_u8(cls, value: int) -> "KvQuantKind":
+        if value == 0:
+            return cls.BF16
+        if value == 1:
+            return cls.INT8_G32
+        if value == 2:
+            return cls.INT4_G32
+        raise MongrelKVValidationError(f"Unknown MKKV v1 quant_id {value}")
+
+    @classmethod
+    def from_v2_u8(cls, value: int) -> "KvQuantKind":
+        if value == 1:
+            return cls.BF16
+        if value == 2:
+            return cls.INT8_G32
+        if value == 3:
+            return cls.INT4_G32
+        raise MongrelKVValidationError(
+            f"Invalid MKKV v2 layer_quant_id {value} (expected 1=bf16, 2=int8_g32, 3=int4_g32)"
+        )
+
+    @classmethod
+    def from_str(cls, raw: str) -> "KvQuantKind":
+        norm = str(raw).strip().lower()
+        if norm == "bf16":
+            return cls.BF16
+        if norm == "int8_g32":
+            return cls.INT8_G32
+        if norm == "int4_g32":
+            return cls.INT4_G32
+        raise MongrelKVValidationError(f"Unknown MKKV quantization kind {raw!r}")
+
+    def as_v1_u8(self) -> int:
+        return int(self.value)
+
+    def as_v2_u8(self) -> int:
+        return int(self.value) + 1
+
+    @property
+    def group_size(self) -> int:
+        return 0 if self == KvQuantKind.BF16 else 32
+
+    @property
+    def label(self) -> str:
+        if self == KvQuantKind.BF16:
+            return "bf16"
+        if self == KvQuantKind.INT8_G32:
+            return "int8_g32"
+        return "int4_g32"
+
+
+def is_global_layer(layer_id: int) -> bool:
+    """Return True for global full-attention layers in Bolt E4B (42L)."""
+    return int(layer_id) in GLOBAL_LAYERS
+
+
+def scope_has_local_layers(scope: str) -> bool:
+    """Return True if the named MKKV scope contains any local SWA layer."""
+    if scope not in SCOPE_LAYERS:
+        raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
+    return any(not is_global_layer(lid) for lid in SCOPE_LAYERS[scope])
+
+
+def _expected_mkkv_layer_lengths(
+    quant: KvQuantKind, n_tokens: int, n_kv_heads: int, head_dim: int
+) -> Tuple[int, int]:
+    if n_tokens <= 0 or n_kv_heads <= 0 or head_dim <= 0:
+        raise MongrelKVValidationError(
+            f"Invalid MKKV geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads} head_dim={head_dim}"
+        )
+    if head_dim > MAX_HEAD_DIM or head_dim % 2 != 0:
+        raise MongrelKVValidationError(
+            f"Invalid MKKV head_dim {head_dim} (must be even and <= {MAX_HEAD_DIM})"
+        )
+    n_el = n_tokens * n_kv_heads * head_dim
+    if quant == KvQuantKind.BF16:
+        return n_el * 2, 0
+    if head_dim % 32 != 0:
+        raise MongrelKVValidationError(
+            f"MKKV {quant.label} head_dim ({head_dim}) must be a multiple of 32"
+        )
+    scales_len = (n_el // 32) * 2
+    if quant == KvQuantKind.INT8_G32:
+        return n_el, scales_len
+    if n_el % 2 != 0:
+        raise MongrelKVValidationError("MKKV int4_g32 element count must be even")
+    return n_el // 2, scales_len
+
+
+def quantize_mkkv_tensor(arr: np.ndarray, quant: KvQuantKind) -> Tuple[bytes, bytes]:
+    """Pack a contiguous FP32 tensor into canonical MKKV `(data, scales_f16)` bytes."""
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    if not np.all(np.isfinite(f32)):
+        raise MongrelKVValidationError(
+            "MKKV quantization input contains non-finite value"
+        )
+    if quant == KvQuantKind.BF16:
+        return f32_to_bf16_bytes(f32), b""
+    flat = f32.reshape(-1)
+    if flat.size % 32 != 0:
+        raise MongrelKVValidationError(
+            f"MKKV {quant.label} element count {flat.size} must be divisible by 32"
+        )
+    groups = flat.reshape(-1, 32)
+    amax = np.max(np.abs(groups), axis=1)
+    qmax = np.float32(127.0 if quant == KvQuantKind.INT8_G32 else 7.0)
+    raw_scales = np.where(amax > 0.0, amax / qmax, np.float32(1.0)).astype(np.float32)
+    scales_f16 = raw_scales.astype("<f2")
+    scales_u16 = scales_f16.view("<u2")
+    if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+        raise MongrelKVValidationError("MKKV quantization scale overflowed FP16")
+    eff_scales = scales_f16.astype(np.float32)[:, None]
+    eff_scales = np.where(eff_scales > 0.0, eff_scales, np.float32(1.0))
+    scaled = np.rint(groups / eff_scales)
+    if quant == KvQuantKind.INT8_G32:
+        q_i8 = np.clip(scaled, -127.0, 127.0).astype(np.int8)
+        return q_i8.tobytes(), scales_f16.tobytes()
+    q_i8 = np.clip(scaled, -8.0, 7.0).astype(np.int8).reshape(-1)
+    even = q_i8[0::2].astype(np.uint8) & np.uint8(0x0F)
+    odd = q_i8[1::2].astype(np.uint8) & np.uint8(0x0F)
+    packed = (even | (odd << np.uint8(4))).astype(np.uint8)
+    return packed.tobytes(), scales_f16.tobytes()
+
+
+def dequantize_mkkv_tensor(
+    data: bytes,
+    scales_f16: bytes,
+    quant: KvQuantKind,
+    shape: Tuple[int, int, int],
+) -> np.ndarray:
+    """Dequantize canonical MKKV `(data, scales_f16)` bytes to finite FP32 `[T, H_kv, D]`."""
+    if len(shape) != 3:
+        raise MongrelKVValidationError(
+            f"Expected 3D shape (n_tokens, n_kv_heads, head_dim), got {shape}"
+        )
+    exp_data_len, exp_scales_len = _expected_mkkv_layer_lengths(
+        quant, shape[0], shape[1], shape[2]
+    )
+    if len(data) != exp_data_len or len(scales_f16) != exp_scales_len:
+        raise MongrelKVValidationError(
+            f"MKKV {quant.label} buffer length mismatch: got ({len(data)}, {len(scales_f16)}), "
+            f"expected ({exp_data_len}, {exp_scales_len})"
+        )
+    if quant == KvQuantKind.BF16:
+        return bf16_bytes_to_f32(data, shape)
+    scales_u16 = np.frombuffer(scales_f16, dtype="<u2")
+    if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+        raise MongrelKVValidationError("MKKV scales contain non-finite FP16 value")
+    scales = scales_u16.view("<f2").astype(np.float32)
+    if quant == KvQuantKind.INT8_G32:
+        q = np.frombuffer(data, dtype=np.int8).astype(np.float32).reshape(-1, 32)
+        out = (q * scales[:, None]).reshape(shape)
+    else:
+        packed = np.frombuffer(data, dtype=np.uint8)
+        lo = (packed & np.uint8(0x0F)).astype(np.int8)
+        hi = ((packed >> np.uint8(4)) & np.uint8(0x0F)).astype(np.int8)
+        lo = np.where(lo >= 8, lo - 16, lo)
+        hi = np.where(hi >= 8, hi - 16, hi)
+        n_el = shape[0] * shape[1] * shape[2]
+        q = np.empty(n_el, dtype=np.float32)
+        q[0::2] = lo.astype(np.float32)
+        q[1::2] = hi.astype(np.float32)
+        out = (q.reshape(-1, 32) * scales[:, None]).reshape(shape)
+    if not np.all(np.isfinite(out)):
+        raise MongrelKVValidationError(
+            f"MKKV {quant.label} dequantization produced non-finite value"
+        )
+    return out
+
+
+@dataclass(frozen=True)
+class MongrelKVLayer:
+    """One decoded MKKV layer with finite FP32 K and V arrays of shape `[T, H_kv, D]`."""
+
+    layer_id: int
+    head_dim: int
+    is_global: bool
+    quant: KvQuantKind
+    k: np.ndarray
+    v: np.ndarray
+
+
+@dataclass(frozen=True)
+class MongrelKVPage:
+    """Decoded and validated MKKV v1 or v2 binary page."""
+
+    version: int
+    is_mixed_v2: bool
+    scope: str
+    page_quant: KvQuantKind
+    group_size: int
+    n_kv_heads: int
+    n_tokens: int
+    layers: Tuple[MongrelKVLayer, ...]
+
+    @property
+    def magic(self) -> bytes:
+        return MKKV_MAGIC
+
+    @property
+    def layer_ids(self) -> Tuple[int, ...]:
+        return tuple(layer.layer_id for layer in self.layers)
+
+    @property
+    def has_local_layers(self) -> bool:
+        return any(not layer.is_global for layer in self.layers)
+
+
+def encode_mkkv_v1(
+    *,
+    scope: str,
+    quant: Union[KvQuantKind, str],
+    n_tokens: int,
+    layers_kv: Mapping[int, Tuple[np.ndarray, np.ndarray]],
+    n_kv_heads: int = BOLT_KV_HEADS,
+    strict_bolt_geometry: bool = False,
+) -> bytes:
+    """Encode layer KV tensors `{layer_id: (k, v)}` into canonical MKKV v1 bytes."""
+    if scope not in SCOPE_LAYERS:
+        raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
+    qkind = quant if isinstance(quant, KvQuantKind) else KvQuantKind.from_str(quant)
+    if n_tokens <= 0 or n_kv_heads <= 0:
+        raise MongrelKVValidationError("MKKV n_tokens and n_kv_heads must be >= 1")
+    if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
+        raise MongrelKVValidationError(
+            f"Bolt E4B requires n_kv_heads={BOLT_KV_HEADS}, got {n_kv_heads}"
+        )
+    exp_layers = SCOPE_LAYERS[scope]
+    extra = sorted(set(layers_kv.keys()) - set(exp_layers))
+    if extra:
+        raise MongrelKVValidationError(
+            f"MKKV v1 encode received layers outside scope {scope!r}: {extra}"
+        )
+
+    out = bytearray()
+    out.extend(
+        struct.pack(
+            MKKV_HEADER_FMT,
+            MKKV_MAGIC,
+            MKKV_VERSION_V1,
+            SCOPE_TO_WIRE_ID[scope],
+            qkind.as_v1_u8(),
+            qkind.group_size,
+            n_kv_heads,
+            n_tokens,
+            len(exp_layers),
+            0,
+        )
+    )
+    for lid in exp_layers:
+        if lid not in layers_kv:
+            raise MongrelKVValidationError(f"Missing layer {lid} for scope {scope!r}")
+        k_arr, v_arr = layers_kv[lid]
+        k_f32 = np.ascontiguousarray(k_arr, dtype=np.float32)
+        v_f32 = np.ascontiguousarray(v_arr, dtype=np.float32)
+        if k_f32.ndim != 3 or k_f32.shape != v_f32.shape:
+            raise MongrelKVValidationError(
+                f"Layer {lid} K/V shape mismatch: {k_f32.shape} vs {v_f32.shape}"
+            )
+        if k_f32.shape[0] != n_tokens or k_f32.shape[1] != n_kv_heads:
+            raise MongrelKVValidationError(
+                f"Layer {lid} shape {k_f32.shape} mismatches ({n_tokens}, {n_kv_heads}, D)"
+            )
+        hd = int(k_f32.shape[2])
+        is_glob = is_global_layer(lid)
+        if strict_bolt_geometry:
+            exp_hd = BOLT_GLOBAL_HEAD_DIM if is_glob else BOLT_LOCAL_HEAD_DIM
+            if hd != exp_hd:
+                raise MongrelKVValidationError(
+                    f"Bolt E4B layer {lid} head_dim {hd} != expected {exp_hd}"
+                )
+        _expected_mkkv_layer_lengths(qkind, n_tokens, n_kv_heads, hd)
+        k_data, k_scales = quantize_mkkv_tensor(k_f32, qkind)
+        v_data, v_scales = quantize_mkkv_tensor(v_f32, qkind)
+        out.extend(
+            struct.pack(
+                MKKV_V1_LAYER_DESC_FMT,
+                lid,
+                hd,
+                1 if is_glob else 0,
+                0,
+                len(k_data),
+                len(v_data),
+                len(k_scales),
+                len(v_scales),
+            )
+        )
+        out.extend(k_data)
+        out.extend(v_data)
+        out.extend(k_scales)
+        out.extend(v_scales)
+        if len(out) > MAX_MONGREL_KV_BLOB_BYTES:
+            raise MongrelKVValidationError(
+                f"MKKV v1 blob exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
+            )
+    return bytes(out)
+
+
+def encode_mkkv_v2(
+    *,
+    scope: str,
+    n_tokens: int,
+    layers_kv: Mapping[int, Tuple[np.ndarray, np.ndarray]],
+    layer_quants: Mapping[int, Union[KvQuantKind, str]],
+    n_kv_heads: int = BOLT_KV_HEADS,
+    strict_bolt_geometry: bool = False,
+) -> bytes:
+    """Encode mixed per-layer precision KV tensors into canonical MKKV v2 bytes."""
+    if scope not in SCOPE_LAYERS:
+        raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
+    if n_tokens <= 0 or n_kv_heads <= 0:
+        raise MongrelKVValidationError("MKKV v2 n_tokens and n_kv_heads must be >= 1")
+    if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
+        raise MongrelKVValidationError(
+            f"Bolt E4B requires n_kv_heads={BOLT_KV_HEADS}, got {n_kv_heads}"
+        )
+    exp_layers = SCOPE_LAYERS[scope]
+    exp_set = set(exp_layers)
+    extra_q = sorted(set(layer_quants.keys()) - exp_set)
+    extra_kv = sorted(set(layers_kv.keys()) - exp_set)
+    if extra_q or extra_kv:
+        raise MongrelKVValidationError(
+            f"MKKV v2 layers outside scope {scope!r}: quants={extra_q}, kv={extra_kv}"
+        )
+
+    out = bytearray()
+    out.extend(
+        struct.pack(
+            MKKV_HEADER_FMT,
+            MKKV_MAGIC,
+            MKKV_VERSION_V2,
+            SCOPE_TO_WIRE_ID[scope],
+            MKKV_QUANT_MIXED_V2,
+            0,
+            n_kv_heads,
+            n_tokens,
+            len(exp_layers),
+            0,
+        )
+    )
+    for lid in exp_layers:
+        if lid not in layers_kv or lid not in layer_quants:
+            raise MongrelKVValidationError(
+                f"Missing KV tensors or quant kind for layer {lid} in scope {scope!r}"
+            )
+        raw_q = layer_quants[lid]
+        lq = raw_q if isinstance(raw_q, KvQuantKind) else KvQuantKind.from_str(raw_q)
+        k_arr, v_arr = layers_kv[lid]
+        k_f32 = np.ascontiguousarray(k_arr, dtype=np.float32)
+        v_f32 = np.ascontiguousarray(v_arr, dtype=np.float32)
+        if k_f32.ndim != 3 or k_f32.shape != v_f32.shape:
+            raise MongrelKVValidationError(
+                f"Layer {lid} K/V shape mismatch: {k_f32.shape} vs {v_f32.shape}"
+            )
+        if k_f32.shape[0] != n_tokens or k_f32.shape[1] != n_kv_heads:
+            raise MongrelKVValidationError(
+                f"Layer {lid} shape {k_f32.shape} mismatches ({n_tokens}, {n_kv_heads}, D)"
+            )
+        hd = int(k_f32.shape[2])
+        is_glob = is_global_layer(lid)
+        if strict_bolt_geometry:
+            exp_hd = BOLT_GLOBAL_HEAD_DIM if is_glob else BOLT_LOCAL_HEAD_DIM
+            if hd != exp_hd:
+                raise MongrelKVValidationError(
+                    f"Bolt E4B layer {lid} head_dim {hd} != expected {exp_hd}"
+                )
+        _expected_mkkv_layer_lengths(lq, n_tokens, n_kv_heads, hd)
+        k_data, k_scales = quantize_mkkv_tensor(k_f32, lq)
+        v_data, v_scales = quantize_mkkv_tensor(v_f32, lq)
+        out.extend(
+            struct.pack(
+                MKKV_V2_LAYER_DESC_FMT,
+                lid,
+                hd,
+                lq.as_v2_u8(),
+                lq.group_size,
+                0,
+                0,
+                len(k_data),
+                len(v_data),
+                len(k_scales),
+                len(v_scales),
+            )
+        )
+        out.extend(k_data)
+        out.extend(v_data)
+        out.extend(k_scales)
+        out.extend(v_scales)
+        if len(out) > MAX_MONGREL_KV_BLOB_BYTES:
+            raise MongrelKVValidationError(
+                f"MKKV v2 blob exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
+            )
+    return bytes(out)
+
+
+def parse_mkkv(
+    blob: bytes,
+    *,
+    strict_bolt_geometry: bool = False,
+) -> MongrelKVPage:
+    """Strictly parse and dequantize an MKKV v1 or v2 binary page (fail closed)."""
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise MongrelKVValidationError("MKKV payload must be bytes")
+    data = bytes(blob)
+    if len(data) > MAX_MONGREL_KV_BLOB_BYTES:
+        raise MongrelKVValidationError(
+            f"MKKV blob length {len(data)} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
+        )
+    if len(data) < MKKV_HEADER_BYTES:
+        raise MongrelKVValidationError(
+            f"MKKV blob truncated: {len(data)} < {MKKV_HEADER_BYTES}-byte header"
+        )
+    (
+        magic,
+        version,
+        scope_id,
+        quant_byte,
+        group_size,
+        n_kv_heads,
+        n_tokens,
+        n_layers,
+        flags,
+    ) = struct.unpack_from(MKKV_HEADER_FMT, data, 0)
+    if magic != MKKV_MAGIC:
+        raise MongrelKVValidationError(
+            f"MKKV magic mismatch: got {magic!r}, expected {MKKV_MAGIC!r}"
+        )
+    if flags != 0:
+        raise MongrelKVValidationError(f"Unsupported non-zero MKKV flags 0x{flags:04x}")
+    if scope_id not in WIRE_ID_TO_SCOPE:
+        raise MongrelKVValidationError(f"Unknown MKKV scope_id {scope_id}")
+    scope = WIRE_ID_TO_SCOPE[scope_id]
+    exp_layers = SCOPE_LAYERS[scope]
+    if n_layers != len(exp_layers):
+        raise MongrelKVValidationError(
+            f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}"
+        )
+    if n_tokens == 0 or n_kv_heads == 0:
+        raise MongrelKVValidationError(
+            f"MKKV invalid geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads}"
+        )
+    if strict_bolt_geometry and n_kv_heads != BOLT_KV_HEADS:
+        raise MongrelKVValidationError(
+            f"MKKV n_kv_heads ({n_kv_heads}) does not match Bolt E4B ({BOLT_KV_HEADS})"
+        )
+
+    if version == MKKV_VERSION_V1:
+        is_mixed_v2 = False
+        page_quant = KvQuantKind.from_v1_u8(quant_byte)
+        if group_size != page_quant.group_size:
+            raise MongrelKVValidationError(
+                f"MKKV v1 group_size ({group_size}) != expected {page_quant.group_size}"
+            )
+        desc_size = MKKV_V1_LAYER_DESC_BYTES
+    elif version == MKKV_VERSION_V2:
+        is_mixed_v2 = True
+        page_quant = KvQuantKind.BF16
+        if quant_byte != MKKV_QUANT_MIXED_V2:
+            raise MongrelKVValidationError(
+                f"MKKV v2 header quant_id (0x{quant_byte:02x}) must be 0xFF"
+            )
+        if group_size != 0:
+            raise MongrelKVValidationError(
+                f"MKKV v2 header group_size ({group_size}) must be 0"
+            )
+        desc_size = MKKV_V2_LAYER_DESC_BYTES
+    else:
+        raise MongrelKVValidationError(
+            f"Unsupported MKKV version {version} (expected 1 or 2)"
+        )
+
+    pos = MKKV_HEADER_BYTES
+    specs = []
+    total_decoded_bytes = 0
+    for idx, exp_lid in enumerate(exp_layers):
+        if pos + desc_size > len(data):
+            raise MongrelKVValidationError(
+                f"MKKV truncated layer descriptor at index {idx}"
+            )
+        if not is_mixed_v2:
+            lid, hd, is_glob_b, res, k_len, v_len, ks_len, vs_len = struct.unpack_from(
+                MKKV_V1_LAYER_DESC_FMT, data, pos
+            )
+            if is_glob_b > 1:
+                raise MongrelKVValidationError(
+                    f"MKKV v1 invalid is_global byte {is_glob_b}"
+                )
+            if res != 0:
+                raise MongrelKVValidationError(
+                    f"MKKV v1 layer {lid} non-zero reserved byte 0x{res:02x}"
+                )
+            exp_glob = is_global_layer(exp_lid)
+            if (is_glob_b == 1) != exp_glob:
+                raise MongrelKVValidationError(
+                    f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}"
+                )
+            lq = page_quant
+        else:
+            lid, hd, lq_byte, lgs, res0, res1, k_len, v_len, ks_len, vs_len = (
+                struct.unpack_from(MKKV_V2_LAYER_DESC_FMT, data, pos)
+            )
+            lq = KvQuantKind.from_v2_u8(lq_byte)
+            if lgs != lq.group_size:
+                raise MongrelKVValidationError(
+                    f"MKKV v2 layer {lid} layer_group_size ({lgs}) != expected {lq.group_size}"
+                )
+            if res0 != 0 or res1 != 0:
+                raise MongrelKVValidationError(
+                    f"MKKV v2 layer {lid} non-zero reserved bytes ({res0}, {res1})"
+                )
+            exp_glob = is_global_layer(exp_lid)
+        pos += desc_size
+
+        if lid != exp_lid:
+            raise MongrelKVValidationError(
+                f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}"
+            )
+        if strict_bolt_geometry:
+            exp_hd = BOLT_GLOBAL_HEAD_DIM if exp_glob else BOLT_LOCAL_HEAD_DIM
+            if hd != exp_hd:
+                raise MongrelKVValidationError(
+                    f"MKKV layer {lid} head_dim ({hd}) != expected Bolt E4B {exp_hd}"
+                )
+        exp_data_len, exp_scales_len = _expected_mkkv_layer_lengths(
+            lq, n_tokens, n_kv_heads, hd
+        )
+        if k_len != exp_data_len or v_len != exp_data_len:
+            raise MongrelKVValidationError(
+                f"MKKV layer {lid} k/v byte lengths ({k_len}/{v_len}) != expected {exp_data_len}"
+            )
+        if ks_len != exp_scales_len or vs_len != exp_scales_len:
+            raise MongrelKVValidationError(
+                f"MKKV layer {lid} scale byte lengths ({ks_len}/{vs_len}) != expected {exp_scales_len}"
+            )
+        need = k_len + v_len + ks_len + vs_len
+        if pos + need > len(data):
+            raise MongrelKVValidationError(
+                f"MKKV layer {lid} truncated payload: need {need} bytes at offset {pos}"
+            )
+        layer_decoded = n_tokens * n_kv_heads * hd * 2 * 4
+        total_decoded_bytes += layer_decoded
+        if total_decoded_bytes > MAX_DECODED_BYTES:
+            raise MongrelKVValidationError(
+                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {MAX_DECODED_BYTES} bytes"
+            )
+        k_start = pos
+        v_start = k_start + k_len
+        ks_start = v_start + v_len
+        vs_start = ks_start + ks_len
+        pos = vs_start + vs_len
+        specs.append(
+            (
+                lid,
+                hd,
+                exp_glob,
+                lq,
+                k_start,
+                k_len,
+                v_start,
+                v_len,
+                ks_start,
+                ks_len,
+                vs_start,
+                vs_len,
+            )
+        )
+
+    if pos != len(data):
+        raise MongrelKVValidationError(
+            f"MKKV trailing bytes after payload: {len(data) - pos} unexpected byte(s)"
+        )
+
+    layers: List[MongrelKVLayer] = []
+    for lid, hd, is_glob, lq, ks, kl, vs, vl, kss, ksl, vss, vsl in specs:
+        shape = (n_tokens, n_kv_heads, hd)
+        k_f32 = dequantize_mkkv_tensor(
+            data[ks : ks + kl], data[kss : kss + ksl], lq, shape
+        )
+        v_f32 = dequantize_mkkv_tensor(
+            data[vs : vs + vl], data[vss : vss + vsl], lq, shape
+        )
+        layers.append(
+            MongrelKVLayer(
+                layer_id=lid,
+                head_dim=hd,
+                is_global=is_glob,
+                quant=lq,
+                k=k_f32,
+                v=v_f32,
+            )
+        )
+
+    return MongrelKVPage(
+        version=version,
+        is_mixed_v2=is_mixed_v2,
+        scope=scope,
+        page_quant=page_quant,
+        group_size=group_size,
+        n_kv_heads=n_kv_heads,
+        n_tokens=n_tokens,
+        layers=tuple(layers),
+    )
