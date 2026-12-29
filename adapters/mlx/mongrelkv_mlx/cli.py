@@ -22,7 +22,9 @@ from mlx_lm.processors import load_processor
 from mlx_lm.sample_utils import make_sampler
 from mlx_lm.utils import load
 from mongrelkv import (
+    MongrelKVValidationError,
     load_mongrelkv_page,
+    load_trusted_local_mongrelkv_page,
     verify_effective_system_prompt,
     verify_local_model_base_fingerprint,
 )
@@ -76,9 +78,13 @@ def generate_with_mongrelkv(
     page_path: Union[str, Path],
     *,
     pos_offset: int = 0,
+    captured_token_origin: Optional[int] = None,
     prompt_cache: Optional[List[Any]] = None,
     max_kv_size: Optional[int] = None,
     prefill_step_size: int = 2048,
+    allowed_dir: Optional[Union[str, Path]] = None,
+    model_path: Optional[Union[str, Path]] = None,
+    system_prompt: Optional[str] = None,
     expected_crc32: Optional[Union[int, str]] = None,
     expected_system_prompt_sha256: Optional[str] = None,
     expected_base_fingerprint: Optional[Union[str, bytes]] = None,
@@ -88,14 +94,35 @@ def generate_with_mongrelkv(
     **generate_kwargs: Any,
 ) -> Union[str, tuple[str, MongrelKVHydrationResult]]:
     """Hydrate a MongrelKV/MHSP/CHSP page into a stock mlx-lm cache and run `generate()`."""
+    if (
+        isinstance(pos_offset, bool)
+        or not isinstance(pos_offset, int)
+        or pos_offset < 0
+    ):
+        raise MongrelKVValidationError(
+            f"pos_offset must be an integer >= 0, got {pos_offset!r}"
+        )
     loaded = load_mongrelkv_page(
         page_path,
+        allowed_dir=allowed_dir,
         expected_crc32=expected_crc32,
         expected_system_prompt_sha256=expected_system_prompt_sha256,
         expected_base_fingerprint=expected_base_fingerprint,
         hmac_key=hmac_key,
         strict_bolt_geometry=strict_bolt_geometry,
     )
+    if system_prompt is not None or loaded.system_prompt_sha256 is not None:
+        verify_effective_system_prompt(
+            loaded,
+            system_prompt,
+            expected_system_prompt_sha256=expected_system_prompt_sha256,
+        )
+    if model_path is not None:
+        verify_local_model_base_fingerprint(
+            loaded,
+            model_path,
+            expected_base_fingerprint=expected_base_fingerprint,
+        )
     if prompt_cache is None:
         if pos_offset > 0:
             prompt_tokens = (
@@ -106,16 +133,29 @@ def generate_with_mongrelkv(
                 prompt_tokens,
                 loaded,
                 pos_offset=pos_offset,
+                captured_token_origin=captured_token_origin,
                 max_kv_size=max_kv_size,
                 prefill_step_size=prefill_step_size,
             )
         else:
             cache = make_prompt_cache(model, max_kv_size=max_kv_size)
-            hydration = hydrate_prompt_cache(model, cache, loaded, pos_offset=0)
+            hydration = hydrate_prompt_cache(
+                model,
+                cache,
+                loaded,
+                pos_offset=0,
+                captured_token_origin=captured_token_origin,
+            )
             effective_prompt = prompt
     else:
         cache = prompt_cache
-        hydration = hydrate_prompt_cache(model, cache, loaded, pos_offset=pos_offset)
+        hydration = hydrate_prompt_cache(
+            model,
+            cache,
+            loaded,
+            pos_offset=pos_offset,
+            captured_token_origin=captured_token_origin,
+        )
         effective_prompt = prompt
     output = generate(
         model,
@@ -156,19 +196,35 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "--mongrel-kv-base-fingerprint require --mongrel-kv-page."
         )
 
+    template_kwargs = {}
+    if args.chat_template_config is not None:
+        template_kwargs = json.loads(args.chat_template_config)
+        if not isinstance(template_kwargs, dict):
+            raise ValueError("--chat-template-config must decode to a JSON object.")
+
     loaded_mongrel_kv = None
     if using_mongrel_kv:
         if args.mongrel_kv_pos_offset < 0:
             raise ValueError("--mongrel-kv-pos-offset must be >= 0.")
-        loaded_mongrel_kv = load_mongrelkv_page(
+        et_val = template_kwargs.get("enable_thinking")
+        if et_val is not None and et_val is not False:
+            raise ValueError(
+                "--chat-template-config enable_thinking=true is forbidden with --mongrel-kv-page (spec/SECURITY.md §2.3)."
+            )
+        re_val = template_kwargs.get("reasoning_effort")
+        if re_val is not None and str(re_val).strip().lower() not in (
+            "",
+            "none",
+            "off",
+        ):
+            raise ValueError(
+                "--chat-template-config reasoning_effort is forbidden with --mongrel-kv-page (spec/SECURITY.md §2.3)."
+            )
+        template_kwargs = {**template_kwargs, "enable_thinking": False}
+        loaded_mongrel_kv = load_trusted_local_mongrelkv_page(
             args.mongrel_kv_page,
             expected_system_prompt_sha256=args.mongrel_kv_system_prompt_sha256,
             expected_base_fingerprint=args.mongrel_kv_base_fingerprint,
-        )
-        verify_effective_system_prompt(
-            loaded_mongrel_kv,
-            args.system_prompt,
-            expected_system_prompt_sha256=args.mongrel_kv_system_prompt_sha256,
         )
         verify_local_model_base_fingerprint(
             loaded_mongrel_kv,
@@ -222,13 +278,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     for eos_token in args.extra_eos_token:
         tokenizer.add_eos_token(eos_token)
 
-    template_kwargs = {}
-    if args.chat_template_config is not None:
-        template_kwargs = json.loads(args.chat_template_config)
-
     prompt = args.prompt.replace("\\n", "\n").replace("\\t", "\t")
     prompt = sys.stdin.read() if prompt == "-" else prompt
     use_chat_template = not args.ignore_chat_template and tokenizer.has_chat_template
+    if using_mongrel_kv and loaded_mongrel_kv is not None:
+        effective_sys = args.system_prompt if use_chat_template else ""
+        verify_effective_system_prompt(
+            loaded_mongrel_kv,
+            effective_sys,
+            expected_system_prompt_sha256=args.mongrel_kv_system_prompt_sha256,
+        )
     if use_chat_template:
         messages = (
             [{"role": "system", "content": args.system_prompt}]

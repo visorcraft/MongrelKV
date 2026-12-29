@@ -17,15 +17,22 @@ from .mhsp import Qwen4StatePage, encode_mhsp
 from .mkkv import MongrelKVPage, encode_mkkv_v1, encode_mkkv_v2
 from .rope import rebase_partial_rope_keys
 from .security import (
+    MAX_MANIFEST_BYTES,
     MAX_MONGREL_KV_BLOB_BYTES,
     MongrelKVError,
+    MongrelKVIntegrityError,
+    MongrelKVSecurityError,
+    MongrelKVValidationError,
     _read_bounded_regular_file,
+    _read_confined_file,
     compute_combined_page_checksum,
     compute_crc32,
+    compute_prefix_cache_isolation_salt,
     compute_sha256_hex,
     decode_hybrid_kv_tensor,
+    encode_hybrid_kv_tensor,
     parse_mongrelkv_page,
-    resolve_mongrelkv_page_path,
+    parse_strict_json_object,
     sign_manifest_hmac,
     verify_crc32,
     verify_manifest_hmac,
@@ -117,8 +124,7 @@ def _check_positive_vector(
     if not isinstance(rel_path, str) or not rel_path.strip():
         return ConformanceCaseResult(name, "positive", False, "missing fixture path")
     try:
-        resolved = resolve_mongrelkv_page_path(rel_path, root)
-        raw = _read_bounded_regular_file(resolved, MAX_MONGREL_KV_BLOB_BYTES)
+        raw, _ = _read_confined_file(root, rel_path, MAX_MONGREL_KV_BLOB_BYTES)
         exp_len = entry.get("byte_len", entry.get("size_bytes", entry.get("len")))
         if exp_len is not None and len(raw) != int(exp_len):
             return ConformanceCaseResult(
@@ -275,20 +281,15 @@ def _check_positive_vector(
                         f"last_hidden_f32_le_sha256 {got_lh_sha} != {entry['last_hidden_f32_le_sha256']}",
                     )
 
-        # Roundtrip re-encode idempotence check.
+        # Roundtrip re-encode idempotence check (strict bit-exact across ALL v1 & v2 positives).
         reencoded = _reencode_page(page)
         if reencoded != raw:
-            if not (
-                isinstance(page, (Qwen4StatePage, CascadeStatePage))
-                and page.envelope.version == 2
-            ):
-                return ConformanceCaseResult(
-                    name,
-                    "positive",
-                    False,
-                    f"re-encode mismatch: got {len(reencoded)}B vs {len(raw)}B",
-                )
-            _ = parse_mongrelkv_page(reencoded, strict_bolt_geometry=strict_bolt)
+            return ConformanceCaseResult(
+                name,
+                "positive",
+                False,
+                f"re-encode mismatch: got {len(reencoded)}B vs {len(raw)}B",
+            )
         return ConformanceCaseResult(
             name,
             "positive",
@@ -308,19 +309,40 @@ def _check_negative_parse_vector(
     rel_path = entry.get("path") or entry.get("file") or entry.get("fixture")
     if not isinstance(rel_path, str) or not rel_path.strip():
         return ConformanceCaseResult(name, "negative", False, "missing fixture path")
+    # Loading a negative fixture MUST succeed unconditionally; a missing file is a runner failure!
     try:
-        resolved = resolve_mongrelkv_page_path(rel_path, root)
-        raw = _read_bounded_regular_file(resolved, MAX_MONGREL_KV_BLOB_BYTES)
-    except MongrelKVError as exc:
+        raw, _ = _read_confined_file(root, rel_path, MAX_MONGREL_KV_BLOB_BYTES)
+    except Exception as exc:
         return ConformanceCaseResult(
-            name, "negative", True, f"rejected on load ({type(exc).__name__})"
+            name,
+            "negative",
+            False,
+            f"failed to load negative fixture {rel_path!r}: {type(exc).__name__}: {exc}",
+        )
+    exp_len = entry.get("byte_len")
+    if exp_len is not None and len(raw) != int(exp_len):
+        return ConformanceCaseResult(
+            name,
+            "negative",
+            False,
+            f"negative fixture byte_len {len(raw)} != expected {exp_len}",
         )
 
     try:
         parse_mongrelkv_page(raw)
-    except MongrelKVError as exc:
+    except MongrelKVValidationError as exc:
         return ConformanceCaseResult(
-            name, "negative", True, f"rejected fail-closed ({type(exc).__name__})"
+            name,
+            "negative",
+            True,
+            f"rejected fail-closed ({type(exc).__name__}: {exc})",
+        )
+    except Exception as exc:
+        return ConformanceCaseResult(
+            name,
+            "negative",
+            False,
+            f"unexpected error type {type(exc).__name__} (expected MongrelKVValidationError): {exc}",
         )
     return ConformanceCaseResult(
         name, "negative", False, "adversarial fixture unexpectedly parsed"
@@ -331,49 +353,138 @@ def _check_negative_security_vector(
     root: Path, entry: Mapping[str, Any]
 ) -> ConformanceCaseResult:
     name = str(entry.get("id") or entry.get("name") or "neg_security")
-    try:
-        manifest_obj: Optional[Dict[str, Any]] = None
-        if isinstance(entry.get("manifest_path"), str):
-            m_res = resolve_mongrelkv_page_path(entry["manifest_path"], root)
-            manifest_obj = json.loads(
-                _read_bounded_regular_file(m_res, 4 * 1024 * 1024).decode("utf-8")
-            )
-        raw_bytes: Optional[bytes] = None
-        if isinstance(entry.get("raw_path"), str):
-            r_res = resolve_mongrelkv_page_path(entry["raw_path"], root)
-            raw_bytes = _read_bounded_regular_file(r_res, MAX_MONGREL_KV_BLOB_BYTES)
+    exp_err = str(entry.get("expected_error") or "")
 
-        if "wrong_hmac_key_utf8" in entry:
-            if manifest_obj is None:
-                return ConformanceCaseResult(
-                    name, "negative_security", False, "missing manifest_path"
-                )
-            verify_manifest_hmac(manifest_obj, entry["wrong_hmac_key_utf8"])
-        else:
-            p_res = resolve_mongrelkv_page_path(entry["page_path"], root)
-            blob = _read_bounded_regular_file(p_res, MAX_MONGREL_KV_BLOB_BYTES)
-            page = parse_mongrelkv_page(blob)
-            verify_page_security(
-                blob,
-                page,
-                manifest=manifest_obj,
-                raw_sidecar_bytes=raw_bytes,
-                expected_crc32=entry.get("expected_crc32"),
-                expected_system_prompt_sha256=(
-                    entry.get("wrong_system_prompt_sha256")
-                    or entry.get("expected_system_prompt_sha256")
-                ),
-                expected_base_fingerprint=(
-                    entry.get("wrong_vo_basis_sha256")
-                    or entry.get("expected_vo_basis_sha256")
-                ),
+    # Phase 1: Unconditionally load all referenced fixture files FIRST (missing file = FAIL!).
+    raw_manifest_bytes: Optional[bytes] = None
+    raw_sidecar_bytes: Optional[bytes] = None
+    blob: Optional[bytes] = None
+    page: Any = None
+    try:
+        if isinstance(entry.get("manifest_path"), str):
+            raw_manifest_bytes, _ = _read_confined_file(
+                root, entry["manifest_path"], MAX_MANIFEST_BYTES
             )
-    except MongrelKVError as exc:
+        if isinstance(entry.get("raw_path"), str):
+            raw_sidecar_bytes, _ = _read_confined_file(
+                root, entry["raw_path"], MAX_MONGREL_KV_BLOB_BYTES
+            )
+        if isinstance(entry.get("page_path"), str):
+            blob, _ = _read_confined_file(
+                root, entry["page_path"], MAX_MONGREL_KV_BLOB_BYTES
+            )
+            page = parse_mongrelkv_page(blob)
+    except Exception as exc:
+        return ConformanceCaseResult(
+            name,
+            "negative_security",
+            False,
+            f"fixture setup failed before security check: {type(exc).__name__}: {exc}",
+        )
+
+    # Phase 2: Exercise the exact targeted security invariant.
+    if exp_err == "duplicate_manifest_key":
+        if raw_manifest_bytes is None:
+            return ConformanceCaseResult(
+                name, "negative_security", False, "missing manifest_path"
+            )
+        try:
+            parse_strict_json_object(raw_manifest_bytes, name)
+        except MongrelKVSecurityError as exc:
+            return ConformanceCaseResult(
+                name, "negative_security", True, f"rejected ({exc})"
+            )
+        return ConformanceCaseResult(
+            name,
+            "negative_security",
+            False,
+            "duplicate-key manifest unexpectedly accepted",
+        )
+
+    manifest_obj: Optional[Dict[str, Any]] = None
+    if raw_manifest_bytes is not None:
+        try:
+            manifest_obj = parse_strict_json_object(raw_manifest_bytes, name)
+        except Exception as exc:
+            return ConformanceCaseResult(
+                name,
+                "negative_security",
+                False,
+                f"unexpected manifest parse error before check: {exc}",
+            )
+
+    if exp_err == "unknown_manifest_field":
+        if manifest_obj is None:
+            return ConformanceCaseResult(
+                name, "negative_security", False, "missing manifest_path"
+            )
+        try:
+            verify_manifest_hmac(manifest_obj, entry["hmac_key_utf8"])
+        except MongrelKVSecurityError as exc:
+            return ConformanceCaseResult(
+                name, "negative_security", True, f"rejected ({exc})"
+            )
+        return ConformanceCaseResult(
+            name,
+            "negative_security",
+            False,
+            "unknown-field manifest unexpectedly accepted",
+        )
+
+    if "wrong_hmac_key_utf8" in entry:
+        if manifest_obj is None:
+            return ConformanceCaseResult(
+                name, "negative_security", False, "missing manifest_path"
+            )
+        try:
+            verify_manifest_hmac(manifest_obj, entry["wrong_hmac_key_utf8"])
+        except MongrelKVIntegrityError as exc:
+            return ConformanceCaseResult(
+                name, "negative_security", True, f"rejected ({exc})"
+            )
+        return ConformanceCaseResult(
+            name, "negative_security", False, "wrong HMAC key unexpectedly accepted"
+        )
+
+    if blob is None or page is None:
+        return ConformanceCaseResult(
+            name, "negative_security", False, "missing page_path"
+        )
+    expected_exc = (
+        MongrelKVIntegrityError
+        if exp_err == "crc32_mismatch"
+        else MongrelKVSecurityError
+    )
+    try:
+        verify_page_security(
+            blob,
+            page,
+            manifest=manifest_obj,
+            raw_sidecar_bytes=raw_sidecar_bytes,
+            expected_crc32=entry.get("expected_crc32"),
+            expected_system_prompt_sha256=(
+                entry.get("wrong_system_prompt_sha256")
+                or entry.get("expected_system_prompt_sha256")
+            ),
+            expected_base_fingerprint=(
+                entry.get("wrong_vo_basis_sha256")
+                or entry.get("expected_vo_basis_sha256")
+            ),
+            hmac_key=entry.get("hmac_key_utf8"),
+        )
+    except expected_exc as exc:
         return ConformanceCaseResult(
             name,
             "negative_security",
             True,
             f"rejected fail-closed ({type(exc).__name__})",
+        )
+    except Exception as exc:
+        return ConformanceCaseResult(
+            name,
+            "negative_security",
+            False,
+            f"wrong exception {type(exc).__name__} (expected {expected_exc.__name__}): {exc}",
         )
     return ConformanceCaseResult(
         name,
@@ -386,10 +497,10 @@ def _check_negative_security_vector(
 def _check_hmac_golden(root: Path, entry: Mapping[str, Any]) -> ConformanceCaseResult:
     name = str(entry.get("id") or entry.get("name") or "security.hmac_golden")
     try:
-        m_res = resolve_mongrelkv_page_path(entry["manifest_path"], root)
-        manifest_obj = json.loads(
-            _read_bounded_regular_file(m_res, 4 * 1024 * 1024).decode("utf-8")
+        m_bytes, _ = _read_confined_file(
+            root, entry["manifest_path"], MAX_MANIFEST_BYTES
         )
+        manifest_obj = parse_strict_json_object(m_bytes, entry["manifest_path"])
         key = (
             bytes.fromhex(entry["hmac_key_hex"])
             if isinstance(entry.get("hmac_key_hex"), str)
@@ -402,6 +513,14 @@ def _check_hmac_golden(root: Path, entry: Mapping[str, Any]) -> ConformanceCaseR
                 name, "security", False, f"hmac {got} != expected {exp}"
             )
         verify_manifest_hmac(manifest_obj, key)
+        if isinstance(entry.get("pretty_manifest_path"), str):
+            p_bytes, _ = _read_confined_file(
+                root, entry["pretty_manifest_path"], MAX_MANIFEST_BYTES
+            )
+            pretty_obj = parse_strict_json_object(
+                p_bytes, entry["pretty_manifest_path"]
+            )
+            verify_manifest_hmac(pretty_obj, key)
         return ConformanceCaseResult(name, "security", True, f"ok (hmac={got[:16]}...)")
     except Exception as exc:
         return ConformanceCaseResult(
@@ -409,22 +528,67 @@ def _check_hmac_golden(root: Path, entry: Mapping[str, Any]) -> ConformanceCaseR
         )
 
 
+def _check_cache_salt_golden(entry: Mapping[str, Any]) -> ConformanceCaseResult:
+    name = "security.cache_salt_golden"
+    try:
+        got = compute_prefix_cache_isolation_salt(
+            str(entry["tenant_id"]),
+            [str(x) for x in entry["page_sha256s"]],
+            system_prompt_sha256=entry.get("system_prompt_sha256"),
+            base_fingerprint=entry.get("base_fingerprint"),
+            pos_offset=int(entry["pos_offset"]),
+        )
+        exp = str(entry["expected_salt"])
+        if got != exp:
+            return ConformanceCaseResult(
+                name, "security", False, f"cache salt {got} != expected {exp}"
+            )
+        return ConformanceCaseResult(name, "security", True, f"ok ({got[:24]}...)")
+    except Exception as exc:
+        return ConformanceCaseResult(
+            name, "security", False, f"{type(exc).__name__}: {exc}"
+        )
+
+
+def _check_q8_0_boundary(entry: Mapping[str, Any]) -> ConformanceCaseResult:
+    name = "numeric_parity.q8_0_direct_division_boundary"
+    try:
+        vals = np.asarray(entry["input_f32_32"], dtype=np.float32).reshape(1, 1, 32)
+        with np.errstate(divide="raise", invalid="raise", over="raise"):
+            got = encode_hybrid_kv_tensor(vals, 1).hex()
+            zeros = np.zeros((1, 1, 32), dtype=np.float32)
+            assert encode_hybrid_kv_tensor(zeros, 1) == b"\x00" * 34
+        exp = str(entry["expected_q8_0_hex"]).strip().lower()
+        if got != exp:
+            return ConformanceCaseResult(
+                name, "numeric_parity", False, f"q8_0 hex {got} != expected {exp}"
+            )
+        return ConformanceCaseResult(
+            name, "numeric_parity", True, "ok (exact direct FP32 division)"
+        )
+    except Exception as exc:
+        return ConformanceCaseResult(
+            name, "numeric_parity", False, f"{type(exc).__name__}: {exc}"
+        )
+
+
 def _check_bound_bundle(root: Path, entry: Mapping[str, Any]) -> ConformanceCaseResult:
     name = "security.bound_bundle"
     try:
-        page_res = resolve_mongrelkv_page_path(entry["page_path"], root)
-        raw_res = resolve_mongrelkv_page_path(entry["raw_path"], root)
-        man_res = resolve_mongrelkv_page_path(entry["manifest_path"], root)
-        bfp_res = resolve_mongrelkv_page_path(entry["base_fingerprint_path"], root)
-
-        blob = _read_bounded_regular_file(page_res, MAX_MONGREL_KV_BLOB_BYTES)
-        raw_sidecar = _read_bounded_regular_file(raw_res, MAX_MONGREL_KV_BLOB_BYTES)
-        manifest = json.loads(
-            _read_bounded_regular_file(man_res, 4 * 1024 * 1024).decode("utf-8")
+        blob, _ = _read_confined_file(
+            root, entry["page_path"], MAX_MONGREL_KV_BLOB_BYTES
         )
-        bfp = json.loads(
-            _read_bounded_regular_file(bfp_res, 4 * 1024 * 1024).decode("utf-8")
+        raw_sidecar, _ = _read_confined_file(
+            root, entry["raw_path"], MAX_MONGREL_KV_BLOB_BYTES
         )
+        man_bytes, _ = _read_confined_file(
+            root, entry["manifest_path"], MAX_MANIFEST_BYTES
+        )
+        bfp_bytes, _ = _read_confined_file(
+            root, entry["base_fingerprint_path"], MAX_MANIFEST_BYTES
+        )
+        manifest = parse_strict_json_object(man_bytes, entry["manifest_path"])
+        bfp = parse_strict_json_object(bfp_bytes, entry["base_fingerprint_path"])
 
         if compute_sha256_hex(raw_sidecar) != entry["expected_raw_sha256"]:
             return ConformanceCaseResult(
@@ -468,6 +632,7 @@ def _check_bound_bundle(root: Path, entry: Mapping[str, Any]) -> ConformanceCase
             expected_sha256=entry["expected_page_sha256"],
             expected_system_prompt_sha256=entry["expected_system_prompt_sha256"],
             expected_base_fingerprint=entry["expected_vo_basis_sha256"],
+            expected_is_oscar_rv_folded=entry["expected_is_oscar_rv_folded"],
             hmac_key=key,
         )
         return ConformanceCaseResult(
@@ -486,10 +651,12 @@ def _check_rope_vector(root: Path, entry: Mapping[str, Any]) -> ConformanceCaseR
     name = str(entry.get("id") or entry.get("name") or "rope_rebase")
     try:
         if "input_f32_path" in entry and "expected_f32_path" in entry:
-            in_res = resolve_mongrelkv_page_path(entry["input_f32_path"], root)
-            exp_res = resolve_mongrelkv_page_path(entry["expected_f32_path"], root)
-            in_raw = _read_bounded_regular_file(in_res, MAX_MONGREL_KV_BLOB_BYTES)
-            exp_raw = _read_bounded_regular_file(exp_res, MAX_MONGREL_KV_BLOB_BYTES)
+            in_raw, _ = _read_confined_file(
+                root, entry["input_f32_path"], MAX_MONGREL_KV_BLOB_BYTES
+            )
+            exp_raw, _ = _read_confined_file(
+                root, entry["expected_f32_path"], MAX_MONGREL_KV_BLOB_BYTES
+            )
             if (
                 entry.get("input_sha256") is not None
                 and compute_sha256_hex(in_raw) != str(entry["input_sha256"]).lower()
@@ -509,26 +676,32 @@ def _check_rope_vector(root: Path, entry: Mapping[str, Any]) -> ConformanceCaseR
             keys_in = np.frombuffer(in_raw, dtype="<f4").reshape(n_vecs, hd).copy()
             expected = np.frombuffer(exp_raw, dtype="<f4").reshape(n_vecs, hd).copy()
             freq_scale = float(entry.get("freq_scale", 1.0))
-            factor = 1.0 / freq_scale if freq_scale > 0.0 else 1.0
             rope_type = str(
                 entry.get("style") or entry.get("rope_type", "proportional")
             )
             atol = float(entry.get("max_abs_tol", entry.get("atol", 1e-6)))
+            got = rebase_partial_rope_keys(
+                keys_in,
+                delta_pos=int(entry["delta_pos"]),
+                rope_dim=int(entry["rope_dim"]),
+                rope_base=float(entry.get("rope_base", 1_000_000.0)),
+                rope_type=rope_type,
+                freq_scale=freq_scale,
+            )
         else:
             keys_in = np.asarray(entry["input_keys"], dtype=np.float32)
             expected = np.asarray(entry["expected_keys"], dtype=np.float32)
             factor = float(entry.get("factor", 1.0))
             rope_type = str(entry.get("rope_type", "proportional"))
             atol = float(entry.get("atol", 1e-5))
-
-        got = rebase_partial_rope_keys(
-            keys_in,
-            delta_pos=int(entry["delta_pos"]),
-            rope_dim=int(entry["rope_dim"]),
-            rope_base=float(entry.get("rope_base", 1_000_000.0)),
-            rope_type=rope_type,
-            factor=factor,
-        )
+            got = rebase_partial_rope_keys(
+                keys_in,
+                delta_pos=int(entry["delta_pos"]),
+                rope_dim=int(entry["rope_dim"]),
+                rope_base=float(entry.get("rope_base", 1_000_000.0)),
+                rope_type=rope_type,
+                factor=factor,
+            )
         if got.shape != expected.shape:
             return ConformanceCaseResult(
                 name, "rope", False, f"shape {got.shape} != {expected.shape}"
@@ -574,10 +747,17 @@ def run_conformance_suite(conformance_dir: Union[str, Path]) -> ConformanceRepor
         if isinstance(entry, Mapping):
             results.append(_check_positive_vector(root, entry))
 
+    num = doc.get("numeric_parity")
+    if isinstance(num, Mapping):
+        if isinstance(num.get("q8_0_direct_division_boundary"), Mapping):
+            results.append(_check_q8_0_boundary(num["q8_0_direct_division_boundary"]))
+
     sec = doc.get("security")
     if isinstance(sec, Mapping):
         if isinstance(sec.get("hmac_golden"), Mapping):
             results.append(_check_hmac_golden(root, sec["hmac_golden"]))
+        if isinstance(sec.get("cache_salt_golden"), Mapping):
+            results.append(_check_cache_salt_golden(sec["cache_salt_golden"]))
         if isinstance(sec.get("bound_bundle"), Mapping):
             results.append(_check_bound_bundle(root, sec["bound_bundle"]))
 

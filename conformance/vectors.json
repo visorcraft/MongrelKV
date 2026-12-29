@@ -1,12 +1,13 @@
 {
   "description": "Official MongrelKV cross-language conformance test vectors (MKKV v1/v2, MHSP v1/v2, CHSP v1/v2, Security/HMAC, RoPE, and Adversarial Negative fixtures).",
   "hybrid_compression_ratios": {
-    "chsp_fixture_v1_bytes": 11934,
-    "chsp_fixture_v2_int8_g32_bytes": 5918,
+    "chsp_q8_0_fixture_v1_bytes": 12702,
+    "chsp_q8_0_fixture_v2_int8_g32_bytes": 6686,
     "chsp_v2_int8_g32_cascade3_30b_production_ratio": 3.42,
-    "mhsp_fixture_v1_bytes": 12500,
-    "mhsp_fixture_v2_int8_g32_bytes": 9492,
-    "mhsp_v2_int8_g32_qwen4_27b_production_ratio": 3.22
+    "mhsp_q8_0_fixture_v1_bytes": 12500,
+    "mhsp_q8_0_fixture_v2_int8_g32_bytes": 9492,
+    "mhsp_v2_int8_g32_qwen4_27b_production_ratio": 3.22,
+    "note": "Production ratios reflect full Qwen4-27B and Cascade-3-30B-A3B Q8_0 KV geometries; fixture byte counts compare identical Q8_0 KV geometries in v1 (FP32 recurrent) vs v2 (Int8Group32 recurrent)."
   },
   "negative": [
     {
@@ -162,7 +163,7 @@
       "path": "negative/mhsp_nan_f16_kv.mhsp"
     },
     {
-      "byte_len": 12894,
+      "byte_len": 13662,
       "description": "CHSP kv_type=2 (F32) must be rejected",
       "expected_error": "unsupported_kv_type",
       "format": "CHSP",
@@ -170,7 +171,7 @@
       "path": "negative/chsp_f32_kv_rejected.chsp"
     },
     {
-      "byte_len": 12870,
+      "byte_len": 13638,
       "description": "CHSP payload truncated by 24 bytes",
       "expected_error": "truncated",
       "format": "CHSP",
@@ -178,7 +179,7 @@
       "path": "negative/chsp_truncated.chsp"
     },
     {
-      "byte_len": 12894,
+      "byte_len": 13662,
       "description": "CHSP last_hidden[0] contains FP32 +Inf",
       "expected_error": "non_finite",
       "format": "CHSP",
@@ -186,7 +187,7 @@
       "path": "negative/chsp_nan_last_hidden.chsp"
     },
     {
-      "byte_len": 5918,
+      "byte_len": 6686,
       "description": "CHSP attention Q8_0 K block contains FP16 +Inf scale (0x7C00)",
       "expected_error": "non_finite",
       "format": "CHSP",
@@ -194,12 +195,84 @@
       "path": "negative/chsp_nan_q8_scale.chsp"
     },
     {
-      "byte_len": 12894,
+      "byte_len": 13662,
       "description": "CHSP envelope n_pos=65 exceeds tmax=64",
       "expected_error": "n_pos_exceeds_tmax",
       "format": "CHSP",
       "id": "chsp_n_pos_gt_tmax",
       "path": "negative/chsp_n_pos_gt_tmax.chsp"
+    },
+    {
+      "byte_len": 34924,
+      "description": "MKKV int8_g32 contains non-canonical q == -128",
+      "expected_error": "non_canonical_int8",
+      "format": "MKKV",
+      "id": "mkkv_int8_q_min_i8",
+      "path": "negative/mkkv_int8_q_min_i8.mkkv"
+    },
+    {
+      "byte_len": 34924,
+      "description": "MKKV int8_g32 contains negative FP16 scale (-1.0)",
+      "expected_error": "negative_scale",
+      "format": "MKKV",
+      "id": "mkkv_int8_neg_scale",
+      "path": "negative/mkkv_int8_neg_scale.mkkv"
+    },
+    {
+      "byte_len": 34924,
+      "description": "MKKV int8_g32 contains negative-zero FP16 scale (0x8000)",
+      "expected_error": "negative_scale",
+      "format": "MKKV",
+      "id": "mkkv_int8_neg_zero_scale",
+      "path": "negative/mkkv_int8_neg_zero_scale.mkkv"
+    },
+    {
+      "byte_len": 34924,
+      "description": "MKKV int8_g32 has zero scale with non-zero element q=1",
+      "expected_error": "non_canonical_zero_scale",
+      "format": "MKKV",
+      "id": "mkkv_int8_zero_scale_nonzero_q",
+      "path": "negative/mkkv_int8_zero_scale_nonzero_q.mkkv"
+    },
+    {
+      "byte_len": 20866,
+      "description": "MKKV local layer 22 spoofed with is_global=1",
+      "expected_error": "invalid_layer_id",
+      "format": "MKKV",
+      "id": "mkkv_spoofed_is_global",
+      "path": "negative/mkkv_spoofed_is_global.mkkv"
+    },
+    {
+      "byte_len": 13460,
+      "description": "MHSP envelope prefix_token_sha256 does not match SHA256(le32(tok_hist))",
+      "expected_error": "prefix_sha_mismatch",
+      "format": "MHSP",
+      "id": "mhsp_prefix_sha_mismatch",
+      "path": "negative/mhsp_prefix_sha_mismatch.mhsp"
+    },
+    {
+      "byte_len": 13662,
+      "description": "CHSP ssm_inner_size=32 does not match ssm_n_heads*ssm_head_dim=64",
+      "expected_error": "invalid_header",
+      "format": "CHSP",
+      "id": "chsp_ssm_inner_mismatch",
+      "path": "negative/chsp_ssm_inner_mismatch.chsp"
+    },
+    {
+      "byte_len": 13662,
+      "description": "CHSP layer_pattern contains unsupported char 'X'",
+      "expected_error": "invalid_header",
+      "format": "CHSP",
+      "id": "chsp_invalid_layer_pattern",
+      "path": "negative/chsp_invalid_layer_pattern.chsp"
+    },
+    {
+      "byte_len": 13662,
+      "description": "CHSP position_contract contains embedded NUL byte",
+      "expected_error": "invalid_header",
+      "format": "CHSP",
+      "id": "chsp_nul_position_contract",
+      "path": "negative/chsp_nul_position_contract.chsp"
     }
   ],
   "negative_security": [
@@ -240,8 +313,68 @@
       "expected_vo_basis_sha256": "19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420",
       "id": "manifest_less_provenance_bypass",
       "page_path": "security/bound_page.mkkv"
+    },
+    {
+      "expected_error": "unbound_manifest_checksum",
+      "hmac_key_utf8": "mongrelkv-conformance-bundle-key",
+      "id": "unbound_hmac_manifest",
+      "manifest_path": "security/unbound_hmac_manifest.json",
+      "page_path": "security/bound_page.mkkv",
+      "raw_path": "security/bound_page.raw"
+    },
+    {
+      "expected_error": "unknown_manifest_field",
+      "hmac_key_utf8": "mindfall-hmac-golden-key",
+      "id": "unknown_field_manifest",
+      "manifest_path": "security/unknown_field_manifest.json"
+    },
+    {
+      "expected_error": "duplicate_manifest_key",
+      "hmac_key_utf8": "mindfall-hmac-golden-key",
+      "id": "duplicate_key_manifest",
+      "manifest_path": "security/duplicate_key_manifest.json"
     }
   ],
+  "numeric_parity": {
+    "q8_0_direct_division_boundary": {
+      "description": "Exact direct FP32 division x / s_eff (must emit q[1]=2, NOT reciprocal q[1]=1).",
+      "expected_q8_0_hex": "5a3d7f02fe0000000000000000000000000000000000000000000000000000000000",
+      "input_f32_32": [
+        169.912109375,
+        2.0068359375,
+        -2.0068359375,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
   "positive": [
     {
       "byte_len": 65644,
@@ -437,8 +570,8 @@
     },
     {
       "byte_len": 13460,
-      "crc32": 1117520424,
-      "crc32_hex": "429c0228",
+      "crc32": 980082579,
+      "crc32_hex": "3a6adf93",
       "decoded_kv_f32_le_sha256": "1f3724172d7034da5deeee6095d3ca1744dea62a75b413c59dd009fb5ffe8848",
       "decoded_state_f32_le_sha256": "ed0370db2808afa126c0f77d54c7193f282cdab62459892e125a278a302a4877",
       "format": "MHSP",
@@ -451,14 +584,14 @@
       "path": "positive/mhsp_v1.mhsp",
       "ple_conv_f32_le_sha256": "ee0ac3210173bb655dc3909454bb5e439ab72eec0801f49c430ce767af4e1c7d",
       "recurrent_quant": "fp32",
-      "sha256": "07776ecb5adba81c5a2797659e833f8fd206a8e50979944be0c936bd69c89f03",
+      "sha256": "38b2087bca00f24d9ee70e7c50b42d3909c476f4af58b1c99cff60cce3f16818",
       "tmax": 64,
       "version": 1
     },
     {
       "byte_len": 9492,
-      "crc32": 255821446,
-      "crc32_hex": "0f3f8686",
+      "crc32": 3727687454,
+      "crc32_hex": "de2fff1e",
       "decoded_kv_f32_le_sha256": "f674d323300fa586b9d7330d85ca31455bf004c78700245c69a8fb5c4814b986",
       "decoded_state_f32_le_sha256": "6ecb5ab93cf7f0802c194f343e3a676c48d700c4db2bd39ad33ae268d35ca1a9",
       "format": "MHSP",
@@ -471,14 +604,14 @@
       "path": "positive/mhsp_v2_int8_g32.mhsp",
       "ple_conv_f32_le_sha256": "8aaae2a8cbe081f28b3c0330ec7371085363c6a3a1679ae596a1286f8d584d9b",
       "recurrent_quant": "int8_g32",
-      "sha256": "2a04d71fb240d03e90263e774f971f98ed37a082a5c0ab36256e2499c5ed6fc9",
+      "sha256": "01d8a74f5255ef44d33263c8b06476a493feea91c86c45b80850db1acf037341",
       "tmax": 64,
       "version": 2
     },
     {
       "byte_len": 11412,
-      "crc32": 2898131966,
-      "crc32_hex": "acbdfbfe",
+      "crc32": 1976802018,
+      "crc32_hex": "75d39ae2",
       "decoded_kv_f32_le_sha256": "1f3724172d7034da5deeee6095d3ca1744dea62a75b413c59dd009fb5ffe8848",
       "decoded_state_f32_le_sha256": "ed0370db2808afa126c0f77d54c7193f282cdab62459892e125a278a302a4877",
       "format": "MHSP",
@@ -491,14 +624,14 @@
       "path": "positive/mhsp_v2_bf16.mhsp",
       "ple_conv_f32_le_sha256": "ee0ac3210173bb655dc3909454bb5e439ab72eec0801f49c430ce767af4e1c7d",
       "recurrent_quant": "bf16",
-      "sha256": "7618791ea4fb62b6685dd533fa820a6438673f953f5b301e20d1156016cace4b",
+      "sha256": "2d597d8d88c605bb6529e6ea22a90305cf79ce9f91874c3167e43eb2feacd7aa",
       "tmax": 64,
       "version": 2
     },
     {
-      "byte_len": 12894,
-      "crc32": 3407841560,
-      "crc32_hex": "cb1f8918",
+      "byte_len": 13662,
+      "crc32": 2803906185,
+      "crc32_hex": "a7203689",
       "decoded_kv_f32_le_sha256": "544a6dcd9caa8536206f46e2b1204b20a700e449ea5eb67fa1d2b7ab9342f370",
       "decoded_ssm_f32_le_sha256": "9f62c915dbc3d43e6af2bc27873c6d8c12526090e8dac42e907fb8711e255f43",
       "format": "CHSP",
@@ -511,14 +644,14 @@
       "path": "positive/chsp_v1.chsp",
       "recurrent_quant": "fp32",
       "rope_dim": 0,
-      "sha256": "1841bcb9eb6c429ad5499523af9bc71e5959edaef7f1bf89aa91abc35e1127e0",
+      "sha256": "2b82a0c0264b0b69d067817a0913c8b5a7b6f1d3d95c6bae60d6d07376727a38",
       "tmax": 64,
       "version": 1
     },
     {
-      "byte_len": 5918,
-      "crc32": 4069521142,
-      "crc32_hex": "f28ff6f6",
+      "byte_len": 6686,
+      "crc32": 924671442,
+      "crc32_hex": "371d5dd2",
       "decoded_kv_f32_le_sha256": "b190086cb7fcf22657b41f73b21c36f117ec684c1a2c5ca4ed09809079f8d912",
       "decoded_ssm_f32_le_sha256": "1164c59b552c401397e40a60660003ff5d05c7a980482cabdd0822a9cbc8e25c",
       "format": "CHSP",
@@ -531,14 +664,14 @@
       "path": "positive/chsp_v2_int8_g32.chsp",
       "recurrent_quant": "int8_g32",
       "rope_dim": 0,
-      "sha256": "37ed3accf68cd09303d2b98c704f7795c71189c385b63269759c8334d8070c25",
+      "sha256": "c01ee21bfec7a98d1df39e1eeaa5018be72b2046db2b33cf76313e79bf18ed97",
       "tmax": 64,
       "version": 2
     },
     {
-      "byte_len": 8798,
-      "crc32": 161226675,
-      "crc32_hex": "099c1fb3",
+      "byte_len": 9566,
+      "crc32": 190263807,
+      "crc32_hex": "0b5731ff",
       "decoded_kv_f32_le_sha256": "544a6dcd9caa8536206f46e2b1204b20a700e449ea5eb67fa1d2b7ab9342f370",
       "decoded_ssm_f32_le_sha256": "9f62c915dbc3d43e6af2bc27873c6d8c12526090e8dac42e907fb8711e255f43",
       "format": "CHSP",
@@ -551,7 +684,7 @@
       "path": "positive/chsp_v2_bf16.chsp",
       "recurrent_quant": "bf16",
       "rope_dim": 0,
-      "sha256": "77f1175d1c073c2d2fd706e3752c34d06dd75c1b1ce3bb293b887d48991feabe",
+      "sha256": "84164b6dd3ba741ddeb3efff3d37d87f9f83338320bba335e91059d431e145f4",
       "tmax": 64,
       "version": 2
     }
@@ -643,10 +776,22 @@
       "page_path": "security/bound_page.mkkv",
       "raw_path": "security/bound_page.raw"
     },
+    "cache_salt_golden": {
+      "base_fingerprint": "19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420",
+      "expected_salt": "mongrelkv:c4a4c0bd7c72bfb93c9de369c2dfae91d44f57a085fcec3b58ab686396794ed6",
+      "page_sha256s": [
+        "99fa206f7fbf42d3295463ea38b1cf5718bf473bd01eb88b2a16c18ae519b746",
+        "0101010101010101010101010101010101010101010101010101010101010101"
+      ],
+      "pos_offset": 128,
+      "system_prompt_sha256": "e72ee908c9e5a8f5a3f9ff0aa8f17df2d9a840a401d5358cf93d97c440b5ac1b",
+      "tenant_id": "tenant-alpha"
+    },
     "hmac_golden": {
       "expected_hmac_hex": "4490e62d1234e7f69ac29ee90d171dcf352c6a9051b7de3ba25ccf621174f5d2",
       "hmac_key_utf8": "mindfall-hmac-golden-key",
-      "manifest_path": "security/golden_manifest.json"
+      "manifest_path": "security/golden_manifest.json",
+      "pretty_manifest_path": "security/golden_manifest_pretty.json"
     }
   }
 }

@@ -188,6 +188,7 @@ pub const fn bf16_is_non_finite(bits: u16) -> bool {
 pub use chsp::{
     CascadeAttnLayer, CascadeHeader, CascadeKvType, CascadeMambaLayer, CascadeStatePage,
     CHSP_FIXED_HEADER_BYTES, CHSP_KV_TYPE_F16, CHSP_KV_TYPE_F32_REJECTED, CHSP_KV_TYPE_Q8_0,
+    CHSP_MAX_LAYERS,
 };
 pub use hybrid::{
     checked_byte_len, dequantize_hybrid_kv_to_f32, detect_hybrid_family, quantize_f32_to_f16_bytes,
@@ -201,25 +202,30 @@ pub use mhsp::{
     Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState,
     Qwen4StatePage, MHSP_FIXED_HEADER_BYTES, MHSP_INDEXER_RING_ENTRIES, MHSP_KV_TYPE_F16,
     MHSP_KV_TYPE_Q8_0, MHSP_LAYER_ROW_BYTES, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_MTP,
-    MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER,
-    MHSP_PRESENCE_KV,
+    MHSP_LAYER_TYPE_QSA, MHSP_MAX_LAYERS_NO_MTP, MHSP_MAX_LAYERS_WITH_MTP, MHSP_MAX_PLE_NGRAM,
+    MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
 };
 pub use mkkv::{
     decode_mkkv, decode_mkkv_with_options, dequantize_mkkv_layer_to_f32,
-    dequantize_mkkv_page_to_f32, dequantize_mkkv_tensor_to_f32, encode_mkkv_v1, encode_mkkv_v2,
-    quantize_mkkv_tensor, BoltKvGeometry, KvQuantKind, MkkvLayer, MkkvPage, MongrelKvScope,
-    BOLT_GLOBAL_HEAD_DIM, BOLT_GLOBAL_ROPE_BASE, BOLT_GLOBAL_ROPE_DIM, BOLT_KV_HEADS,
-    BOLT_LOCAL_HEAD_DIM, BOLT_SLIDING_WINDOW_TOKENS, MAX_MKKV_BLOB_BYTES, MKKV_HEADER_BYTES,
-    MKKV_MAGIC, MKKV_QUANT_MIXED_V2, MKKV_V1_LAYER_DESC_BYTES, MKKV_V2_LAYER_DESC_BYTES,
-    MKKV_VERSION_V1, MKKV_VERSION_V2,
+    dequantize_mkkv_page_to_f32, dequantize_mkkv_tensor_to_f32, encode_mkkv_v1,
+    encode_mkkv_v1_with_options, encode_mkkv_v2, encode_mkkv_v2_with_options, quantize_mkkv_tensor,
+    BoltKvGeometry, KvQuantKind, MkkvLayer, MkkvPage, MongrelKvScope, BOLT_GLOBAL_HEAD_DIM,
+    BOLT_GLOBAL_ROPE_BASE, BOLT_GLOBAL_ROPE_DIM, BOLT_KV_HEADS, BOLT_LOCAL_HEAD_DIM,
+    BOLT_SLIDING_WINDOW_TOKENS, MAX_MKKV_BLOB_BYTES, MKKV_HEADER_BYTES, MKKV_MAGIC,
+    MKKV_QUANT_MIXED_V2, MKKV_V1_LAYER_DESC_BYTES, MKKV_V2_LAYER_DESC_BYTES, MKKV_VERSION_V1,
+    MKKV_VERSION_V2,
 };
-pub use rope::{rebase_rope_key, rebase_rope_keys_f32, PartialRopeDeltaTable, RopeStyle};
+pub use rope::{
+    rebase_rope_key, rebase_rope_keys_f32, PartialRopeDeltaTable, RopeStyle, MAX_ROPE_DELTA_POS,
+};
 pub use security::{
     compute_combined_page_checksum, compute_prefix_cache_isolation_salt, constant_time_eq,
-    crc32_ieee, escape_standard_cache_salt, hmac_sha256_hex, read_base_fingerprint_file,
-    read_bounded_regular_file, resolve_confined_path, sha256_bytes, sha256_hex,
-    verify_page_security, BaseFingerprint, MemoryPageManifest, MongrelKvChunkSpan, OrderedRevision,
-    PageSecurityPolicy, BASE_FINGERPRINT_FILENAME, BASE_FINGERPRINT_SCHEMA_V1,
-    BASE_FINGERPRINT_SCHEMA_V2, MAX_MANIFEST_BYTES, MONGRELKV_SALT_PREFIX,
-    STANDARD_SALT_ESCAPE_PREFIX,
+    crc32_ieee, escape_standard_cache_salt, hmac_sha256_hex, open_confined_regular_file,
+    parse_base_fingerprint_json, parse_manifest_json, read_base_fingerprint_file,
+    read_bounded_regular_file, read_confined_file, read_confined_page_bundle,
+    resolve_confined_path, sha256_bytes, sha256_hex, try_compute_prefix_cache_isolation_salt,
+    verify_page_security, BaseFingerprint, ConfinedPageBundle, MemoryPageManifest,
+    MongrelKvChunkSpan, OrderedRevision, PageSecurityPolicy, BASE_FINGERPRINT_FILENAME,
+    BASE_FINGERPRINT_SCHEMA_V1, BASE_FINGERPRINT_SCHEMA_V2, MAX_MANIFEST_BYTES,
+    MONGRELKV_SALT_PREFIX, STANDARD_SALT_ESCAPE_PREFIX,
 };

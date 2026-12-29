@@ -23,6 +23,8 @@ pub const CHSP_KV_TYPE_Q8_0: u8 = 1;
 pub const CHSP_KV_TYPE_F32_REJECTED: u8 = 2;
 /// Fixed part of the CHSP family header (13 `u32` fields + 6 trailing bytes).
 pub const CHSP_FIXED_HEADER_BYTES: usize = 58;
+/// Maximum Mamba-2 or attention layer count (prevents metadata allocation amplification).
+pub const CHSP_MAX_LAYERS: u32 = 65_536;
 
 /// Attention KV element layout recorded in a `CHSP` page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -146,6 +148,18 @@ impl CascadeHeader {
         )
     }
 
+    pub fn attn_f32_tensor_bytes(&self, n_pos: u32) -> Result<usize> {
+        checked_byte_len(
+            &[
+                n_pos as u64,
+                self.n_kv_heads as u64,
+                self.head_dim as u64,
+                4,
+            ],
+            "CHSP materialized FP32 attention tensor bytes",
+        )
+    }
+
     pub fn encoded_len(&self) -> Result<usize> {
         if self.position_contract.len() > u16::MAX as usize
             || self.layer_pattern.len() > u16::MAX as usize
@@ -175,6 +189,67 @@ impl CascadeHeader {
             return Err(Error::Validation(
                 "CHSP hidden, head_dim, and n_kv_heads must be >= 1".into(),
             ));
+        }
+        if self.n_mamba > CHSP_MAX_LAYERS || self.n_attn > CHSP_MAX_LAYERS {
+            return Err(Error::Validation(format!(
+                "CHSP layer counts (n_mamba={}, n_attn={}) exceed limit {CHSP_MAX_LAYERS}",
+                self.n_mamba, self.n_attn
+            )));
+        }
+        if self.rope_dim != 0 && (!self.rope_dim.is_multiple_of(2) || self.rope_dim > self.head_dim)
+        {
+            return Err(Error::Validation(format!(
+                "CHSP non-zero rope_dim ({}) must be even and <= head_dim ({})",
+                self.rope_dim, self.head_dim
+            )));
+        }
+        if self.n_mamba > 0 {
+            if self.ssm_n_heads == 0 || self.ssm_head_dim == 0 || self.ssm_state_size == 0 {
+                return Err(Error::Validation(
+                    "CHSP with n_mamba > 0 requires ssm_n_heads, ssm_head_dim, and ssm_state_size >= 1"
+                        .into(),
+                ));
+            }
+            let expected_inner = (self.ssm_n_heads as u64)
+                .checked_mul(self.ssm_head_dim as u64)
+                .ok_or_else(|| {
+                    Error::Validation("CHSP ssm_n_heads * ssm_head_dim overflow".into())
+                })?;
+            if self.ssm_inner_size as u64 != expected_inner {
+                return Err(Error::Validation(format!(
+                    "CHSP ssm_inner_size ({}) != ssm_n_heads * ssm_head_dim ({expected_inner})",
+                    self.ssm_inner_size
+                )));
+            }
+        }
+        for &b in &self.position_contract {
+            if !(0x20..=0x7E).contains(&b) {
+                return Err(Error::Validation(format!(
+                    "CHSP position_contract contains non-printable/non-ASCII byte 0x{b:02x}"
+                )));
+            }
+        }
+        if !self.layer_pattern.is_empty() {
+            let mut pat_mamba = 0u32;
+            let mut pat_attn = 0u32;
+            for &b in &self.layer_pattern {
+                match b {
+                    b'M' => pat_mamba = pat_mamba.saturating_add(1),
+                    b'A' | b'*' => pat_attn = pat_attn.saturating_add(1),
+                    b'E' | b'-' => {}
+                    other => {
+                        return Err(Error::Validation(format!(
+                            "CHSP layer_pattern contains unsupported byte 0x{other:02x}"
+                        )));
+                    }
+                }
+            }
+            if pat_mamba != self.n_mamba || pat_attn != self.n_attn {
+                return Err(Error::Validation(format!(
+                    "CHSP layer_pattern declares ({pat_mamba} Mamba, {pat_attn} Attn) != header ({}, {})",
+                    self.n_mamba, self.n_attn
+                )));
+            }
         }
         self.kv_type.head_bytes(self.head_dim)?;
         self.conv_elements()?;
@@ -360,22 +435,37 @@ impl CascadeStatePage {
         let mut family_header = Vec::with_capacity(self.header.encoded_len()?);
         self.header.encode_into(&mut family_header)?;
 
-        let mut payload = Vec::new();
-        for layer in &self.mamba_layers {
-            push_f32_slice(&mut payload, &layer.conv_state, "CHSP conv state")?;
-            push_recurrent_state(&mut payload, &layer.ssm_state, quant, "CHSP SSM state")?;
-        }
-        for layer in &self.attn_layers {
-            payload.extend_from_slice(&layer.k_bytes);
-            payload.extend_from_slice(&layer.v_bytes);
-        }
-        push_f32_slice(&mut payload, &self.last_hidden, "CHSP last_hidden")?;
-
         let header_bytes = HYBRID_ENVELOPE_BYTES
             .checked_add(family_header.len())
             .ok_or_else(|| Error::Validation("CHSP header size overflow".into()))?;
+
+        // Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating payload buffers.
+        let conv_el = self.header.conv_elements()?;
+        let ssm_el = self.header.ssm_elements()?;
+        let conv_bytes = checked_byte_len(&[conv_el as u64, 4], "CHSP conv bytes")?;
+        let ssm_bytes = quant.encoded_byte_len(ssm_el, "CHSP SSM state bytes")?;
+        let mamba_layer_wire = conv_bytes
+            .checked_add(ssm_bytes)
+            .ok_or_else(|| Error::Validation("CHSP mamba wire overflow".into()))?;
+        let total_mamba_wire = checked_byte_len(
+            &[self.header.n_mamba as u64, mamba_layer_wire as u64],
+            "CHSP total mamba wire",
+        )?;
+        let total_attn_wire = checked_byte_len(
+            &[
+                self.header.n_attn as u64,
+                2,
+                self.header.attn_tensor_bytes(self.envelope.n_pos)? as u64,
+            ],
+            "CHSP total attn wire",
+        )?;
+        let expanded_last = checked_byte_len(&[self.header.hidden as u64, 4], "CHSP last_hidden")?;
+        let payload_len = total_mamba_wire
+            .checked_add(total_attn_wire)
+            .and_then(|v| v.checked_add(expanded_last))
+            .ok_or_else(|| Error::Validation("CHSP payload size overflow".into()))?;
         let total = header_bytes
-            .checked_add(payload.len())
+            .checked_add(payload_len)
             .ok_or_else(|| Error::Validation("CHSP page size overflow".into()))?;
         if total > MAX_HYBRID_PAGE_BYTES {
             return Err(Error::Validation(format!(
@@ -383,8 +473,6 @@ impl CascadeStatePage {
             )));
         }
 
-        let conv_el = self.header.conv_elements()?;
-        let ssm_el = self.header.ssm_elements()?;
         let expanded_mamba_layer = checked_byte_len(
             &[
                 (conv_el as u64)
@@ -402,11 +490,10 @@ impl CascadeStatePage {
             &[
                 self.header.n_attn as u64,
                 2,
-                self.header.attn_tensor_bytes(self.envelope.n_pos)? as u64,
+                self.header.attn_f32_tensor_bytes(self.envelope.n_pos)? as u64,
             ],
-            "CHSP expanded attn bytes",
+            "CHSP materialized FP32 attn bytes",
         )?;
-        let expanded_last = checked_byte_len(&[self.header.hidden as u64, 4], "CHSP last_hidden")?;
         let expanded_total = header_bytes
             .checked_add(expanded_mamba)
             .and_then(|v| v.checked_add(expanded_attn))
@@ -417,6 +504,17 @@ impl CascadeStatePage {
                 "CHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
             )));
         }
+
+        let mut payload = Vec::with_capacity(payload_len);
+        for layer in &self.mamba_layers {
+            push_f32_slice(&mut payload, &layer.conv_state, "CHSP conv state")?;
+            push_recurrent_state(&mut payload, &layer.ssm_state, quant, "CHSP SSM state")?;
+        }
+        for layer in &self.attn_layers {
+            payload.extend_from_slice(&layer.k_bytes);
+            payload.extend_from_slice(&layer.v_bytes);
+        }
+        push_f32_slice(&mut payload, &self.last_hidden, "CHSP last_hidden")?;
 
         let mut env = self.envelope;
         env.magic = CHSP_MAGIC;
@@ -484,12 +582,20 @@ impl CascadeStatePage {
             ],
             "CHSP expanded FP32 mamba layer",
         )?;
+        let expanded_attn_bytes = checked_byte_len(
+            &[
+                header.n_attn as u64,
+                2,
+                header.attn_f32_tensor_bytes(envelope.n_pos)? as u64,
+            ],
+            "CHSP materialized FP32 attention payload",
+        )?;
         let expanded_total = (envelope.header_bytes as usize)
             .checked_add(checked_byte_len(
                 &[header.n_mamba as u64, expanded_mamba_layer as u64],
                 "CHSP expanded FP32 mamba payload",
             )?)
-            .and_then(|v| v.checked_add(total_attn_bytes))
+            .and_then(|v| v.checked_add(expanded_attn_bytes))
             .and_then(|v| v.checked_add(last_hidden_bytes))
             .ok_or_else(|| Error::Validation("CHSP expanded FP32 size overflow".into()))?;
         if expanded_total > MAX_HYBRID_PAGE_BYTES {

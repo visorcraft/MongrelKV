@@ -1,10 +1,13 @@
 //! Fail-closed cryptographic verification, manifest provenance, path confinement,
 //! bounded `O_NOFOLLOW` file loading, and prefix-cache isolation primitives.
 
-use std::fs::{self, OpenOptions};
+use std::collections::HashSet;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -93,8 +96,20 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     bool::from(a.ct_eq(b))
 }
 
-/// Compute RFC 2104 HMAC-SHA256 as lowercase hex (matches Mindfall `ledger::hmac_sha256_hex`).
-pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid mutable reference to an initialized `u8`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Compute RFC 2104 HMAC-SHA256 as lowercase hex (rejecting empty keys and
+/// zeroizing temporary key blocks/pads after computation).
+pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> Result<String> {
+    if key.is_empty() {
+        return Err(Error::Security("HMAC-SHA256 key must not be empty".into()));
+    }
     const BLOCK_SIZE: usize = 64;
     let mut k_block = [0u8; BLOCK_SIZE];
     if key.len() > BLOCK_SIZE {
@@ -112,12 +127,119 @@ pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
     let mut inner = Sha256::new();
     inner.update(ipad);
     inner.update(msg);
-    let inner_digest = inner.finalize();
+    let mut inner_digest = [0u8; 32];
+    inner_digest.copy_from_slice(&inner.finalize());
 
     let mut outer = Sha256::new();
     outer.update(opad);
     outer.update(inner_digest);
-    bytes_to_hex(&outer.finalize())
+    let out = bytes_to_hex(&outer.finalize());
+
+    zeroize_bytes(&mut k_block);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
+    zeroize_bytes(&mut inner_digest);
+    Ok(out)
+}
+
+/// Validate that a JSON byte slice contains no duplicate object keys at any nesting level
+/// (including Unicode-escaped equivalent keys) and no trailing non-whitespace tokens.
+fn reject_duplicate_json_keys(raw: &[u8]) -> Result<()> {
+    struct NoDupJson;
+    impl<'de> Deserialize<'de> for NoDupJson {
+        fn deserialize<D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct NoDupVisitor;
+            impl<'de> Visitor<'de> for NoDupVisitor {
+                type Value = NoDupJson;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("valid JSON value without duplicate object keys")
+                }
+                fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+                    Ok(NoDupJson)
+                }
+                fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                    Ok(NoDupJson)
+                }
+                fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                    Ok(NoDupJson)
+                }
+                fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                    Ok(NoDupJson)
+                }
+                fn visit_str<E>(self, _: &str) -> std::result::Result<Self::Value, E> {
+                    Ok(NoDupJson)
+                }
+                fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(NoDupJson)
+                }
+                fn visit_seq<A: SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    while seq.next_element::<NoDupJson>()?.is_some() {}
+                    Ok(NoDupJson)
+                }
+                fn visit_map<A: MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    let mut seen = HashSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(de::Error::custom(format!(
+                                "duplicate JSON object key '{key}'"
+                            )));
+                        }
+                        let _ = map.next_value::<NoDupJson>()?;
+                    }
+                    Ok(NoDupJson)
+                }
+            }
+            deserializer.deserialize_any(NoDupVisitor)
+        }
+    }
+
+    struct RootObjectNoDup;
+
+    impl<'de> Deserialize<'de> for RootObjectNoDup {
+        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct RootVisitor;
+            impl<'de> Visitor<'de> for RootVisitor {
+                type Value = RootObjectNoDup;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON object without duplicate keys")
+                }
+                fn visit_map<A: MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    let mut seen = HashSet::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if !seen.insert(key.clone()) {
+                            return Err(de::Error::custom(format!(
+                                "duplicate JSON object key '{key}'"
+                            )));
+                        }
+                        let _ = map.next_value::<NoDupJson>()?;
+                    }
+                    Ok(RootObjectNoDup)
+                }
+            }
+            deserializer.deserialize_map(RootVisitor)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    RootObjectNoDup::deserialize(&mut de)
+        .map_err(|e| Error::Security(format!("invalid JSON: {e}")))?;
+    de.end()
+        .map_err(|e| Error::Security(format!("trailing JSON bytes: {e}")))?;
+    Ok(())
 }
 
 /// Compute combined `.raw` + latent page SHA-256 checksum:
@@ -136,6 +258,7 @@ pub fn compute_combined_page_checksum(raw_bytes: &[u8], latent_opt: Option<&[u8]
 
 /// Immutable base-model V/O projection basis fingerprint (`mindfall_base_fingerprint.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BaseFingerprint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
@@ -153,6 +276,48 @@ pub struct BaseFingerprint {
     pub rotation_sha256: Option<String>,
 }
 
+impl BaseFingerprint {
+    /// Validate `schema` and digest fields fail-closed.
+    pub fn validate(&self, require_schema: bool) -> Result<()> {
+        match self.schema.as_deref() {
+            Some(BASE_FINGERPRINT_SCHEMA_V1 | BASE_FINGERPRINT_SCHEMA_V2) => {}
+            Some(other) => {
+                return Err(Error::Security(format!(
+                    "unsupported base_fingerprint schema '{other}'"
+                )));
+            }
+            None if require_schema => {
+                return Err(Error::Security(
+                    "base_fingerprint missing required schema field".into(),
+                ));
+            }
+            None => {}
+        }
+        if let Some(ref vo) = self.vo_basis_sha256 {
+            parse_hex_32(vo, "base_fingerprint.vo_basis_sha256")?;
+        }
+        if let Some(ref rot) = self.rotation_sha256 {
+            parse_hex_32(rot, "base_fingerprint.rotation_sha256")?;
+        }
+        Ok(())
+    }
+}
+
+/// Strictly parse a `BaseFingerprint` JSON payload (<= `MAX_MANIFEST_BYTES`,
+/// no duplicate keys, no unknown fields, valid schema & 64-hex digests).
+pub fn parse_base_fingerprint_json(raw: &[u8]) -> Result<BaseFingerprint> {
+    if raw.len() > MAX_MANIFEST_BYTES {
+        return Err(Error::Security(format!(
+            "base_fingerprint JSON {} bytes exceeds MAX_MANIFEST_BYTES={MAX_MANIFEST_BYTES}",
+            raw.len()
+        )));
+    }
+    reject_duplicate_json_keys(raw)?;
+    let fp: BaseFingerprint = serde_json::from_slice(raw)?;
+    fp.validate(true)?;
+    Ok(fp)
+}
+
 /// Read and validate a `mindfall_base_fingerprint.json` file (or directory containing one).
 pub fn read_base_fingerprint_file(path: &Path) -> Result<BaseFingerprint> {
     let target = if path.is_dir() {
@@ -161,19 +326,12 @@ pub fn read_base_fingerprint_file(path: &Path) -> Result<BaseFingerprint> {
         path.to_path_buf()
     };
     let raw = read_bounded_regular_file(&target, MAX_MANIFEST_BYTES)?;
-    let fp: BaseFingerprint = serde_json::from_slice(&raw)?;
-    if let Some(ref schema) = fp.schema {
-        if schema != BASE_FINGERPRINT_SCHEMA_V1 && schema != BASE_FINGERPRINT_SCHEMA_V2 {
-            return Err(Error::Security(format!(
-                "unsupported base_fingerprint schema '{schema}'"
-            )));
-        }
-    }
-    Ok(fp)
+    parse_base_fingerprint_json(&raw)
 }
 
 /// Explicit `[mem:<id>]` chunk token span inside a packed `MKKV` page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MongrelKvChunkSpan {
     pub id: String,
     pub start: u32,
@@ -182,6 +340,7 @@ pub struct MongrelKvChunkSpan {
 
 /// Ordered constituent revision record for schema-2 composite pages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OrderedRevision {
     pub memory_id: i64,
     pub revision_id: i64,
@@ -195,6 +354,7 @@ pub struct OrderedRevision {
 /// Canonical versioned page manifest matching Mindfall `MemoryPageManifest` field-for-field
 /// so `serde_json::to_vec` produces byte-identical canonical HMAC signing bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryPageManifest {
     pub memory_id: i64,
     pub revision_id: i64,
@@ -259,6 +419,23 @@ pub struct MemoryPageManifest {
     pub base_fingerprint: Option<BaseFingerprint>,
 }
 
+/// Strictly parse a canonical `MemoryPageManifest` from UTF-8 JSON bytes
+/// (<= `MAX_MANIFEST_BYTES`, rejecting duplicate JSON keys and unknown fields).
+pub fn parse_manifest_json(raw: &[u8]) -> Result<MemoryPageManifest> {
+    if raw.len() > MAX_MANIFEST_BYTES {
+        return Err(Error::Security(format!(
+            "manifest JSON {} bytes exceeds MAX_MANIFEST_BYTES={MAX_MANIFEST_BYTES}",
+            raw.len()
+        )));
+    }
+    reject_duplicate_json_keys(raw)?;
+    let manifest: MemoryPageManifest = serde_json::from_slice(raw)?;
+    if let Some(ref bfp) = manifest.base_fingerprint {
+        bfp.validate(false)?;
+    }
+    Ok(manifest)
+}
+
 impl MemoryPageManifest {
     /// Canonical JSON bytes signed by HMAC-SHA256 (identical struct field order
     /// with `manifest_hmac_hex` cleared to `None`).
@@ -276,7 +453,7 @@ impl MemoryPageManifest {
             ));
         }
         let msg = self.canonical_signing_bytes()?;
-        self.manifest_hmac_hex = Some(hmac_sha256_hex(key, &msg));
+        self.manifest_hmac_hex = Some(hmac_sha256_hex(key, &msg)?);
         Ok(())
     }
 
@@ -294,7 +471,7 @@ impl MemoryPageManifest {
             )));
         };
         let msg = self.canonical_signing_bytes()?;
-        let expected = hmac_sha256_hex(key, &msg);
+        let expected = hmac_sha256_hex(key, &msg)?;
         let norm_tag = tag.trim().to_ascii_lowercase();
         if !constant_time_eq(norm_tag.as_bytes(), expected.as_bytes()) {
             return Err(Error::Security(format!(
@@ -320,7 +497,7 @@ impl MemoryPageManifest {
 }
 
 /// Fail-closed security verification policy applied before any page enters live KV caches.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct PageSecurityPolicy {
     pub expected_crc32: Option<u32>,
     pub expected_sha256: Option<String>,
@@ -336,6 +513,67 @@ pub struct PageSecurityPolicy {
     pub require_system_prompt_sha256: bool,
     pub require_base_fingerprint: bool,
     pub require_checksum: bool,
+    pub require_complete_hybrid_contract: bool,
+    pub expected_principal_scope: Option<(i64, i64)>,
+    pub min_policy_generation: Option<u64>,
+    pub min_transaction_generation: Option<u64>,
+    pub current_unix_ts: Option<i64>,
+}
+
+impl fmt::Debug for PageSecurityPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageSecurityPolicy")
+            .field("expected_crc32", &self.expected_crc32)
+            .field("expected_sha256", &self.expected_sha256)
+            .field(
+                "expected_system_prompt_sha256",
+                &self.expected_system_prompt_sha256,
+            )
+            .field("expected_base_fingerprint", &self.expected_base_fingerprint)
+            .field(
+                "expected_is_oscar_rv_folded",
+                &self.expected_is_oscar_rv_folded,
+            )
+            .field(
+                "expected_model_fingerprint",
+                &self.expected_model_fingerprint,
+            )
+            .field(
+                "expected_tokenizer_fingerprint",
+                &self.expected_tokenizer_fingerprint,
+            )
+            .field(
+                "expected_adapter_fingerprint",
+                &self.expected_adapter_fingerprint,
+            )
+            .field(
+                "expected_prefix_token_sha256",
+                &self.expected_prefix_token_sha256,
+            )
+            .field(
+                "manifest_hmac_key",
+                &self.manifest_hmac_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("require_manifest", &self.require_manifest)
+            .field(
+                "require_system_prompt_sha256",
+                &self.require_system_prompt_sha256,
+            )
+            .field("require_base_fingerprint", &self.require_base_fingerprint)
+            .field("require_checksum", &self.require_checksum)
+            .field(
+                "require_complete_hybrid_contract",
+                &self.require_complete_hybrid_contract,
+            )
+            .field("expected_principal_scope", &self.expected_principal_scope)
+            .field("min_policy_generation", &self.min_policy_generation)
+            .field(
+                "min_transaction_generation",
+                &self.min_transaction_generation,
+            )
+            .field("current_unix_ts", &self.current_unix_ts)
+            .finish()
+    }
 }
 
 fn eq_hex_ct(actual: &str, expected: &str) -> bool {
@@ -385,8 +623,23 @@ pub fn verify_page_security(
                 "manifest enable_thinking=true is forbidden (fail-closed)".into(),
             ));
         }
+        if let Some(ref bfp) = m.base_fingerprint {
+            bfp.validate(false)?;
+        }
+        let hmac_required = policy.manifest_hmac_key.is_some();
         if let Some(ref key) = policy.manifest_hmac_key {
             m.verify_hmac(key)?;
+        }
+        let require_page_binding = policy.require_checksum || hmac_required;
+        if require_page_binding {
+            if m.checksum.is_empty() || m.content_hash.is_empty() {
+                return Err(Error::Security(
+                    "authenticated / checksum-required manifest must bind non-empty content_hash and checksum to the page"
+                        .into(),
+                ));
+            }
+            parse_hex_32(&m.content_hash, "manifest.content_hash")?;
+            parse_hex_32(&m.checksum, "manifest.checksum")?;
         }
         if !m.content_hash.is_empty() || !m.checksum.is_empty() {
             let raw = raw_sidecar_bytes.ok_or_else(|| {
@@ -395,25 +648,59 @@ pub fn verify_page_security(
                         .into(),
                 )
             })?;
-            if !m.content_hash.is_empty() && !eq_hex_ct(&sha256_hex(raw), &m.content_hash) {
-                return Err(Error::Security(
-                    "manifest content_hash does not match .raw sidecar SHA-256".into(),
-                ));
+            if !m.content_hash.is_empty() {
+                parse_hex_32(&m.content_hash, "manifest.content_hash")?;
+                if !eq_hex_ct(&sha256_hex(raw), &m.content_hash) {
+                    return Err(Error::Security(
+                        "manifest content_hash does not match .raw sidecar SHA-256".into(),
+                    ));
+                }
             }
-            if !m.checksum.is_empty()
-                && !eq_hex_ct(
+            if !m.checksum.is_empty() {
+                parse_hex_32(&m.checksum, "manifest.checksum")?;
+                if !eq_hex_ct(
                     &compute_combined_page_checksum(raw, Some(blob)),
                     &m.checksum,
-                )
-            {
-                return Err(Error::Security(
-                    "manifest combined checksum does not match SHA256(raw || 0x01 || page)".into(),
-                ));
+                ) {
+                    return Err(Error::Security(
+                        "manifest combined checksum does not match SHA256(raw || 0x01 || page)"
+                            .into(),
+                    ));
+                }
             }
-        } else if policy.require_checksum {
-            return Err(Error::Security(
-                "security policy requires manifest checksum but manifest.checksum is empty".into(),
-            ));
+        }
+
+        if let Some(exp_scope) = policy.expected_principal_scope {
+            if m.principal_scope != exp_scope {
+                return Err(Error::Security(format!(
+                    "manifest principal_scope {:?} does not match authorized scope {exp_scope:?}",
+                    m.principal_scope
+                )));
+            }
+        }
+        if let Some(min_pol) = policy.min_policy_generation {
+            if m.policy_generation < min_pol {
+                return Err(Error::Security(format!(
+                    "manifest policy_generation {} < required {min_pol}",
+                    m.policy_generation
+                )));
+            }
+        }
+        if let Some(min_tx) = policy.min_transaction_generation {
+            if m.transaction_generation < min_tx {
+                return Err(Error::Security(format!(
+                    "manifest transaction_generation {} < required {min_tx}",
+                    m.transaction_generation
+                )));
+            }
+        }
+        if let Some(now_ts) = policy.current_unix_ts {
+            if now_ts < m.valid_from_ts || (m.valid_to_ts > 0 && now_ts > m.valid_to_ts) {
+                return Err(Error::Security(format!(
+                    "manifest validity window [{}, {}] excludes timestamp {now_ts}",
+                    m.valid_from_ts, m.valid_to_ts
+                )));
+            }
         }
 
         if let Some(page) = mkkv_page {
@@ -434,6 +721,13 @@ pub fn verify_page_security(
             }
         }
         if let Some(env) = hybrid_envelope {
+            if let Some(origin) = m.captured_token_origin {
+                if origin != 0 {
+                    return Err(Error::Security(format!(
+                        "hybrid manifest captured_token_origin ({origin}) must be 0"
+                    )));
+                }
+            }
             if let Some(n_pos) = m.n_pos {
                 if n_pos != env.n_pos {
                     return Err(Error::Security(format!(
@@ -460,9 +754,15 @@ pub fn verify_page_security(
                 }
             }
         }
-    } else if policy.manifest_hmac_key.is_some() || policy.require_checksum {
+    } else if policy.manifest_hmac_key.is_some()
+        || policy.require_checksum
+        || policy.expected_principal_scope.is_some()
+        || policy.min_policy_generation.is_some()
+        || policy.min_transaction_generation.is_some()
+        || policy.current_unix_ts.is_some()
+    {
         return Err(Error::Security(
-            "manifest required for HMAC / checksum verification but absent".into(),
+            "manifest required for HMAC / checksum / authorization verification but absent".into(),
         ));
     }
 
@@ -471,6 +771,9 @@ pub fn verify_page_security(
     let need_sys =
         policy.require_system_prompt_sha256 || policy.expected_system_prompt_sha256.is_some();
     let manifest_sys = manifest.and_then(|m| m.system_prompt_sha256.as_deref());
+    if let Some(m_sys) = manifest_sys {
+        parse_hex_32(m_sys, "manifest.system_prompt_sha256")?;
+    }
     if need_sys {
         let Some(m_sys) = manifest_sys else {
             return Err(Error::Security(
@@ -478,6 +781,7 @@ pub fn verify_page_security(
             ));
         };
         if let Some(ref exp) = policy.expected_system_prompt_sha256 {
+            parse_hex_32(exp, "expected_system_prompt_sha256")?;
             if !eq_hex_ct(m_sys, exp) {
                 return Err(Error::Security(
                     "manifest system_prompt_sha256 does not match policy".into(),
@@ -485,6 +789,7 @@ pub fn verify_page_security(
             }
         }
         if let Some(req_sys) = request_system_prompt_sha256 {
+            parse_hex_32(req_sys, "request_system_prompt_sha256")?;
             if !eq_hex_ct(req_sys, m_sys) {
                 return Err(Error::Security(
                     "request system_prompt_sha256 does not match manifest".into(),
@@ -492,6 +797,7 @@ pub fn verify_page_security(
             }
         }
     } else if let (Some(req_sys), Some(m_sys)) = (request_system_prompt_sha256, manifest_sys) {
+        parse_hex_32(req_sys, "request_system_prompt_sha256")?;
         if !eq_hex_ct(req_sys, m_sys) {
             return Err(Error::Security(
                 "request system_prompt_sha256 does not match manifest".into(),
@@ -516,7 +822,9 @@ pub fn verify_page_security(
                     "page manifest base_fingerprint missing vo_basis_sha256".into(),
                 ));
             };
+            parse_hex_32(vo, "manifest.base_fingerprint.vo_basis_sha256")?;
             if let Some(ref exp) = policy.expected_base_fingerprint {
+                parse_hex_32(exp, "expected_base_fingerprint")?;
                 if !eq_hex_ct(vo, exp) {
                     return Err(Error::Security(
                         "manifest vo_basis_sha256 does not match policy base_fingerprint".into(),
@@ -524,6 +832,7 @@ pub fn verify_page_security(
                 }
             }
             if let Some(req_bfp) = request_base_fingerprint {
+                parse_hex_32(req_bfp, "request_base_fingerprint")?;
                 if !eq_hex_ct(req_bfp, vo) {
                     return Err(Error::Security(
                         "request base_fingerprint does not match manifest vo_basis_sha256".into(),
@@ -543,6 +852,7 @@ pub fn verify_page_security(
         request_base_fingerprint,
         manifest_bfp.and_then(|b| b.vo_basis_sha256.as_deref()),
     ) {
+        parse_hex_32(req_bfp, "request_base_fingerprint")?;
         if !eq_hex_ct(req_bfp, vo) {
             return Err(Error::Security(
                 "request base_fingerprint does not match manifest vo_basis_sha256".into(),
@@ -552,6 +862,17 @@ pub fn verify_page_security(
 
     // Hybrid envelope fingerprint checks (model / tokenizer / adapter / prefix_token_sha256).
     if let Some(env) = hybrid_envelope {
+        if policy.require_complete_hybrid_contract
+            && (policy.expected_model_fingerprint.is_none()
+                || policy.expected_tokenizer_fingerprint.is_none()
+                || policy.expected_adapter_fingerprint.is_none()
+                || policy.expected_prefix_token_sha256.is_none())
+        {
+            return Err(Error::Security(
+                "complete hybrid serving contract requires expected model, tokenizer, adapter, and prefix_token_sha256 digests"
+                    .into(),
+            ));
+        }
         if let Some(ref exp_model) = policy.expected_model_fingerprint {
             let exp_bytes = parse_hex_32(exp_model, "expected_model_fingerprint")?;
             if !constant_time_eq(&env.model_fingerprint, &exp_bytes) {
@@ -641,8 +962,357 @@ pub fn verify_page_security(
     Ok(())
 }
 
+fn validate_relative_components<'a>(rel_str: &'a str, label: &str) -> Result<Vec<&'a str>> {
+    if rel_str.is_empty()
+        || rel_str.contains('\0')
+        || rel_str.contains('\\')
+        || rel_str.starts_with('~')
+        || rel_str.starts_with('/')
+        || rel_str.ends_with('/')
+    {
+        return Err(Error::Security(format!(
+            "invalid confined relative path '{label}'"
+        )));
+    }
+    let mut parts = Vec::new();
+    for seg in rel_str.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(Error::Security(format!(
+                "disallowed path segment '{seg}' in '{label}'"
+            )));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Err(Error::Security(format!(
+            "confined path '{label}' has no filename"
+        )));
+    }
+    Ok(parts)
+}
+
+fn read_open_regular_file(file: File, max_bytes: usize, label: &str) -> Result<Vec<u8>> {
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(Error::Security(format!("'{label}' is not a regular file")));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(Error::Security(format!(
+            "file '{label}' size {} exceeds max_bytes={max_bytes}",
+            meta.len()
+        )));
+    }
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(Error::Security(format!(
+            "file '{label}' exceeded max_bytes={max_bytes} while reading"
+        )));
+    }
+    Ok(buf)
+}
+
+#[cfg(unix)]
+fn open_confined_parent_in_root(
+    root: &Path,
+    parts: &[&str],
+) -> Result<Option<(std::os::unix::io::OwnedFd, String)>> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let c_root = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| Error::Security("allowed_dir contains NUL byte".into()))?;
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    // Open trusted root directly (no realpath-then-reopen race on intermediate components).
+    let root_fd = unsafe { libc::open(c_root.as_ptr(), dir_flags) };
+    if root_fd < 0 {
+        return Ok(None);
+    }
+    let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+    for &part in &parts[..parts.len() - 1] {
+        let c_part = CString::new(part.as_bytes())
+            .map_err(|_| Error::Security("path component contains NUL byte".into()))?;
+        let next_fd = unsafe {
+            libc::openat(
+                cur_fd.as_raw_fd(),
+                c_part.as_ptr(),
+                dir_flags | libc::O_NOFOLLOW,
+            )
+        };
+        if next_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(Error::Security(format!(
+                "confined traversal failed at component '{part}': {err}"
+            )));
+        }
+        cur_fd = unsafe { OwnedFd::from_raw_fd(next_fd) };
+    }
+    Ok(Some((cur_fd, parts[parts.len() - 1].to_string())))
+}
+
+#[cfg(unix)]
+fn open_leaf_in_dirfd(parent_fd: &std::os::unix::io::OwnedFd, leaf: &str) -> Result<Option<File>> {
+    use std::ffi::CString;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let c_leaf = CString::new(leaf.as_bytes())
+        .map_err(|_| Error::Security("leaf filename contains NUL byte".into()))?;
+    let leaf_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let leaf_fd = unsafe { libc::openat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), leaf_flags) };
+    if leaf_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(Error::Security(format!(
+            "confined open failed at leaf '{leaf}': {err}"
+        )));
+    }
+    let file = unsafe { File::from_raw_fd(leaf_fd) };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(Error::Security(format!(
+            "confined leaf '{leaf}' is not a regular file"
+        )));
+    }
+    Ok(Some(file))
+}
+
+#[cfg(unix)]
+fn open_confined_in_root(root: &Path, parts: &[&str]) -> Result<Option<File>> {
+    let Some((parent_fd, leaf)) = open_confined_parent_in_root(root, parts)? else {
+        return Ok(None);
+    };
+    open_leaf_in_dirfd(&parent_fd, &leaf)
+}
+
+/// Page bytes plus sibling `.manifest.json` and `.raw` sidecars loaded atomically
+/// relative to a single descriptor-pinned parent directory `fd` (`spec/SECURITY.md §4`).
+#[derive(Debug, Clone)]
+pub struct ConfinedPageBundle {
+    pub page_bytes: Vec<u8>,
+    pub manifest_json: Option<Vec<u8>>,
+    pub raw_bytes: Option<Vec<u8>>,
+}
+
+#[cfg(unix)]
+fn read_bundle_in_root(
+    root: &Path,
+    parts: &[&str],
+    max_page_bytes: usize,
+) -> Result<Option<ConfinedPageBundle>> {
+    let Some((parent_fd, leaf)) = open_confined_parent_in_root(root, parts)? else {
+        return Ok(None);
+    };
+    let Some(page_file) = open_leaf_in_dirfd(&parent_fd, &leaf)? else {
+        return Ok(None);
+    };
+    let page_bytes = read_open_regular_file(page_file, max_page_bytes, &leaf)?;
+
+    let stem = Path::new(&leaf)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&leaf);
+
+    let raw_name = format!("{stem}.raw");
+    let raw_bytes = match open_leaf_in_dirfd(&parent_fd, &raw_name)? {
+        Some(f) => Some(read_open_regular_file(f, max_page_bytes, &raw_name)?),
+        None => None,
+    };
+
+    let primary_manifest = format!("{stem}.manifest.json");
+    let fallback_manifest = format!("{leaf}.manifest.json");
+    let manifest_json = match open_leaf_in_dirfd(&parent_fd, &primary_manifest)? {
+        Some(f) => Some(read_open_regular_file(
+            f,
+            MAX_MANIFEST_BYTES,
+            &primary_manifest,
+        )?),
+        None => match open_leaf_in_dirfd(&parent_fd, &fallback_manifest)? {
+            Some(f) => Some(read_open_regular_file(
+                f,
+                MAX_MANIFEST_BYTES,
+                &fallback_manifest,
+            )?),
+            None => None,
+        },
+    };
+
+    Ok(Some(ConfinedPageBundle {
+        page_bytes,
+        manifest_json,
+        raw_bytes,
+    }))
+}
+
+/// TOCTOU-free confined page bundle loader reading the page, sibling `.manifest.json`,
+/// and `.raw` sidecar relative to a single pinned parent directory `fd` (`spec/SECURITY.md §4`).
+pub fn read_confined_page_bundle(
+    raw_path: &Path,
+    allowed_dirs: &[PathBuf],
+    max_page_bytes: usize,
+) -> Result<ConfinedPageBundle> {
+    if allowed_dirs.is_empty() {
+        return Err(Error::Security(
+            "disk page loading disabled: allowed_dirs is empty".into(),
+        ));
+    }
+    let path_str = raw_path
+        .to_str()
+        .ok_or_else(|| Error::Security("path is not valid UTF-8".into()))?;
+    if path_str.is_empty()
+        || path_str.contains('\0')
+        || path_str.contains('\\')
+        || path_str.starts_with('~')
+        || path_str.ends_with('/')
+    {
+        return Err(Error::Security(format!(
+            "invalid confined path '{path_str}'"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        if raw_path.is_absolute() {
+            for allowed in allowed_dirs {
+                let mut candidates = vec![allowed.clone()];
+                if let Ok(c) = fs::canonicalize(allowed) {
+                    if c != *allowed {
+                        candidates.push(c);
+                    }
+                }
+                for root in &candidates {
+                    if let Ok(rel) = raw_path.strip_prefix(root) {
+                        let rel_s = rel.to_str().ok_or_else(|| {
+                            Error::Security("relative path is not valid UTF-8".into())
+                        })?;
+                        let parts = validate_relative_components(rel_s, path_str)?;
+                        if let Some(bundle) = read_bundle_in_root(allowed, &parts, max_page_bytes)?
+                        {
+                            return Ok(bundle);
+                        }
+                    }
+                }
+            }
+            return Err(Error::Security(format!(
+                "path '{path_str}' escapes or is not found inside allowed_dirs"
+            )));
+        }
+
+        let parts = validate_relative_components(path_str, path_str)?;
+        for allowed in allowed_dirs {
+            if let Some(bundle) = read_bundle_in_root(allowed, &parts, max_page_bytes)? {
+                return Ok(bundle);
+            }
+        }
+        Err(Error::Security(format!(
+            "path '{path_str}' not found inside allowed_dirs"
+        )))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (raw_path, allowed_dirs, max_page_bytes, path_str);
+        Err(Error::Security(
+            "descriptor-pinned O_NOFOLLOW confinement requires a POSIX platform".into(),
+        ))
+    }
+}
+
+/// TOCTOU-free descriptor-pinned file open strictly inside `allowed_dirs`.
+///
+/// Opens each trusted root directly (`O_DIRECTORY | O_CLOEXEC`) and walks every
+/// component with `openat(..., O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` and leaf
+/// `openat(..., O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`, verifying `S_ISREG` via `fstat`.
+pub fn open_confined_regular_file(raw_path: &Path, allowed_dirs: &[PathBuf]) -> Result<File> {
+    if allowed_dirs.is_empty() {
+        return Err(Error::Security(
+            "disk page loading disabled: allowed_dirs is empty".into(),
+        ));
+    }
+    let path_str = raw_path
+        .to_str()
+        .ok_or_else(|| Error::Security("path is not valid UTF-8".into()))?;
+    if path_str.is_empty()
+        || path_str.contains('\0')
+        || path_str.contains('\\')
+        || path_str.starts_with('~')
+        || path_str.ends_with('/')
+    {
+        return Err(Error::Security(format!(
+            "invalid confined path '{path_str}'"
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        if raw_path.is_absolute() {
+            for allowed in allowed_dirs {
+                let mut candidates = vec![allowed.clone()];
+                if let Ok(c) = fs::canonicalize(allowed) {
+                    if c != *allowed {
+                        candidates.push(c);
+                    }
+                }
+                for root in &candidates {
+                    if let Ok(rel) = raw_path.strip_prefix(root) {
+                        let rel_s = rel.to_str().ok_or_else(|| {
+                            Error::Security("relative path is not valid UTF-8".into())
+                        })?;
+                        let parts = validate_relative_components(rel_s, path_str)?;
+                        if let Some(f) = open_confined_in_root(allowed, &parts)? {
+                            return Ok(f);
+                        }
+                    }
+                }
+            }
+            return Err(Error::Security(format!(
+                "path '{path_str}' escapes or is not found inside allowed_dirs"
+            )));
+        }
+
+        let parts = validate_relative_components(path_str, path_str)?;
+        for allowed in allowed_dirs {
+            if let Some(f) = open_confined_in_root(allowed, &parts)? {
+                return Ok(f);
+            }
+        }
+        Err(Error::Security(format!(
+            "path '{path_str}' not found inside allowed_dirs"
+        )))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (raw_path, allowed_dirs, path_str);
+        Err(Error::Security(
+            "descriptor-pinned O_NOFOLLOW confinement requires a POSIX platform".into(),
+        ))
+    }
+}
+
+/// TOCTOU-free confined regular file read (bounded to `max_bytes`).
+pub fn read_confined_file(
+    raw_path: &Path,
+    allowed_dirs: &[PathBuf],
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let label = raw_path.display().to_string();
+    let file = open_confined_regular_file(raw_path, allowed_dirs)?;
+    read_open_regular_file(file, max_bytes, &label)
+}
+
 /// Resolve `raw_path` strictly inside one of `allowed_dirs`, rejecting NUL bytes,
-/// `..` traversal components, symlinks, and escaping paths.
+/// `..`/`.` components, backslashes, trailing slashes, symlinks, and escaping paths.
+///
+/// NOTE: Prefer [`open_confined_regular_file`] or [`read_confined_file`] whenever
+/// opening untrusted paths to avoid intermediate-directory TOCTOU races.
 pub fn resolve_confined_path(raw_path: &Path, allowed_dirs: &[PathBuf]) -> Result<PathBuf> {
     if allowed_dirs.is_empty() {
         return Err(Error::Security(
@@ -652,15 +1322,20 @@ pub fn resolve_confined_path(raw_path: &Path, allowed_dirs: &[PathBuf]) -> Resul
     let path_str = raw_path
         .to_str()
         .ok_or_else(|| Error::Security("path is not valid UTF-8".into()))?;
-    if path_str.is_empty() || path_str.contains('\0') {
-        return Err(Error::Security(
-            "path must be non-empty and contain no NUL bytes".into(),
-        ));
+    if path_str.is_empty()
+        || path_str.contains('\0')
+        || path_str.contains('\\')
+        || path_str.starts_with('~')
+        || path_str.ends_with('/')
+    {
+        return Err(Error::Security(format!(
+            "invalid confined path '{path_str}'"
+        )));
     }
     for comp in raw_path.components() {
-        if matches!(comp, Component::ParentDir) {
+        if matches!(comp, Component::ParentDir | Component::CurDir) {
             return Err(Error::Security(format!(
-                "path traversal ('..') rejected in '{path_str}'"
+                "path traversal/relative segment rejected in '{path_str}'"
             )));
         }
     }
@@ -680,34 +1355,21 @@ pub fn resolve_confined_path(raw_path: &Path, allowed_dirs: &[PathBuf]) -> Resul
     }
 
     let walk_no_symlinks = |root: &Path, rel: &Path| -> Result<Option<PathBuf>> {
+        let rel_s = rel
+            .to_str()
+            .ok_or_else(|| Error::Security("relative path is not valid UTF-8".into()))?;
+        let parts = validate_relative_components(rel_s, path_str)?;
         let mut cur = root.to_path_buf();
-        let mut saw_component = false;
-        for comp in rel.components() {
-            match comp {
-                Component::CurDir => continue,
-                Component::Normal(part) => {
-                    saw_component = true;
-                    cur.push(part);
-                    let Ok(lmeta) = fs::symlink_metadata(&cur) else {
-                        return Ok(None);
-                    };
-                    if lmeta.file_type().is_symlink() {
-                        return Err(Error::Security(format!(
-                            "symlinks are forbidden for confined page path '{path_str}'"
-                        )));
-                    }
-                }
-                _ => {
-                    return Err(Error::Security(format!(
-                        "disallowed path component in '{path_str}'"
-                    )));
-                }
+        for part in parts {
+            cur.push(part);
+            let Ok(lmeta) = fs::symlink_metadata(&cur) else {
+                return Ok(None);
+            };
+            if lmeta.file_type().is_symlink() {
+                return Err(Error::Security(format!(
+                    "symlinks are forbidden for confined page path '{path_str}'"
+                )));
             }
-        }
-        if !saw_component {
-            return Err(Error::Security(format!(
-                "path '{path_str}' must refer to a file inside allowed_dirs"
-            )));
         }
         let Ok(resolved) = fs::canonicalize(&cur) else {
             return Ok(None);
@@ -766,34 +1428,74 @@ pub fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8
             path.display()
         ))
     })?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(Error::Security(format!(
-            "'{}' is not a regular file",
-            path.display()
-        )));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(Error::Security(format!(
-            "file '{}' size {} exceeds max_bytes={max_bytes}",
-            path.display(),
-            meta.len()
-        )));
-    }
-    let limit = (max_bytes as u64).saturating_add(1);
-    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
-    file.take(limit).read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(Error::Security(format!(
-            "file '{}' exceeded max_bytes={max_bytes} while reading",
-            path.display()
-        )));
-    }
-    Ok(buf)
+    read_open_regular_file(file, max_bytes, &path.display().to_string())
 }
 
 /// Compute a cryptographic prefix-cache isolation salt (`mongrelkv:<sha256>`)
-/// binding tenant ID, page digests, offsets, `system_prompt_sha256`, and `base_fingerprint`.
+/// binding tenant ID, page digests, offsets, `system_prompt_sha256`, and `base_fingerprint`,
+/// failing closed if any delimiter-separated field contains an embedded NUL (`\0`).
+pub fn try_compute_prefix_cache_isolation_salt(
+    tenant_id: &str,
+    page_sha256s: &[&str],
+    system_prompt_sha256: Option<&str>,
+    base_fingerprint: Option<&str>,
+    pos_offset: u32,
+) -> Result<String> {
+    if tenant_id.contains('\0') {
+        return Err(Error::Security(
+            "cache salt tenant_id must not contain NUL bytes".into(),
+        ));
+    }
+    let norm_sys = match system_prompt_sha256 {
+        Some(s) => {
+            if s.contains('\0') {
+                return Err(Error::Security(
+                    "cache salt system_prompt_sha256 must not contain NUL bytes".into(),
+                ));
+            }
+            s.trim().to_ascii_lowercase()
+        }
+        None => String::new(),
+    };
+    let norm_bfp = match base_fingerprint {
+        Some(s) => {
+            if s.contains('\0') {
+                return Err(Error::Security(
+                    "cache salt base_fingerprint must not contain NUL bytes".into(),
+                ));
+            }
+            s.trim().to_ascii_lowercase()
+        }
+        None => String::new(),
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"mongrelkv:salt_v1:");
+    hasher.update(tenant_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(pos_offset.to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(norm_sys.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(norm_bfp.as_bytes());
+    for sha in page_sha256s {
+        if sha.contains('\0') {
+            return Err(Error::Security(
+                "cache salt page_sha256 must not contain NUL bytes".into(),
+            ));
+        }
+        hasher.update(b"\0");
+        hasher.update(sha.trim().to_ascii_lowercase().as_bytes());
+    }
+    Ok(format!(
+        "{MONGRELKV_SALT_PREFIX}{}",
+        bytes_to_hex(&hasher.finalize())
+    ))
+}
+
+/// Compute a cryptographic prefix-cache isolation salt (`mongrelkv:<sha256>`).
+///
+/// Panics if any input contains an embedded NUL byte; prefer
+/// [`try_compute_prefix_cache_isolation_salt`] for untrusted inputs.
 pub fn compute_prefix_cache_isolation_salt(
     tenant_id: &str,
     page_sha256s: &[&str],
@@ -801,23 +1503,14 @@ pub fn compute_prefix_cache_isolation_salt(
     base_fingerprint: Option<&str>,
     pos_offset: u32,
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"mongrelkv:salt_v1:");
-    hasher.update(tenant_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(pos_offset.to_le_bytes());
-    hasher.update(b"\0");
-    hasher.update(system_prompt_sha256.unwrap_or("").as_bytes());
-    hasher.update(b"\0");
-    hasher.update(base_fingerprint.unwrap_or("").as_bytes());
-    for sha in page_sha256s {
-        hasher.update(b"\0");
-        hasher.update(sha.trim().to_ascii_lowercase().as_bytes());
-    }
-    format!(
-        "{MONGRELKV_SALT_PREFIX}{}",
-        bytes_to_hex(&hasher.finalize())
+    try_compute_prefix_cache_isolation_salt(
+        tenant_id,
+        page_sha256s,
+        system_prompt_sha256,
+        base_fingerprint,
+        pos_offset,
     )
+    .expect("prefix-cache isolation salt inputs must not contain NUL bytes")
 }
 
 /// Escape any standard request `cache_salt` that attempts to spoof `mongrelkv:`.
@@ -826,5 +1519,32 @@ pub fn escape_standard_cache_salt(salt: &str) -> String {
         format!("{STANDARD_SALT_ESCAPE_PREFIX}{salt}")
     } else {
         salt.to_string()
+    }
+}
+
+#[cfg(test)]
+mod p1_security_tests {
+    use super::*;
+
+    #[test]
+    fn reject_top_level_json_array_and_read_single_dirfd_bundle() {
+        assert!(parse_manifest_json(b"[1, 2, 3]").is_err());
+        assert!(parse_base_fingerprint_json(b"[]").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("mk_bundle_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("sub")).unwrap();
+        fs::write(tmp.join("sub/doc.mkkv"), b"PAGE").unwrap();
+        fs::write(tmp.join("sub/doc.raw"), b"RAW").unwrap();
+        fs::write(tmp.join("sub/doc.manifest.json"), b"{}").unwrap();
+
+        let bundle =
+            read_confined_page_bundle(Path::new("sub/doc.mkkv"), std::slice::from_ref(&tmp), 1024)
+                .unwrap();
+        assert_eq!(bundle.page_bytes, b"PAGE");
+        assert_eq!(bundle.raw_bytes.as_deref(), Some(&b"RAW"[..]));
+        assert_eq!(bundle.manifest_json.as_deref(), Some(&b"{}"[..]));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

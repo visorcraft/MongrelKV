@@ -21,13 +21,14 @@ from .security import (
     _BinaryReader,
     _checked_hybrid_byte_len,
     _pack_finite_f32,
-    decode_hybrid_kv_tensor,
     dequantize_recurrent_state,
     quantize_recurrent_state,
+    validate_hybrid_kv_bytes,
 )
 
 CHSP_FIXED_HEADER_FMT = "<13IBBHH"
 CHSP_FIXED_HEADER_BYTES = struct.calcsize(CHSP_FIXED_HEADER_FMT)  # 58
+CHSP_MAX_LAYERS = 65536
 
 
 class CascadeKvType(IntEnum):
@@ -104,6 +105,12 @@ class CascadeHeader:
             "CHSP attention tensor bytes",
         )
 
+    def attn_f32_tensor_bytes(self, n_pos: int) -> int:
+        return _checked_hybrid_byte_len(
+            (n_pos, self.n_kv_heads, self.head_dim, 4),
+            "CHSP materialized FP32 attention tensor bytes",
+        )
+
     def validate(self) -> None:
         if self.last_hidden_valid != 1:
             raise MongrelKVValidationError(
@@ -113,10 +120,61 @@ class CascadeHeader:
             raise MongrelKVValidationError(
                 "CHSP hidden, head_dim, and n_kv_heads must be >= 1"
             )
+        if (
+            self.n_mamba < 0
+            or self.n_attn < 0
+            or self.n_mamba > CHSP_MAX_LAYERS
+            or self.n_attn > CHSP_MAX_LAYERS
+        ):
+            raise MongrelKVValidationError(
+                f"CHSP layer counts (n_mamba={self.n_mamba}, n_attn={self.n_attn}) exceed limit {CHSP_MAX_LAYERS}"
+            )
+        if self.rope_dim < 0 or (
+            self.rope_dim != 0
+            and (self.rope_dim % 2 != 0 or self.rope_dim > self.head_dim)
+        ):
+            raise MongrelKVValidationError(
+                f"CHSP non-zero rope_dim ({self.rope_dim}) must be even and <= head_dim ({self.head_dim})"
+            )
+        if self.n_mamba > 0:
+            if (
+                self.ssm_n_heads <= 0
+                or self.ssm_head_dim <= 0
+                or self.ssm_state_size <= 0
+            ):
+                raise MongrelKVValidationError(
+                    "CHSP with n_mamba > 0 requires ssm_n_heads, ssm_head_dim, and ssm_state_size >= 1"
+                )
+            if self.ssm_inner_size != self.ssm_n_heads * self.ssm_head_dim:
+                raise MongrelKVValidationError(
+                    f"CHSP ssm_inner_size ({self.ssm_inner_size}) != ssm_n_heads * ssm_head_dim ({self.ssm_n_heads * self.ssm_head_dim})"
+                )
         if len(self.position_contract) > 0xFFFF or len(self.layer_pattern) > 0xFFFF:
             raise MongrelKVValidationError(
                 "CHSP position_contract / layer_pattern exceeds u16 length"
             )
+        if any(b < 0x20 or b > 0x7E for b in self.position_contract):
+            raise MongrelKVValidationError(
+                "CHSP position_contract must contain printable ASCII bytes only"
+            )
+        if self.layer_pattern:
+            pat_mamba = 0
+            pat_attn = 0
+            for b in self.layer_pattern:
+                if b == ord("M"):
+                    pat_mamba += 1
+                elif b in (ord("A"), ord("*")):
+                    pat_attn += 1
+                elif b in (ord("E"), ord("-")):
+                    continue
+                else:
+                    raise MongrelKVValidationError(
+                        f"CHSP layer_pattern contains unsupported byte 0x{b:02x}"
+                    )
+            if pat_mamba != self.n_mamba or pat_attn != self.n_attn:
+                raise MongrelKVValidationError(
+                    f"CHSP layer_pattern declares ({pat_mamba} Mamba, {pat_attn} Attn) != header ({self.n_mamba}, {self.n_attn})"
+                )
         self.kv_type.head_bytes(self.head_dim)
         self.conv_elements()
         self.ssm_elements()
@@ -223,16 +281,20 @@ class CascadeStatePage:
             raise MongrelKVValidationError(
                 f"CHSP attn layer count {len(self.attn_layers)} != n_attn {self.header.n_attn}"
             )
-        conv_el = self.header.conv_elements()
-        ssm_el = self.header.ssm_elements()
+        exp_conv_shape = (self.header.ssm_conv_kernel - 1, self.header.conv_dim())
+        exp_ssm_shape = (
+            self.header.ssm_n_heads,
+            self.header.ssm_head_dim,
+            self.header.ssm_state_size,
+        )
         for idx, layer in enumerate(self.mamba_layers):
-            if layer.conv_state.size != conv_el:
+            if layer.conv_state.shape != exp_conv_shape:
                 raise MongrelKVValidationError(
-                    f"CHSP mamba layer {idx} conv length {layer.conv_state.size} != {conv_el}"
+                    f"CHSP mamba layer {idx} conv shape {layer.conv_state.shape} != {exp_conv_shape}"
                 )
-            if layer.ssm_state.size != ssm_el:
+            if layer.ssm_state.shape != exp_ssm_shape:
                 raise MongrelKVValidationError(
-                    f"CHSP mamba layer {idx} ssm length {layer.ssm_state.size} != {ssm_el}"
+                    f"CHSP mamba layer {idx} ssm shape {layer.ssm_state.shape} != {exp_ssm_shape}"
                 )
         n_pos = self.envelope.n_pos
         tensor_bytes = self.header.attn_tensor_bytes(n_pos)
@@ -241,19 +303,19 @@ class CascadeStatePage:
                 raise MongrelKVValidationError(
                     f"CHSP attn layer {idx} K/V length ({len(layer.k_bytes)}/{len(layer.v_bytes)}) != {tensor_bytes}"
                 )
-            decode_hybrid_kv_tensor(
+            validate_hybrid_kv_bytes(
                 layer.k_bytes,
                 self.header.kv_type,
                 (n_pos, self.header.n_kv_heads, self.header.head_dim),
             )
-            decode_hybrid_kv_tensor(
+            validate_hybrid_kv_bytes(
                 layer.v_bytes,
                 self.header.kv_type,
                 (n_pos, self.header.n_kv_heads, self.header.head_dim),
             )
-        if self.last_hidden.size != self.header.hidden:
+        if self.last_hidden.shape != (self.header.hidden,):
             raise MongrelKVValidationError(
-                f"CHSP last_hidden length {self.last_hidden.size} != hidden {self.header.hidden}"
+                f"CHSP last_hidden shape {self.last_hidden.shape} != ({self.header.hidden},)"
             )
 
 
@@ -264,23 +326,28 @@ def encode_chsp(
     """Serialize a validated `CascadeStatePage` to CHSP v1 (`FP32`) or v2 (`INT8_G32`/`BF16`)."""
     page.validate()
     family_header = page.header.encode()
-    payload = bytearray()
-    for layer in page.mamba_layers:
-        payload.extend(_pack_finite_f32(layer.conv_state, "CHSP conv state"))
-        payload.extend(quantize_recurrent_state(layer.ssm_state, quant))
-    for layer in page.attn_layers:
-        payload.extend(layer.k_bytes)
-        payload.extend(layer.v_bytes)
-    payload.extend(_pack_finite_f32(page.last_hidden, "CHSP last_hidden"))
-
     header_bytes = HYBRID_ENVELOPE_BYTES + len(family_header)
-    total = header_bytes + len(payload)
+
+    # Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating payload buffers.
+    conv_el = page.header.conv_elements()
+    ssm_el = page.header.ssm_elements()
+    conv_bytes = _checked_hybrid_byte_len((conv_el, 4), "CHSP conv bytes")
+    ssm_bytes = quant.encoded_byte_len(ssm_el, "CHSP SSM state bytes")
+    total_mamba_wire = _checked_hybrid_byte_len(
+        (page.header.n_mamba, conv_bytes + ssm_bytes), "CHSP total mamba wire"
+    )
+    total_attn_wire = _checked_hybrid_byte_len(
+        (page.header.n_attn, 2, page.header.attn_tensor_bytes(page.envelope.n_pos)),
+        "CHSP total attn wire",
+    )
+    last_hidden_bytes = _checked_hybrid_byte_len(
+        (page.header.hidden, 4), "CHSP last_hidden"
+    )
+    total = header_bytes + total_mamba_wire + total_attn_wire + last_hidden_bytes
     if total > MAX_HYBRID_PAGE_BYTES:
         raise MongrelKVValidationError(
             f"CHSP page {total} bytes exceeds {MAX_HYBRID_PAGE_BYTES}"
         )
-    conv_el = page.header.conv_elements()
-    ssm_el = page.header.ssm_elements()
     expanded_mamba_layer = _checked_hybrid_byte_len(
         (conv_el + ssm_el, 4), "CHSP expanded FP32 mamba layer"
     )
@@ -293,16 +360,26 @@ def encode_chsp(
             (
                 page.header.n_attn,
                 2,
-                page.header.attn_tensor_bytes(page.envelope.n_pos),
+                page.header.attn_f32_tensor_bytes(page.envelope.n_pos),
             ),
-            "CHSP expanded attn",
+            "CHSP materialized FP32 attn",
         )
-        + _checked_hybrid_byte_len((page.header.hidden, 4), "CHSP last_hidden")
+        + last_hidden_bytes
     )
     if expanded_total > MAX_HYBRID_PAGE_BYTES:
         raise MongrelKVValidationError(
             f"CHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
         )
+
+    payload = bytearray()
+    for layer in page.mamba_layers:
+        payload.extend(_pack_finite_f32(layer.conv_state, "CHSP conv state"))
+        payload.extend(quantize_recurrent_state(layer.ssm_state, quant))
+    for layer in page.attn_layers:
+        payload.extend(layer.k_bytes)
+        payload.extend(layer.v_bytes)
+    payload.extend(_pack_finite_f32(page.last_hidden, "CHSP last_hidden"))
+
     env = HybridEnvelope(
         magic=CHSP_MAGIC,
         version=quant.wire_version,
@@ -352,12 +429,16 @@ def parse_chsp(blob: bytes) -> CascadeStatePage:
     expanded_mamba_layer = _checked_hybrid_byte_len(
         (conv_el + ssm_el, 4), "CHSP expanded FP32 mamba layer"
     )
+    expanded_attn_bytes = _checked_hybrid_byte_len(
+        (header.n_attn, 2, header.attn_f32_tensor_bytes(envelope.n_pos)),
+        "CHSP materialized FP32 attn bytes",
+    )
     expanded_total = (
         envelope.header_bytes
         + _checked_hybrid_byte_len(
             (header.n_mamba, expanded_mamba_layer), "CHSP expanded FP32 mamba"
         )
-        + total_attn_bytes
+        + expanded_attn_bytes
         + last_hidden_bytes
     )
     if expanded_total > MAX_HYBRID_PAGE_BYTES:

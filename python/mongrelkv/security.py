@@ -22,8 +22,12 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import numpy as np
 
 MAX_MONGREL_KV_BLOB_BYTES = 256 * 1024 * 1024
-MAX_DECODED_BYTES = 512 * 1024 * 1024
-MAX_HEAD_DIM = 2048
+MAX_DECODED_BYTES = 256 * 1024 * 1024
+MAX_MODEL_SHARD_BYTES = 128 * 1024 * 1024 * 1024
+MAX_HEAD_DIM = 65535
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MONGRELKV_SALT_PREFIX = "mongrelkv:"
+STANDARD_SALT_ESCAPE_PREFIX = "standard:"
 
 CHSP_MAGIC = b"CHSP"
 MHSP_MAGIC = b"MHSP"
@@ -124,6 +128,15 @@ _ORDERED_REVISION_KEYS: Tuple[str, ...] = (
 
 _CHUNK_SPAN_KEYS: Tuple[str, ...] = ("id", "start", "end")
 
+_MANIFEST_ALL_ALLOWED_KEYS = frozenset(
+    {k for k, _ in _MANIFEST_REQUIRED_FIELDS}
+    | {k for k, _ in _MANIFEST_OPTIONAL_FIELDS}
+    | {"manifest_hmac_hex"}
+)
+_BASE_FINGERPRINT_ALLOWED_KEYS = frozenset(_BASE_FINGERPRINT_KEYS)
+_ORDERED_REVISION_ALLOWED_KEYS = frozenset(_ORDERED_REVISION_KEYS)
+_CHUNK_SPAN_ALLOWED_KEYS = frozenset(_CHUNK_SPAN_KEYS)
+
 
 class MongrelKVError(ValueError):
     """Base fail-closed error for MongrelKV parsing, verification, and hydration."""
@@ -190,6 +203,8 @@ class HybridRecurrentQuant(IntEnum):
         return "bf16"
 
     def encoded_byte_len(self, n_elements: int, what: str) -> int:
+        if not isinstance(self, HybridRecurrentQuant):
+            raise MongrelKVValidationError(f"Unsupported recurrent quant {self!r}")
         if n_elements < 0:
             raise MongrelKVValidationError(
                 f"{what} negative element count {n_elements}"
@@ -198,6 +213,8 @@ class HybridRecurrentQuant(IntEnum):
             return _checked_hybrid_byte_len((n_elements, 4), what)
         if self == HybridRecurrentQuant.BF16:
             return _checked_hybrid_byte_len((n_elements, 2), what)
+        if self != HybridRecurrentQuant.INT8_G32:
+            raise MongrelKVValidationError(f"Unsupported recurrent quant {self!r}")
         n_groups = (
             n_elements + HYBRID_RECURRENT_GROUP_SIZE - 1
         ) // HYBRID_RECURRENT_GROUP_SIZE
@@ -319,17 +336,55 @@ def encode_hybrid_kv_tensor(arr: np.ndarray, kv_type: Union[int, IntEnum]) -> by
     if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
         raise MongrelKVValidationError("Hybrid Q8_0 KV scale overflowed FP16")
     underflow = (amax > 0.0) & ((scales_u16 & np.uint16(0x7FFF)) == 0)
-    scales_u16 = np.where(underflow, np.uint16(0x0001), scales_u16)
+    scales_u16 = np.where(underflow, np.uint16(0x0001), scales_u16).astype("<u2")
     scales_eff = scales_u16.view("<f2").astype(np.float32)[:, None]
-    inv_scale = np.where(
-        scales_eff > 0.0, np.float32(1.0) / scales_eff, np.float32(0.0)
-    )
-    q_i8 = np.clip(np.rint(blocks * inv_scale), -127.0, 127.0).astype(np.int8)
+    scaled = np.zeros_like(blocks, dtype=np.float32)
+    np.divide(blocks, scales_eff, out=scaled, where=scales_eff > 0.0)
+    q_i8 = np.clip(np.rint(scaled), -127.0, 127.0).astype(np.int8)
     n_blocks = blocks.shape[0]
     out = np.empty((n_blocks, 34), dtype=np.uint8)
-    out[:, :2] = scales_u16.view(np.uint8).reshape(n_blocks, 2)
+    out[:, :2] = (
+        scales_u16.astype("<u2", copy=False).view(np.uint8).reshape(n_blocks, 2)
+    )
     out[:, 2:] = q_i8.view(np.uint8)
     return out.tobytes()
+
+
+def validate_hybrid_kv_bytes(
+    raw: bytes,
+    kv_type: Union[int, IntEnum],
+    shape: Tuple[int, int, int],
+) -> None:
+    """Validate MHSP/CHSP F16 or Q8_0 KV bytes without materializing full FP32 arrays."""
+    n_pos, n_kv_heads, head_dim = shape
+    if n_pos <= 0 or n_kv_heads <= 0 or head_dim <= 0:
+        raise MongrelKVValidationError(f"Invalid hybrid KV shape {shape}")
+    if isinstance(kv_type, bool) or int(kv_type) not in (0, 1):
+        raise MongrelKVValidationError(f"Unsupported hybrid kv_type {kv_type}")
+    if int(kv_type) == 0:
+        exp_bytes = n_pos * n_kv_heads * head_dim * 2
+        if len(raw) != exp_bytes:
+            raise MongrelKVValidationError(
+                f"Hybrid F16 KV length {len(raw)} != expected {exp_bytes}"
+            )
+        u16 = np.frombuffer(raw, dtype="<u2")
+        if np.any((u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+            raise MongrelKVValidationError("Hybrid F16 KV contains non-finite value")
+        return
+    if head_dim % 32 != 0:
+        raise MongrelKVValidationError(
+            f"Hybrid Q8_0 KV head_dim ({head_dim}) must be a multiple of 32"
+        )
+    n_blocks = n_pos * n_kv_heads * (head_dim // 32)
+    exp_bytes = n_blocks * 34
+    if len(raw) != exp_bytes:
+        raise MongrelKVValidationError(
+            f"Hybrid Q8_0 KV length {len(raw)} != expected {exp_bytes}"
+        )
+    buf = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, 34)
+    scales_u16 = np.ascontiguousarray(buf[:, :2]).view("<u2").reshape(-1)
+    if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+        raise MongrelKVValidationError("Hybrid Q8_0 KV contains non-finite FP16 scale")
 
 
 def decode_hybrid_kv_tensor(
@@ -382,6 +437,8 @@ def quantize_recurrent_state(
     quant: HybridRecurrentQuant,
 ) -> bytes:
     """Disk-only recurrent-state encoder matching Rust `push_recurrent_state` bit-for-bit."""
+    if not isinstance(quant, HybridRecurrentQuant):
+        raise MongrelKVValidationError(f"Unsupported recurrent quant {quant!r}")
     arr = np.ascontiguousarray(values, dtype=np.float32).reshape(-1)
     if not np.all(np.isfinite(arr)):
         raise MongrelKVValidationError("Recurrent state contains non-finite FP32 value")
@@ -413,20 +470,21 @@ def quantize_recurrent_state(
         if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
             raise MongrelKVValidationError("Int8Group32 scale overflowed FP16")
         underflow = nonzero & (scales_u16 == 0)
-        scales_u16 = np.where(underflow, np.uint16(0x0001), scales_u16)
+        scales_u16 = np.where(underflow, np.uint16(0x0001), scales_u16).astype("<u2")
         s_eff = scales_u16.view("<f2").astype(np.float32)[:, None]
-        safe_s = np.where(s_eff > 0.0, s_eff, np.float32(1.0))
-        q_i8 = np.where(
-            nonzero[:, None],
-            np.clip(np.rint(full_blocks / safe_s), -127.0, 127.0),
-            0.0,
-        ).astype(np.int8)
+        scaled = np.zeros_like(full_blocks, dtype=np.float32)
+        np.divide(
+            full_blocks, s_eff, out=scaled, where=nonzero[:, None] & (s_eff > 0.0)
+        )
+        q_i8 = np.clip(np.rint(scaled), -127.0, 127.0).astype(np.int8)
         all_zero_q = ~np.any(q_i8 != 0, axis=1)
-        scales_u16 = np.where(all_zero_q, np.uint16(0), scales_u16)
+        scales_u16 = np.where(all_zero_q, np.uint16(0), scales_u16).astype("<u2")
         q_i8 = np.where(all_zero_q[:, None], np.int8(0), q_i8)
 
         packed = np.empty((n_full, 2 + HYBRID_RECURRENT_GROUP_SIZE), dtype=np.uint8)
-        packed[:, :2] = scales_u16.view(np.uint8).reshape(n_full, 2)
+        packed[:, :2] = (
+            scales_u16.astype("<u2", copy=False).view(np.uint8).reshape(n_full, 2)
+        )
         packed[:, 2:] = q_i8.view(np.uint8)
         raw_full = packed.tobytes()
         out[cursor : cursor + len(raw_full)] = raw_full
@@ -461,6 +519,8 @@ def dequantize_recurrent_state(
     what: str = "recurrent state",
 ) -> np.ndarray:
     """Restore disk-quantized MHSP/CHSP recurrent state once to finite FP32."""
+    if not isinstance(quant, HybridRecurrentQuant):
+        raise MongrelKVValidationError(f"Unsupported recurrent quant {quant!r}")
     exp_len = quant.encoded_byte_len(n_elements, what)
     if len(raw) != exp_len:
         raise MongrelKVValidationError(
@@ -679,6 +739,7 @@ class HybridEnvelope:
         expected_model: Optional[Union[str, bytes]],
         expected_tokenizer: Optional[Union[str, bytes]] = None,
         expected_adapter: Optional[Union[str, bytes]] = None,
+        expected_prefix_token_sha256: Optional[Union[str, bytes]] = None,
     ) -> None:
         """Fail closed unless every supplied fingerprint matches in constant time."""
         if expected_model is not None:
@@ -699,6 +760,43 @@ class HybridEnvelope:
                 raise MongrelKVSecurityError(
                     "hybrid-state page adapter_fingerprint mismatch"
                 )
+        if expected_prefix_token_sha256 is not None:
+            want_p = _normalize_hex_digest(
+                expected_prefix_token_sha256, "expected_prefix_token_sha256"
+            )
+            if not hmac.compare_digest(self.prefix_token_sha256.hex(), want_p):
+                raise MongrelKVSecurityError(
+                    "hybrid-state page prefix_token_sha256 mismatch"
+                )
+
+    def verify_serving_contract(
+        self,
+        *,
+        expected_model: Union[str, bytes],
+        expected_tokenizer: Union[str, bytes],
+        expected_adapter: Union[str, bytes],
+        expected_prefix_token_sha256: Union[str, bytes],
+    ) -> None:
+        """Complete 4-digest hybrid serving-contract verification (constant time).
+
+        Pass `b'\\x00' * 32` (or `'0' * 64`) for `expected_adapter` on base-only models.
+        """
+        for label, val in (
+            ("expected_model", expected_model),
+            ("expected_tokenizer", expected_tokenizer),
+            ("expected_adapter", expected_adapter),
+            ("expected_prefix_token_sha256", expected_prefix_token_sha256),
+        ):
+            if val is None:
+                raise MongrelKVSecurityError(
+                    f"Hybrid serving contract requires non-None {label}"
+                )
+        self.verify_fingerprints(
+            expected_model=expected_model,
+            expected_tokenizer=expected_tokenizer,
+            expected_adapter=expected_adapter,
+            expected_prefix_token_sha256=expected_prefix_token_sha256,
+        )
 
 
 class _BinaryReader:
@@ -835,80 +933,375 @@ def _normalize_hex_digest(value: Union[str, bytes], label: str) -> str:
     return norm
 
 
+def _strict_object_pairs_hook(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise MongrelKVSecurityError(f"Duplicate JSON object key {k!r}")
+        out[k] = v
+    return out
+
+
+def parse_strict_json_object(raw: bytes, label: str = "JSON") -> Dict[str, Any]:
+    """Parse UTF-8 JSON object <= 4 MiB rejecting duplicate keys and malformed JSON."""
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise MongrelKVSecurityError(
+            f"{label} size {len(raw)} exceeds MAX_MANIFEST_BYTES={MAX_MANIFEST_BYTES}"
+        )
+    try:
+        obj = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_strict_object_pairs_hook,
+            parse_constant=lambda c: (_ for _ in ()).throw(
+                MongrelKVSecurityError(f"Non-standard JSON constant {c!r} in {label}")
+            ),
+        )
+    except MongrelKVError:
+        raise
+    except Exception as exc:
+        raise MongrelKVSecurityError(f"Malformed {label}: {exc}") from exc
+    if not isinstance(obj, dict):
+        raise MongrelKVSecurityError(f"{label} must be a JSON object")
+    return obj
+
+
+def _validate_closed_manifest_keys(manifest: Mapping[str, Any]) -> None:
+    if not isinstance(manifest, Mapping):
+        raise MongrelKVSecurityError("Manifest must be a JSON object")
+    extra = sorted(set(manifest.keys()) - _MANIFEST_ALL_ALLOWED_KEYS)
+    if extra:
+        raise MongrelKVSecurityError(
+            f"Manifest contains unknown / unsigned top-level field(s): {extra}"
+        )
+
+
+def _check_int_range(val: Any, lo: int, hi: int, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < lo or val > hi:
+        raise MongrelKVSecurityError(
+            f"Manifest field {label} must be integer in [{lo}, {hi}], got {val!r}"
+        )
+    return val
+
+
+def _check_i64(val: Any, label: str) -> int:
+    return _check_int_range(val, -(1 << 63), (1 << 63) - 1, label)
+
+
+def _check_u64(val: Any, label: str) -> int:
+    return _check_int_range(val, 0, (1 << 64) - 1, label)
+
+
+def _check_u32(val: Any, label: str) -> int:
+    return _check_int_range(val, 0, 0xFFFFFFFF, label)
+
+
+def _check_u16(val: Any, label: str) -> int:
+    return _check_int_range(val, 0, 0xFFFF, label)
+
+
+def _validate_closed_manifest_schema(manifest: Mapping[str, Any]) -> None:
+    """Strictly validate full closed MemoryPageManifest schema (types, bounds, nested keys)."""
+    _validate_closed_manifest_keys(manifest)
+    missing = [name for name, _ in _MANIFEST_REQUIRED_FIELDS if name not in manifest]
+    if missing:
+        raise MongrelKVSecurityError(f"Manifest missing required field(s): {missing}")
+    _check_i64(manifest["memory_id"], "memory_id")
+    _check_i64(manifest["revision_id"], "revision_id")
+    if manifest["parent_id"] is not None:
+        _check_i64(manifest["parent_id"], "parent_id")
+    _check_i64(manifest["lineage_id"], "lineage_id")
+
+    ps = manifest["principal_scope"]
+    if not isinstance(ps, (list, tuple)) or len(ps) != 2:
+        raise MongrelKVSecurityError(
+            f"Manifest field principal_scope must be [i64, i64], got {ps!r}"
+        )
+    _check_i64(ps[0], "principal_scope[0]")
+    _check_i64(ps[1], "principal_scope[1]")
+
+    _check_u64(manifest["policy_generation"], "policy_generation")
+    _check_u64(manifest["transaction_generation"], "transaction_generation")
+    _check_i64(manifest["valid_from_ts"], "valid_from_ts")
+    _check_i64(manifest["valid_to_ts"], "valid_to_ts")
+
+    for sfield in (
+        "content_hash",
+        "tokenizer_fingerprint",
+        "embedder_fingerprint",
+        "representation_kind",
+        "model_fingerprint",
+        "dtype",
+        "quantization",
+        "position_contract",
+        "payload_reference",
+        "checksum",
+    ):
+        if not isinstance(manifest[sfield], str):
+            raise MongrelKVSecurityError(
+                f"Manifest field {sfield} must be a string, got {manifest[sfield]!r}"
+            )
+    if manifest["adapter_fingerprint"] is not None and not isinstance(
+        manifest["adapter_fingerprint"], str
+    ):
+        raise MongrelKVSecurityError(
+            "Manifest field adapter_fingerprint must be string or null"
+        )
+
+    for pair_list_field in ("source_byte_ranges", "byte_token_map"):
+        pl = manifest[pair_list_field]
+        if not isinstance(pl, list):
+            raise MongrelKVSecurityError(
+                f"Manifest field {pair_list_field} must be a list of [u64, u64] pairs"
+            )
+        for idx, item in enumerate(pl):
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise MongrelKVSecurityError(
+                    f"Manifest field {pair_list_field}[{idx}] must be a 2-element pair"
+                )
+            _check_u64(item[0], f"{pair_list_field}[{idx}][0]")
+            _check_u64(item[1], f"{pair_list_field}[{idx}][1]")
+
+    tids = manifest["token_ids"]
+    if not isinstance(tids, list):
+        raise MongrelKVSecurityError("Manifest field token_ids must be a list of u32")
+    for idx, tok in enumerate(tids):
+        _check_u32(tok, f"token_ids[{idx}]")
+
+    lset = manifest["layer_set"]
+    if not isinstance(lset, list):
+        raise MongrelKVSecurityError("Manifest field layer_set must be a list of u16")
+    for idx, lid in enumerate(lset):
+        _check_u16(lid, f"layer_set[{idx}]")
+
+    shp = manifest["shape"]
+    if not isinstance(shp, list):
+        raise MongrelKVSecurityError("Manifest field shape must be a list of u64")
+    for idx, dim in enumerate(shp):
+        _check_u64(dim, f"shape[{idx}]")
+
+    # Optional fields
+    for u32_opt in ("manifest_schema", "n_pos", "tmax", "captured_token_origin"):
+        if u32_opt in manifest and manifest[u32_opt] is not None:
+            _check_u32(manifest[u32_opt], u32_opt)
+
+    for str_opt in (
+        "manifest_hmac_hex",
+        "prefix_token_sha256",
+        "separator",
+        "family",
+        "question_sha256",
+        "system_prompt_sha256",
+        "rank0_chunk_id",
+    ):
+        if (
+            str_opt in manifest
+            and manifest[str_opt] is not None
+            and not isinstance(manifest[str_opt], str)
+        ):
+            raise MongrelKVSecurityError(
+                f"Manifest field {str_opt} must be string or null"
+            )
+
+    for bool_opt in ("enable_thinking", "chunk_layout_unknown"):
+        if (
+            bool_opt in manifest
+            and manifest[bool_opt] is not None
+            and not isinstance(manifest[bool_opt], bool)
+        ):
+            raise MongrelKVSecurityError(
+                f"Manifest field {bool_opt} must be boolean or null"
+            )
+
+    if (
+        "constituent_memory_ids" in manifest
+        and manifest["constituent_memory_ids"] is not None
+    ):
+        cmids = manifest["constituent_memory_ids"]
+        if not isinstance(cmids, list):
+            raise MongrelKVSecurityError(
+                "Manifest field constituent_memory_ids must be a list of i64"
+            )
+        for idx, cid in enumerate(cmids):
+            _check_i64(cid, f"constituent_memory_ids[{idx}]")
+
+    if "ordered_revisions" in manifest and manifest["ordered_revisions"] is not None:
+        orevs = manifest["ordered_revisions"]
+        if not isinstance(orevs, list):
+            raise MongrelKVSecurityError(
+                "Manifest field ordered_revisions must be a list"
+            )
+        for idx, item in enumerate(orevs):
+            if not isinstance(item, Mapping):
+                raise MongrelKVSecurityError(
+                    f"ordered_revisions[{idx}] must be a JSON object"
+                )
+            extra_r = sorted(set(item.keys()) - _ORDERED_REVISION_ALLOWED_KEYS)
+            if extra_r:
+                raise MongrelKVSecurityError(
+                    f"ordered_revisions[{idx}] has unknown key(s): {extra_r}"
+                )
+            missing_r = [k for k in _ORDERED_REVISION_KEYS if k not in item]
+            if missing_r:
+                raise MongrelKVSecurityError(
+                    f"ordered_revisions[{idx}] missing required key(s): {missing_r}"
+                )
+            for rf in (
+                "memory_id",
+                "revision_id",
+                "lineage_id",
+                "valid_from_ts",
+                "valid_to_ts",
+                "repo_id",
+            ):
+                _check_i64(item[rf], f"ordered_revisions[{idx}].{rf}")
+            if not isinstance(item["content_hash"], str):
+                raise MongrelKVSecurityError(
+                    f"ordered_revisions[{idx}].content_hash must be a string"
+                )
+
+    if "chunk_spans" in manifest and manifest["chunk_spans"] is not None:
+        cspans = manifest["chunk_spans"]
+        if not isinstance(cspans, list):
+            raise MongrelKVSecurityError("Manifest field chunk_spans must be a list")
+        for idx, item in enumerate(cspans):
+            if not isinstance(item, Mapping):
+                raise MongrelKVSecurityError(
+                    f"chunk_spans[{idx}] must be a JSON object"
+                )
+            extra_s = sorted(set(item.keys()) - _CHUNK_SPAN_ALLOWED_KEYS)
+            if extra_s:
+                raise MongrelKVSecurityError(
+                    f"chunk_spans[{idx}] has unknown key(s): {extra_s}"
+                )
+            missing_s = [k for k in _CHUNK_SPAN_KEYS if k not in item]
+            if missing_s:
+                raise MongrelKVSecurityError(
+                    f"chunk_spans[{idx}] missing required key(s): {missing_s}"
+                )
+            if not isinstance(item["id"], str):
+                raise MongrelKVSecurityError(f"chunk_spans[{idx}].id must be a string")
+            _check_u32(item["start"], f"chunk_spans[{idx}].start")
+            _check_u32(item["end"], f"chunk_spans[{idx}].end")
+
+    if "base_fingerprint" in manifest and manifest["base_fingerprint"] is not None:
+        bfp = manifest["base_fingerprint"]
+        if not isinstance(bfp, Mapping):
+            raise MongrelKVSecurityError(
+                "manifest.base_fingerprint must be a JSON object"
+            )
+        extra_b = sorted(set(bfp.keys()) - _BASE_FINGERPRINT_ALLOWED_KEYS)
+        if extra_b:
+            raise MongrelKVSecurityError(
+                f"manifest.base_fingerprint has unknown key(s): {extra_b}"
+            )
+        if bfp.get("schema") is not None and (
+            not isinstance(bfp["schema"], str)
+            or bfp["schema"] not in SUPPORTED_BASE_FINGERPRINT_SCHEMAS
+        ):
+            raise MongrelKVSecurityError(
+                f"manifest.base_fingerprint has unsupported schema {bfp.get('schema')!r}"
+            )
+        for sf in ("base_model_name_or_path", "rotation_kind"):
+            if bfp.get(sf) is not None and not isinstance(bfp[sf], str):
+                raise MongrelKVSecurityError(
+                    f"manifest.base_fingerprint.{sf} must be a string"
+                )
+        for hf in ("vo_basis_sha256", "rotation_sha256"):
+            if bfp.get(hf) is not None:
+                _normalize_hex_digest(bfp[hf], f"manifest.base_fingerprint.{hf}")
+        if bfp.get("is_oscar_rv_folded") is not None and not isinstance(
+            bfp["is_oscar_rv_folded"], bool
+        ):
+            raise MongrelKVSecurityError(
+                "manifest.base_fingerprint.is_oscar_rv_folded must be a boolean"
+            )
+        if bfp.get("rotation_layers") is not None:
+            rl = bfp["rotation_layers"]
+            if not isinstance(rl, list):
+                raise MongrelKVSecurityError(
+                    "manifest.base_fingerprint.rotation_layers must be a list of u32"
+                )
+            for idx, lid in enumerate(rl):
+                _check_u32(lid, f"manifest.base_fingerprint.rotation_layers[{idx}]")
+
+
 def canonical_manifest_signing_bytes(manifest: Mapping[str, Any]) -> bytes:
     """Serialize `MemoryPageManifest` matching Mindfall Rust `serde_json::to_vec` byte-for-byte.
 
-    When `manifest` carries Mindfall `MemoryPageManifest` fields, emits exact Rust struct
-    field order with `manifest_hmac_hex` omitted and Rust `skip_serializing_if` rules applied.
-    Otherwise falls back to deterministic compact UTF-8 JSON with `manifest_hmac_hex` removed.
+    Strictly rejects unknown top-level or nested keys, missing required fields, or
+    wrong types so unsigned/malformed fields can never pass signing or verification.
     """
-    if not isinstance(manifest, Mapping):
-        raise MongrelKVSecurityError("Manifest must be a JSON object")
-
-    req_names = {k for k, _ in _MANIFEST_REQUIRED_FIELDS}
-    if req_names.issubset(manifest.keys()):
-        ordered: Dict[str, Any] = {}
-        for name, default in _MANIFEST_REQUIRED_FIELDS:
-            val = manifest.get(name, default)
-            if name == "principal_scope" and isinstance(val, tuple):
-                val = list(val)
-            ordered[name] = val
-        for name, mode in _MANIFEST_OPTIONAL_FIELDS:
-            val = manifest.get(name)
-            if mode == "opt":
-                if val is not None:
-                    ordered[name] = val
-            elif mode == "bool_true":
-                if val is True:
-                    ordered[name] = True
-                elif val not in (None, False):
+    _validate_closed_manifest_schema(manifest)
+    ordered: Dict[str, Any] = {}
+    for name, default in _MANIFEST_REQUIRED_FIELDS:
+        val = manifest.get(name, default)
+        if name == "principal_scope" and isinstance(val, tuple):
+            val = list(val)
+        ordered[name] = val
+    for name, mode in _MANIFEST_OPTIONAL_FIELDS:
+        val = manifest.get(name)
+        if mode == "opt":
+            if val is not None:
+                ordered[name] = val
+        elif mode == "bool_true":
+            if val is True:
+                ordered[name] = True
+            elif val not in (None, False):
+                raise MongrelKVSecurityError(
+                    f"Manifest field {name} must be boolean, got {val!r}"
+                )
+        elif mode == "nonempty_list":
+            if val:
+                ordered[name] = list(val)
+        elif mode == "ordered_revisions":
+            if val:
+                revs = []
+                for item in val:
+                    if not isinstance(item, Mapping):
+                        raise MongrelKVSecurityError(
+                            "ordered_revisions entries must be JSON objects"
+                        )
+                    extra_r = sorted(set(item.keys()) - _ORDERED_REVISION_ALLOWED_KEYS)
+                    if extra_r:
+                        raise MongrelKVSecurityError(
+                            f"ordered_revisions entry has unknown key(s): {extra_r}"
+                        )
+                    revs.append({k: item[k] for k in _ORDERED_REVISION_KEYS})
+                ordered[name] = revs
+        elif mode == "chunk_spans":
+            if val:
+                spans = []
+                for item in val:
+                    if not isinstance(item, Mapping):
+                        raise MongrelKVSecurityError(
+                            "chunk_spans entries must be JSON objects"
+                        )
+                    extra_s = sorted(set(item.keys()) - _CHUNK_SPAN_ALLOWED_KEYS)
+                    if extra_s:
+                        raise MongrelKVSecurityError(
+                            f"chunk_spans entry has unknown key(s): {extra_s}"
+                        )
+                    spans.append({k: item[k] for k in _CHUNK_SPAN_KEYS})
+                ordered[name] = spans
+        elif mode == "base_fingerprint":
+            if val is not None:
+                if not isinstance(val, Mapping):
                     raise MongrelKVSecurityError(
-                        f"Manifest field {name} must be boolean, got {val!r}"
+                        "manifest.base_fingerprint must be a BaseFingerprint JSON object"
                     )
-            elif mode == "nonempty_list":
-                if val:
-                    ordered[name] = list(val)
-            elif mode == "ordered_revisions":
-                if val:
-                    revs = []
-                    for item in val:
-                        if not isinstance(item, Mapping):
-                            raise MongrelKVSecurityError(
-                                "ordered_revisions entries must be JSON objects"
-                            )
-                        revs.append({k: item[k] for k in _ORDERED_REVISION_KEYS})
-                    ordered[name] = revs
-            elif mode == "chunk_spans":
-                if val:
-                    spans = []
-                    for item in val:
-                        if not isinstance(item, Mapping):
-                            raise MongrelKVSecurityError(
-                                "chunk_spans entries must be JSON objects"
-                            )
-                        spans.append({k: item[k] for k in _CHUNK_SPAN_KEYS})
-                    ordered[name] = spans
-            elif mode == "base_fingerprint":
-                if val is not None:
-                    if isinstance(val, Mapping):
-                        bfp: Dict[str, Any] = {}
-                        for k in _BASE_FINGERPRINT_KEYS:
-                            if k in val and val[k] is not None:
-                                bfp[k] = val[k]
-                        for k, v in val.items():
-                            if k not in bfp and v is not None:
-                                bfp[k] = v
-                        ordered[name] = bfp
-                    else:
-                        ordered[name] = val
-        return json.dumps(ordered, ensure_ascii=False, separators=(",", ":")).encode(
-            "utf-8"
-        )
-
-    unsigned = {k: v for k, v in manifest.items() if k != "manifest_hmac_hex"}
-    return json.dumps(
-        unsigned, sort_keys=True, ensure_ascii=False, separators=(",", ":")
-    ).encode("utf-8")
+                extra_b = sorted(set(val.keys()) - _BASE_FINGERPRINT_ALLOWED_KEYS)
+                if extra_b:
+                    raise MongrelKVSecurityError(
+                        f"manifest.base_fingerprint has unknown key(s): {extra_b}"
+                    )
+                bfp: Dict[str, Any] = {}
+                for k in _BASE_FINGERPRINT_KEYS:
+                    if k in val and val[k] is not None:
+                        bfp[k] = val[k]
+                ordered[name] = bfp
+    return json.dumps(ordered, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
 
 
 def sign_manifest_hmac(manifest: Mapping[str, Any], key: Union[bytes, str]) -> str:
@@ -942,54 +1335,114 @@ def compute_base_vo_fingerprint(
     *,
     max_bytes_per_tensor: Optional[int] = None,
 ) -> Optional[str]:
-    """Compute Mindfall V/O basis SHA-256 over global Q/K/V/O weights in a local model dir."""
+    """Compute Mindfall V/O basis SHA-256 over global Q/K/V/O weights in a local model dir.
+
+    Opens `model.safetensors.index.json`, `config.json`, and all shard `.safetensors`
+    files via descriptor-pinned `O_NOFOLLOW` confined opens, failing closed with
+    `MongrelKVSecurityError` on escaping paths, symlinks, or malformed metadata.
+    Returns `None` only when `model_dir` is not an existing directory or contains
+    neither a safetensors index nor any `*.safetensors` file.
+    """
     root = Path(model_dir)
     if not root.is_dir():
         return None
     index_path = root / "model.safetensors.index.json"
-    shard_to_tensors: Dict[Path, List[str]] = {}
-    if index_path.is_file():
+    shard_to_tensors: Dict[str, List[str]] = {}
+    if _path_exists_no_follow(index_path):
+        idx_raw, _ = _read_confined_file(
+            root, "model.safetensors.index.json", MAX_MANIFEST_BYTES
+        )
         try:
-            idx_obj = json.loads(index_path.read_text(encoding="utf-8"))
-            wmap = idx_obj.get("weight_map") or {}
-        except Exception:
-            return None
+            idx_obj = json.loads(idx_raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise MongrelKVSecurityError(
+                f"Malformed model.safetensors.index.json in {root}: {exc}"
+            ) from exc
+        if not isinstance(idx_obj, dict) or not isinstance(
+            idx_obj.get("weight_map"), dict
+        ):
+            raise MongrelKVSecurityError(
+                f"model.safetensors.index.json in {root} missing valid object 'weight_map'"
+            )
+        wmap = idx_obj["weight_map"]
+        if not wmap:
+            raise MongrelKVSecurityError(
+                f"model.safetensors.index.json in {root} has empty 'weight_map'"
+            )
         vo_names = sorted(k for k in wmap if _VO_WEIGHT_NAME_RE.search(str(k)))
         if not vo_names:
             vo_names = sorted(str(k) for k in wmap)[:8]
         for tname in vo_names:
-            shard = root / str(wmap[tname])
-            shard_to_tensors.setdefault(shard, []).append(tname)
+            rel_shard = wmap[tname]
+            if not isinstance(rel_shard, str) or not rel_shard:
+                raise MongrelKVSecurityError(
+                    f"Invalid shard path for tensor {tname!r} in model.safetensors.index.json"
+                )
+            # Fail closed on traversal / escaping paths without imposing the 256 MiB page-blob cap!
+            # Real multi-shard model .safetensors files routinely exceed 4-5 GiB; descriptor-pinned
+            # O_NOFOLLOW + S_ISREG confinement is enforced below by _open_confined_regular_fd.
+            _validate_confined_rel_parts(rel_shard)
+            shard_to_tensors.setdefault(rel_shard, []).append(tname)
     else:
-        st_files = sorted(root.glob("*.safetensors"))
-        if not st_files:
+        st_names = sorted(
+            entry.name
+            for entry in root.iterdir()
+            if entry.name.endswith(".safetensors")
+        )
+        if not st_names:
             return None
-        for sf in st_files:
-            shard_to_tensors[sf] = []
+        for name in st_names:
+            shard_to_tensors[name] = []
 
     h = hashlib.sha256()
     cfg_path = root / "config.json"
-    if cfg_path.is_file():
+    if _path_exists_no_follow(cfg_path):
+        cfg_bytes, _ = _read_confined_file(root, "config.json", MAX_MANIFEST_BYTES)
         h.update(b"config:")
-        h.update(cfg_path.read_bytes())
+        h.update(cfg_bytes)
 
     hashed_any = False
-    for shard_path in sorted(shard_to_tensors.keys()):
-        if not shard_path.is_file():
-            return None
-        with shard_path.open("rb") as f:
+    for rel_shard in sorted(shard_to_tensors.keys()):
+        fd = _open_confined_regular_fd(root, rel_shard)
+        try:
+            st_buf = os.fstat(fd)
+            file_size = int(st_buf.st_size)
+            if file_size > MAX_MODEL_SHARD_BYTES:
+                raise MongrelKVSecurityError(
+                    f"Model shard {rel_shard!r} size {file_size} exceeds {MAX_MODEL_SHARD_BYTES}-byte ceiling"
+                )
+            f = os.fdopen(fd, "rb")
+        except Exception:
+            os.close(fd)
+            raise
+        with f:
             raw_len = f.read(8)
             if len(raw_len) != 8:
-                return None
+                raise MongrelKVSecurityError(
+                    f"Truncated safetensors header length in shard {rel_shard!r}"
+                )
             hdr_len = int(struct.unpack("<Q", raw_len)[0])
-            if hdr_len <= 0 or hdr_len > 64 * 1024 * 1024:
-                return None
+            if hdr_len <= 0 or hdr_len > 64 * 1024 * 1024 or 8 + hdr_len > file_size:
+                raise MongrelKVSecurityError(
+                    f"Invalid safetensors header length {hdr_len} in shard {rel_shard!r}"
+                )
             hdr_bytes = f.read(hdr_len)
             if len(hdr_bytes) != hdr_len:
-                return None
-            hdr = json.loads(hdr_bytes.decode("utf-8"))
+                raise MongrelKVSecurityError(
+                    f"Truncated safetensors JSON header in shard {rel_shard!r}"
+                )
+            try:
+                hdr = json.loads(hdr_bytes.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise MongrelKVSecurityError(
+                    f"Malformed safetensors JSON header in shard {rel_shard!r}: {exc}"
+                ) from exc
+            if not isinstance(hdr, dict):
+                raise MongrelKVSecurityError(
+                    f"Safetensors header in shard {rel_shard!r} must be a JSON object"
+                )
             data_base = 8 + hdr_len
-            targets = shard_to_tensors[shard_path]
+            targets = shard_to_tensors[rel_shard]
             if not targets:
                 all_keys = [k for k in hdr.keys() if k != "__metadata__"]
                 targets = sorted(
@@ -1000,13 +1453,26 @@ def compute_base_vo_fingerprint(
             for tname in sorted(targets):
                 meta = hdr.get(tname)
                 if not isinstance(meta, dict):
-                    continue
+                    raise MongrelKVSecurityError(
+                        f"Missing or malformed tensor metadata {tname!r} in shard {rel_shard!r}"
+                    )
                 offs = meta.get("data_offsets")
-                if not isinstance(offs, list) or len(offs) != 2:
-                    continue
-                st_off, en_off = int(offs[0]), int(offs[1])
-                if st_off < 0 or en_off < st_off:
-                    continue
+                if (
+                    not isinstance(offs, list)
+                    or len(offs) != 2
+                    or isinstance(offs[0], bool)
+                    or isinstance(offs[1], bool)
+                    or not isinstance(offs[0], int)
+                    or not isinstance(offs[1], int)
+                ):
+                    raise MongrelKVSecurityError(
+                        f"Malformed data_offsets for tensor {tname!r} in shard {rel_shard!r}"
+                    )
+                st_off, en_off = offs[0], offs[1]
+                if st_off < 0 or en_off < st_off or data_base + en_off > file_size:
+                    raise MongrelKVSecurityError(
+                        f"Out-of-bounds data_offsets [{st_off}, {en_off}] for tensor {tname!r} in shard {rel_shard!r}"
+                    )
                 f.seek(data_base + st_off)
                 h.update(tname.encode("utf-8"))
                 h.update(str(meta.get("dtype", "")).encode("utf-8"))
@@ -1021,24 +1487,39 @@ def compute_base_vo_fingerprint(
                 while remaining > 0:
                     chunk = f.read(min(1024 * 1024, remaining))
                     if not chunk:
-                        return None
+                        raise MongrelKVSecurityError(
+                            f"Unexpected EOF reading tensor {tname!r} in shard {rel_shard!r}"
+                        )
                     h.update(chunk)
                     remaining -= len(chunk)
                 hashed_any = True
-    return h.hexdigest() if hashed_any else None
+    if not hashed_any:
+        raise MongrelKVSecurityError(
+            f"Safetensors model directory {root} contained no hashable weight tensors"
+        )
+    return h.hexdigest()
 
 
-def _validate_base_fingerprint_obj(obj: Any, source: str) -> Dict[str, Any]:
+def _validate_base_fingerprint_obj(
+    obj: Any, source: str, *, require_schema: bool = True
+) -> Dict[str, Any]:
     """Strictly validate a `mindfall_base_fingerprint.json` or nested `base_fingerprint` object."""
     if not isinstance(obj, Mapping):
         raise MongrelKVSecurityError(f"{source} must be a JSON object")
+    extra = sorted(set(obj.keys()) - _BASE_FINGERPRINT_ALLOWED_KEYS)
+    if extra:
+        raise MongrelKVSecurityError(f"{source} contains unknown field(s): {extra}")
     schema = obj.get("schema")
-    if schema not in SUPPORTED_BASE_FINGERPRINT_SCHEMAS:
+    if schema is None:
+        if require_schema:
+            raise MongrelKVSecurityError(f"{source} missing required schema field")
+    elif schema not in SUPPORTED_BASE_FINGERPRINT_SCHEMAS:
         raise MongrelKVSecurityError(f"Unsupported {source} schema {schema!r}")
-    if "is_oscar_rv_folded" in obj and not isinstance(obj["is_oscar_rv_folded"], bool):
-        raise MongrelKVSecurityError(
-            f"{source}.is_oscar_rv_folded must be a boolean, got {type(obj['is_oscar_rv_folded']).__name__}"
-        )
+    if "is_oscar_rv_folded" in obj and obj["is_oscar_rv_folded"] is not None:
+        if not isinstance(obj["is_oscar_rv_folded"], bool):
+            raise MongrelKVSecurityError(
+                f"{source}.is_oscar_rv_folded must be a boolean, got {type(obj['is_oscar_rv_folded']).__name__}"
+            )
     if obj.get("vo_basis_sha256") is not None:
         _normalize_hex_digest(obj["vo_basis_sha256"], f"{source}.vo_basis_sha256")
     if obj.get("rotation_sha256") is not None:
@@ -1073,118 +1554,58 @@ def read_base_fingerprint(model_dir: Union[str, Path]) -> Optional[Dict[str, Any
         raise MongrelKVSecurityError(
             f"{BASE_FINGERPRINT_FILENAME} is not a regular file: {fp_path}"
         )
-    try:
-        raw = _read_bounded_regular_file(fp_path, 4 * 1024 * 1024)
-        obj = json.loads(raw.decode("utf-8"))
-    except MongrelKVError:
-        raise
-    except Exception as exc:
+    raw = _read_bounded_regular_file(fp_path, MAX_MANIFEST_BYTES)
+    obj = parse_strict_json_object(raw, BASE_FINGERPRINT_FILENAME)
+    return _validate_base_fingerprint_obj(
+        obj, BASE_FINGERPRINT_FILENAME, require_schema=True
+    )
+
+
+def _require_posix_confinement_flags() -> Tuple[int, int, int]:
+    o_nofollow = getattr(os, "O_NOFOLLOW", None)
+    o_directory = getattr(os, "O_DIRECTORY", None)
+    if o_nofollow is None or o_directory is None:
         raise MongrelKVSecurityError(
-            f"Malformed {BASE_FINGERPRINT_FILENAME}: {exc}"
-        ) from exc
-    return _validate_base_fingerprint_obj(obj, BASE_FINGERPRINT_FILENAME)
+            "Descriptor-pinned O_NOFOLLOW/O_DIRECTORY confinement is unsupported on this platform"
+        )
+    o_cloexec = getattr(os, "O_CLOEXEC", 0)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0)
+    return (
+        os.O_RDONLY | o_directory | o_cloexec,
+        os.O_RDONLY | o_nofollow | o_directory | o_cloexec,
+        os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec,
+    )
 
 
-def resolve_mongrelkv_page_path(
-    raw_path: str,
-    allowed_dir: Union[str, Path],
-) -> Path:
-    """Resolve an untrusted HTTP/API page path strictly inside `allowed_dir` (fail closed)."""
+def _validate_confined_rel_parts(raw_path: str) -> Tuple[str, ...]:
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise MongrelKVSecurityError("mongrel_kv_page path must be a non-empty string")
-    if "\x00" in raw_path or "\\" in raw_path:
-        raise MongrelKVSecurityError(
-            "mongrel_kv_page path contains forbidden characters"
-        )
-    raw_segments = raw_path.split("/")
-    rel = Path(raw_path)
     if (
-        rel.is_absolute()
-        or not rel.parts
-        or any(seg in ("..", ".", "") for seg in raw_segments)
-        or any(part in ("..", ".", "") for part in rel.parts)
+        "\x00" in raw_path
+        or "\\" in raw_path
+        or raw_path.startswith("~")
+        or raw_path.startswith("/")
+        or raw_path.endswith("/")
     ):
         raise MongrelKVSecurityError(
             f"mongrel_kv_page must be a safe relative path without '..': {raw_path!r}"
         )
-    try:
-        root = Path(allowed_dir).resolve(strict=True)
-    except OSError as exc:
+    parts = raw_path.split("/")
+    if not parts or any(seg in ("..", ".", "") for seg in parts):
         raise MongrelKVSecurityError(
-            f"Allowed MongrelKV directory does not exist: {allowed_dir}"
-        ) from exc
-    if not root.is_dir():
-        raise MongrelKVSecurityError(
-            f"Allowed MongrelKV path is not a directory: {allowed_dir}"
+            f"mongrel_kv_page must be a safe relative path without '..': {raw_path!r}"
         )
-    cur = root
-    leaf_st: Optional[os.stat_result] = None
-    for idx, part in enumerate(rel.parts):
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except OSError as exc:
-            raise MongrelKVSecurityError(
-                f"MongrelKV page file not found: {raw_path!r}"
-            ) from exc
-        if stat.S_ISLNK(st.st_mode):
-            raise MongrelKVSecurityError(
-                f"Refusing symlink in MongrelKV page path: {raw_path!r}"
-            )
-        if idx < len(rel.parts) - 1:
-            if not stat.S_ISDIR(st.st_mode):
-                raise MongrelKVSecurityError(
-                    f"MongrelKV page path component is not a directory: {raw_path!r}"
-                )
-        else:
-            leaf_st = st
-    try:
-        resolved_check = cur.resolve(strict=True)
-    except OSError as exc:
-        raise MongrelKVSecurityError(
-            f"MongrelKV page file not found: {raw_path!r}"
-        ) from exc
-    if not resolved_check.is_relative_to(root):
-        raise MongrelKVSecurityError(
-            f"MongrelKV page path escapes allowed directory: {raw_path!r}"
-        )
-    assert leaf_st is not None
-    if not stat.S_ISREG(leaf_st.st_mode):
-        raise MongrelKVSecurityError(
-            f"MongrelKV page path is not a regular file: {raw_path!r}"
-        )
-    if leaf_st.st_size <= 0 or leaf_st.st_size > MAX_MONGREL_KV_BLOB_BYTES:
-        raise MongrelKVValidationError(
-            f"MongrelKV page file size {leaf_st.st_size} outside [1, {MAX_MONGREL_KV_BLOB_BYTES}]"
-        )
-    return cur
+    return tuple(parts)
 
 
-def _read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
-    """Atomically open with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC, fstat S_ISREG, and bound read."""
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    try:
-        fd = os.open(str(path), flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise MongrelKVSecurityError(
-                f"Refusing to open symlinked file: {path}"
-            ) from exc
-        if exc.errno == errno.ENXIO:
-            raise MongrelKVSecurityError(f"Path is not a regular file: {path}") from exc
-        raise MongrelKVValidationError(f"Cannot open {path}: {exc}") from exc
+def _read_fd_bounded_regular(fd: int, max_bytes: int, label: str) -> bytes:
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise MongrelKVSecurityError(f"Path is not a regular file: {path}")
+            raise MongrelKVSecurityError(f"Path is not a regular file: {label}")
         if st.st_size > max_bytes:
             raise MongrelKVValidationError(
-                f"File {path} size {st.st_size} exceeds {max_bytes}-byte ceiling"
+                f"File {label} size {st.st_size} exceeds {max_bytes}-byte ceiling"
             )
         with os.fdopen(fd, "rb") as f:
             fd = -1
@@ -1194,29 +1615,195 @@ def _read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
             os.close(fd)
     if len(data) > max_bytes:
         raise MongrelKVValidationError(
-            f"File {path} exceeded {max_bytes}-byte ceiling during read"
+            f"File {label} exceeded {max_bytes}-byte ceiling during read"
         )
     return data
 
 
+def _open_confined_parent_dirfd(
+    allowed_dir: Union[str, Path], raw_path: str
+) -> Tuple[int, str, Path]:
+    """Open trusted `allowed_dir` directly and walk intermediate components via openat(O_NOFOLLOW)."""
+    root_dir_flags, step_dir_flags, _ = _require_posix_confinement_flags()
+    parts = _validate_confined_rel_parts(raw_path)
+    try:
+        dir_fd = os.open(str(allowed_dir), root_dir_flags)
+    except OSError as exc:
+        raise MongrelKVSecurityError(
+            f"Allowed MongrelKV directory cannot be opened: {allowed_dir}"
+        ) from exc
+    try:
+        st_root = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st_root.st_mode):
+            raise MongrelKVSecurityError(
+                f"Allowed MongrelKV path is not a directory: {allowed_dir}"
+            )
+        for comp in parts[:-1]:
+            try:
+                next_fd = os.open(comp, step_dir_flags, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EACCES):
+                    raise MongrelKVSecurityError(
+                        f"Refusing symlink or non-directory component in path: {raw_path!r}"
+                    ) from exc
+                raise MongrelKVSecurityError(
+                    f"MongrelKV page path component not found: {raw_path!r}"
+                ) from exc
+            os.close(dir_fd)
+            dir_fd = next_fd
+        display_path = Path(allowed_dir).resolve() / Path(*parts)
+        out_fd = dir_fd
+        dir_fd = -1
+        return out_fd, parts[-1], display_path
+    finally:
+        if dir_fd >= 0:
+            os.close(dir_fd)
+
+
+def _read_confined_leaf(
+    parent_fd: int,
+    leaf_name: str,
+    max_bytes: int,
+    label: str,
+    *,
+    optional: bool = False,
+) -> Optional[bytes]:
+    _, _, leaf_flags = _require_posix_confinement_flags()
+    try:
+        fd = os.open(leaf_name, leaf_flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise MongrelKVSecurityError(f"MongrelKV file not found: {label}") from None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MongrelKVSecurityError(
+                f"Refusing to open symlinked file: {label}"
+            ) from exc
+        if exc.errno in (errno.ENXIO, errno.EISDIR, errno.EACCES):
+            raise MongrelKVSecurityError(
+                f"Path is not a readable regular file: {label}"
+            ) from exc
+        raise MongrelKVValidationError(f"Cannot open {label}: {exc}") from exc
+    return _read_fd_bounded_regular(fd, max_bytes, label)
+
+
+def _read_confined_file(
+    allowed_dir: Union[str, Path], raw_path: str, max_bytes: int
+) -> Tuple[bytes, Path]:
+    parent_fd, leaf, display_path = _open_confined_parent_dirfd(allowed_dir, raw_path)
+    try:
+        data = _read_confined_leaf(parent_fd, leaf, max_bytes, raw_path, optional=False)
+        assert data is not None
+        return data, display_path
+    finally:
+        os.close(parent_fd)
+
+
+def _open_confined_regular_fd(allowed_dir: Union[str, Path], raw_path: str) -> int:
+    """Open a regular file inside `allowed_dir` via descriptor-pinned `O_NOFOLLOW` + `fstat(S_ISREG)`."""
+    _, _, leaf_flags = _require_posix_confinement_flags()
+    parent_fd, leaf, _ = _open_confined_parent_dirfd(allowed_dir, raw_path)
+    try:
+        try:
+            fd = os.open(leaf, leaf_flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            raise MongrelKVSecurityError(
+                f"MongrelKV file not found: {raw_path!r}"
+            ) from None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise MongrelKVSecurityError(
+                    f"Refusing to open symlinked file: {raw_path!r}"
+                ) from exc
+            raise MongrelKVSecurityError(
+                f"Path is not a readable regular file: {raw_path!r} ({exc})"
+            ) from exc
+    finally:
+        os.close(parent_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MongrelKVSecurityError(f"Path is not a regular file: {raw_path!r}")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def resolve_mongrelkv_page_path(
+    raw_path: str,
+    allowed_dir: Union[str, Path],
+) -> Path:
+    """Validate an untrusted HTTP/API page path strictly inside `allowed_dir` via openat (fail closed)."""
+    parent_fd, leaf, display_path = _open_confined_parent_dirfd(allowed_dir, raw_path)
+    _, _, leaf_flags = _require_posix_confinement_flags()
+    fd = -1
+    try:
+        try:
+            fd = os.open(leaf, leaf_flags, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise MongrelKVSecurityError(
+                    f"Refusing symlink in MongrelKV page path: {raw_path!r}"
+                ) from exc
+            if exc.errno in (errno.ENXIO, errno.EISDIR, errno.EACCES):
+                raise MongrelKVSecurityError(
+                    f"MongrelKV page path is not a regular file: {raw_path!r}"
+                ) from exc
+            raise MongrelKVSecurityError(
+                f"MongrelKV page file not found: {raw_path!r}"
+            ) from exc
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MongrelKVSecurityError(
+                f"MongrelKV page path is not a regular file: {raw_path!r}"
+            )
+        if st.st_size <= 0 or st.st_size > MAX_MONGREL_KV_BLOB_BYTES:
+            raise MongrelKVValidationError(
+                f"MongrelKV page file size {st.st_size} outside [1, {MAX_MONGREL_KV_BLOB_BYTES}]"
+            )
+        return display_path
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(parent_fd)
+
+
+def _read_bounded_regular_file(path: Path, max_bytes: int) -> bytes:
+    """Atomically open with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC, fstat S_ISREG, and bound read."""
+    _, _, leaf_flags = _require_posix_confinement_flags()
+    try:
+        fd = os.open(str(path), leaf_flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MongrelKVSecurityError(
+                f"Refusing to open symlinked file: {path}"
+            ) from exc
+        if exc.errno in (errno.ENXIO, errno.EISDIR):
+            raise MongrelKVSecurityError(f"Path is not a regular file: {path}") from exc
+        raise MongrelKVValidationError(f"Cannot open {path}: {exc}") from exc
+    return _read_fd_bounded_regular(fd, max_bytes, str(path))
+
+
 _LOCAL_MODEL_FP_CACHE: Dict[
-    Tuple[str, Tuple[Tuple[str, int, int], ...]], Optional[str]
+    Tuple[str, Tuple[Tuple[str, int, int], ...]], Tuple[Optional[str], Optional[bool]]
 ] = {}
 
 
-def resolve_local_model_base_fingerprint(
+def _resolve_local_model_provenance(
     model_path: Optional[Union[str, Path]],
-) -> Optional[str]:
-    """Return cached local model base/VO fingerprint from `mindfall_base_fingerprint.json` or `.safetensors`."""
+) -> Tuple[Optional[str], Optional[bool]]:
+    """Return cached `(vo_basis_sha256, is_oscar_rv_folded)` from local model dir."""
     if model_path is None:
-        return None
+        return None, None
     p = Path(model_path)
     if not p.is_dir():
-        return None
+        return None, None
     try:
         root = p.resolve(strict=True)
     except OSError:
-        return None
+        return None, None
     fp_file = root / BASE_FINGERPRINT_FILENAME
     fp_exists = _path_exists_no_follow(fp_file)
     sig_items: List[Tuple[str, int, int]] = []
@@ -1227,39 +1814,62 @@ def resolve_local_model_base_fingerprint(
             read_base_fingerprint(root)
         sig_items.append((BASE_FINGERPRINT_FILENAME, st.st_size, st.st_mtime_ns))
     else:
+        cacheable = True
         for name in ("config.json", "model.safetensors.index.json"):
             cand = root / name
-            if cand.is_file():
-                st = cand.stat()
+            if _path_exists_no_follow(cand):
+                st = os.lstat(cand)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    cacheable = False
+                    break
                 sig_items.append((name, st.st_size, st.st_mtime_ns))
-        for sf in sorted(root.glob("*.safetensors")):
-            if sf.is_file():
-                st = sf.stat()
+        if cacheable:
+            for sf in sorted(
+                entry for entry in root.iterdir() if entry.name.endswith(".safetensors")
+            ):
+                st = os.lstat(sf)
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    cacheable = False
+                    break
                 sig_items.append((sf.name, st.st_size, st.st_mtime_ns))
+        if not cacheable:
+            # Delegate immediately to compute_base_vo_fingerprint so symlinks fail closed.
+            return compute_base_vo_fingerprint(root), None
     cache_key = (str(root), tuple(sig_items))
     if cache_key in _LOCAL_MODEL_FP_CACHE:
         return _LOCAL_MODEL_FP_CACHE[cache_key]
 
-    result: Optional[str] = None
+    result_fp: Optional[str] = None
+    result_folded: Optional[bool] = None
     if fp_exists:
         obj = read_base_fingerprint(root)
         if obj is not None:
             for key in ("vo_basis_sha256", "base_fingerprint", "model_fingerprint"):
                 val = obj.get(key)
                 if isinstance(val, str) and val.strip():
-                    result = _normalize_fingerprint_value(val, key)
+                    result_fp = _normalize_fingerprint_value(val, key)
                     break
-            if result is None:
+            if result_fp is None:
                 raise MongrelKVSecurityError(
                     f"{BASE_FINGERPRINT_FILENAME} missing vo_basis_sha256/base_fingerprint"
                 )
+            if "is_oscar_rv_folded" in obj and obj["is_oscar_rv_folded"] is not None:
+                result_folded = bool(obj["is_oscar_rv_folded"])
     else:
-        result = compute_base_vo_fingerprint(root)
+        result_fp = compute_base_vo_fingerprint(root)
 
     if len(_LOCAL_MODEL_FP_CACHE) >= 32:
         _LOCAL_MODEL_FP_CACHE.pop(next(iter(_LOCAL_MODEL_FP_CACHE)))
-    _LOCAL_MODEL_FP_CACHE[cache_key] = result
-    return result
+    _LOCAL_MODEL_FP_CACHE[cache_key] = (result_fp, result_folded)
+    return result_fp, result_folded
+
+
+def resolve_local_model_base_fingerprint(
+    model_path: Optional[Union[str, Path]],
+) -> Optional[str]:
+    """Return cached local model base/VO fingerprint from `mindfall_base_fingerprint.json` or `.safetensors`."""
+    local_fp, _ = _resolve_local_model_provenance(model_path)
+    return local_fp
 
 
 def verify_local_model_base_fingerprint(
@@ -1267,22 +1877,70 @@ def verify_local_model_base_fingerprint(
     model_path: Optional[Union[str, Path]],
     *,
     expected_base_fingerprint: Optional[Union[str, bytes]] = None,
+    expected_is_oscar_rv_folded: Optional[bool] = None,
     fallback_model_path: Optional[Union[str, Path]] = None,
 ) -> Optional[str]:
-    """Enforce local model `mindfall_base_fingerprint.json`/safetensors V/O basis equality when unset."""
-    if expected_base_fingerprint is not None:
-        return None
-    local_fp = resolve_local_model_base_fingerprint(model_path)
+    """Always enforce local model `mindfall_base_fingerprint.json`/safetensors V/O basis & fold state.
+
+    When the local serving model directory provides a V/O basis fingerprint (companion
+    `mindfall_base_fingerprint.json` or `.safetensors` weights), manifest-less pages and
+    pages lacking authenticated `manifest.base_fingerprint.vo_basis_sha256` (or mismatching
+    `is_oscar_rv_folded`) fail closed with `MongrelKVSecurityError`.
+    """
+    local_fp, local_folded = _resolve_local_model_provenance(model_path)
     if local_fp is None and fallback_model_path is not None:
-        local_fp = resolve_local_model_base_fingerprint(fallback_model_path)
-    if local_fp is None or loaded_page.base_fingerprint is None:
-        return local_fp
-    page_fp = _normalize_fingerprint_value(
+        local_fp, local_folded = _resolve_local_model_provenance(fallback_model_path)
+    if expected_is_oscar_rv_folded is not None and not isinstance(
+        expected_is_oscar_rv_folded, bool
+    ):
+        raise MongrelKVSecurityError("expected_is_oscar_rv_folded must be a boolean")
+    if local_fp is None:
+        if expected_is_oscar_rv_folded is not None and (
+            loaded_page.is_oscar_rv_folded is not expected_is_oscar_rv_folded
+        ):
+            raise MongrelKVSecurityError(
+                "MongrelKV page is_oscar_rv_folded does not match expected fold state"
+            )
+        return None
+    if expected_base_fingerprint is not None:
+        exp_norm = _normalize_hex_digest(
+            expected_base_fingerprint, "expected_base_fingerprint"
+        )
+        if not hmac.compare_digest(exp_norm, local_fp):
+            raise MongrelKVSecurityError(
+                "Requested/configured base_fingerprint does not match local serving model fingerprint"
+            )
+    if loaded_page.base_fingerprint is None:
+        raise MongrelKVSecurityError(
+            "MongrelKV page missing authenticated base_fingerprint required to verify against local serving model"
+        )
+    page_fp = _normalize_hex_digest(
         loaded_page.base_fingerprint, "page.base_fingerprint"
     )
     if not hmac.compare_digest(page_fp, local_fp):
         raise MongrelKVSecurityError(
-            "MongrelKV page base/model fingerprint does not match local model fingerprint"
+            "MongrelKV page base_fingerprint does not match local model fingerprint"
+        )
+    if local_folded is not None:
+        if (
+            expected_is_oscar_rv_folded is not None
+            and expected_is_oscar_rv_folded is not local_folded
+        ):
+            raise MongrelKVSecurityError(
+                "Requested/configured is_oscar_rv_folded does not match local serving model fold state"
+            )
+        if (
+            loaded_page.is_oscar_rv_folded is None
+            or loaded_page.is_oscar_rv_folded is not local_folded
+        ):
+            raise MongrelKVSecurityError(
+                "MongrelKV page base_fingerprint.is_oscar_rv_folded missing or mismatches local serving model"
+            )
+    elif expected_is_oscar_rv_folded is not None and (
+        loaded_page.is_oscar_rv_folded is not expected_is_oscar_rv_folded
+    ):
+        raise MongrelKVSecurityError(
+            "MongrelKV page base_fingerprint.is_oscar_rv_folded mismatches expected fold state"
         )
     return local_fp
 
@@ -1344,6 +2002,68 @@ def verify_effective_system_prompt(
             )
 
 
+def compute_prefix_cache_isolation_salt(
+    tenant_id: str,
+    page_sha256s: Sequence[str],
+    *,
+    system_prompt_sha256: Optional[str] = None,
+    base_fingerprint: Optional[str] = None,
+    pos_offset: int = 0,
+) -> str:
+    """Compute the exact `spec/SECURITY.md §5` cross-language prefix-cache isolation salt."""
+    if not isinstance(tenant_id, str) or "\x00" in tenant_id:
+        raise MongrelKVSecurityError(
+            "cache salt tenant_id must be a string without NUL bytes"
+        )
+    if (
+        isinstance(pos_offset, bool)
+        or not isinstance(pos_offset, int)
+        or pos_offset < 0
+        or pos_offset > 0xFFFFFFFF
+    ):
+        raise MongrelKVValidationError(
+            f"cache salt pos_offset must be uint32 (0..=4294967295), got {pos_offset!r}"
+        )
+    norm_sys = ""
+    if system_prompt_sha256 is not None:
+        if not isinstance(system_prompt_sha256, str) or "\x00" in system_prompt_sha256:
+            raise MongrelKVSecurityError(
+                "cache salt system_prompt_sha256 must be a string without NUL bytes"
+            )
+        norm_sys = system_prompt_sha256.strip().lower()
+    norm_bfp = ""
+    if base_fingerprint is not None:
+        if not isinstance(base_fingerprint, str) or "\x00" in base_fingerprint:
+            raise MongrelKVSecurityError(
+                "cache salt base_fingerprint must be a string without NUL bytes"
+            )
+        norm_bfp = base_fingerprint.strip().lower()
+    h = hashlib.sha256()
+    h.update(b"mongrelkv:salt_v1:")
+    h.update(tenant_id.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(struct.pack("<I", pos_offset))
+    h.update(b"\x00")
+    h.update(norm_sys.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(norm_bfp.encode("utf-8"))
+    for sha in page_sha256s:
+        if not isinstance(sha, str) or "\x00" in sha:
+            raise MongrelKVSecurityError(
+                "cache salt page_sha256 must be a string without NUL bytes"
+            )
+        h.update(b"\x00")
+        h.update(sha.strip().lower().encode("utf-8"))
+    return f"{MONGRELKV_SALT_PREFIX}{h.hexdigest()}"
+
+
+def escape_standard_cache_salt(salt: str) -> str:
+    """Escape any standard request `cache_salt` attempting to spoof `mongrelkv:`."""
+    if salt.startswith(MONGRELKV_SALT_PREFIX):
+        return f"{STANDARD_SALT_ESCAPE_PREFIX}{salt}"
+    return salt
+
+
 def compute_mongrelkv_cache_key(
     *,
     model_key: Any,
@@ -1353,28 +2073,23 @@ def compute_mongrelkv_cache_key(
     tenant_id: Optional[str] = None,
     pos_offset: int = 0,
 ) -> Tuple[Any, str]:
-    """Build an isolated cache namespace key that never collides with text-prefix keys."""
-    payload = json.dumps(
-        {
-            "kind": "mongrelkv_v1",
-            "page_sha256": _normalize_hex_digest(page_sha256, "page_sha256"),
-            "system_prompt_sha256": (
-                _normalize_hex_digest(system_prompt_sha256, "system_prompt_sha256")
-                if system_prompt_sha256 is not None
-                else None
-            ),
-            "base_fingerprint": (
-                _normalize_hex_digest(base_fingerprint, "base_fingerprint")
-                if base_fingerprint is not None
-                else None
-            ),
-            "tenant_id": tenant_id,
-            "pos_offset": int(pos_offset),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return (model_key, "mongrelkv:" + hashlib.sha256(payload).hexdigest())
+    """Build an isolated cache namespace key using the canonical `spec/SECURITY.md §5` salt."""
+    salt = compute_prefix_cache_isolation_salt(
+        tenant_id or "",
+        [_normalize_hex_digest(page_sha256, "page_sha256")],
+        system_prompt_sha256=(
+            _normalize_hex_digest(system_prompt_sha256, "system_prompt_sha256")
+            if system_prompt_sha256 is not None
+            else None
+        ),
+        base_fingerprint=(
+            _normalize_hex_digest(base_fingerprint, "base_fingerprint")
+            if base_fingerprint is not None
+            else None
+        ),
+        pos_offset=pos_offset,
+    )
+    return (model_key, salt)
 
 
 @dataclass(frozen=True)
@@ -1398,20 +2113,47 @@ class LoadedMongrelKVPage:
 
     @property
     def base_fingerprint(self) -> Optional[str]:
+        """Authenticated V/O basis digest (`manifest.base_fingerprint.vo_basis_sha256` ONLY)."""
         if isinstance(self.manifest, Mapping):
             bfp_obj = self.manifest.get("base_fingerprint")
             if isinstance(bfp_obj, Mapping):
                 vo = bfp_obj.get("vo_basis_sha256")
                 if isinstance(vo, str) and vo.strip():
                     return vo.strip().lower()
-            for key in ("base_fingerprint", "vo_basis_sha256", "model_fingerprint"):
-                val = self.manifest.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip().lower()
+        return None
+
+    @property
+    def is_oscar_rv_folded(self) -> Optional[bool]:
+        if isinstance(self.manifest, Mapping):
+            bfp_obj = self.manifest.get("base_fingerprint")
+            if isinstance(bfp_obj, Mapping):
+                val = bfp_obj.get("is_oscar_rv_folded")
+                if isinstance(val, bool):
+                    return val
+        return None
+
+    @property
+    def model_fingerprint(self) -> Optional[str]:
         env = getattr(self.page, "envelope", None)
         if isinstance(env, HybridEnvelope):
             return env.model_fingerprint.hex()
+        if isinstance(self.manifest, Mapping):
+            val = self.manifest.get("model_fingerprint")
+            if isinstance(val, str) and val.strip():
+                return val.strip()
         return None
+
+    @property
+    def captured_token_origin(self) -> int:
+        if isinstance(self.manifest, Mapping):
+            val = self.manifest.get("captured_token_origin")
+            if val is not None:
+                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                    raise MongrelKVSecurityError(
+                        f"manifest.captured_token_origin must be non-negative int, got {val!r}"
+                    )
+                return val
+        return 0
 
 
 def verify_page_security(
@@ -1424,11 +2166,23 @@ def verify_page_security(
     expected_sha256: Optional[str] = None,
     expected_system_prompt_sha256: Optional[str] = None,
     expected_base_fingerprint: Optional[Union[str, bytes]] = None,
+    expected_is_oscar_rv_folded: Optional[bool] = None,
+    expected_model_fingerprint: Optional[Union[str, bytes]] = None,
     expected_tokenizer_fingerprint: Optional[Union[str, bytes]] = None,
     expected_adapter_fingerprint: Optional[Union[str, bytes]] = None,
+    expected_prefix_token_sha256: Optional[Union[str, bytes]] = None,
     hmac_key: Optional[Union[bytes, str]] = None,
+    require_manifest: bool = False,
+    require_checksum: bool = False,
+    require_system_prompt_sha256: bool = False,
+    require_base_fingerprint: bool = False,
+    require_complete_hybrid_contract: bool = False,
+    expected_principal_scope: Optional[Tuple[int, int]] = None,
+    min_policy_generation: Optional[int] = None,
+    min_transaction_generation: Optional[int] = None,
+    current_unix_ts: Optional[int] = None,
 ) -> Tuple[str, int]:
-    """Enforce fail-closed CRC32, SHA-256, HMAC, manifest, system_prompt, and fingerprint checks."""
+    """Enforce fail-closed CRC32, SHA-256, HMAC, manifest, system_prompt, and provenance checks."""
     from .chsp import CascadeStatePage
     from .mhsp import Qwen4StatePage
     from .mkkv import KvQuantKind, MongrelKVPage
@@ -1443,36 +2197,61 @@ def verify_page_security(
         if not hmac.compare_digest(blob_sha256, want_sha):
             raise MongrelKVIntegrityError("MongrelKV payload SHA-256 mismatch")
 
-    if hmac_key is not None:
-        if manifest is None:
-            raise MongrelKVSecurityError(
-                "Manifest HMAC key supplied but page has no sidecar manifest"
-            )
-        verify_manifest_hmac(manifest, hmac_key)
+    need_manifest_auth = (
+        require_manifest
+        or hmac_key is not None
+        or require_checksum
+        or expected_principal_scope is not None
+        or min_policy_generation is not None
+        or min_transaction_generation is not None
+        or current_unix_ts is not None
+    )
+    if need_manifest_auth and manifest is None:
+        raise MongrelKVSecurityError(
+            "Sidecar manifest is required by security policy but absent"
+        )
 
     if manifest is not None:
-        if not isinstance(manifest, Mapping):
-            raise MongrelKVSecurityError("MongrelKV manifest must be a JSON object")
+        _validate_closed_manifest_schema(manifest)
+        if hmac_key is not None:
+            verify_manifest_hmac(manifest, hmac_key)
         if "enable_thinking" in manifest:
             et = manifest["enable_thinking"]
             if et is not None and et is not False:
                 raise MongrelKVSecurityError(
                     f"MongrelKV manifest enable_thinking must be false or null, got {et!r}"
                 )
-        for crc_key in ("payload_crc32", "crc32"):
-            if manifest.get(crc_key) is not None:
-                verify_crc32(raw_blob, manifest[crc_key])
-        for sha_key in ("payload_sha256", "sha256"):
-            if manifest.get(sha_key) is not None:
-                want_msha = _normalize_hex_digest(manifest[sha_key], sha_key)
-                if not hmac.compare_digest(blob_sha256, want_msha):
-                    raise MongrelKVIntegrityError(
-                        f"MongrelKV manifest {sha_key} mismatch"
-                    )
-        if manifest.get("content_hash") is not None:
-            want_raw = _normalize_hex_digest(
-                manifest["content_hash"], "manifest.content_hash"
-            )
+        if (
+            "captured_token_origin" in manifest
+            and manifest["captured_token_origin"] is not None
+        ):
+            cto = manifest["captured_token_origin"]
+            if (
+                isinstance(cto, bool)
+                or not isinstance(cto, int)
+                or cto < 0
+                or cto > 0xFFFFFFFF
+            ):
+                raise MongrelKVSecurityError(
+                    f"MongrelKV manifest captured_token_origin must be uint32, got {cto!r}"
+                )
+
+        # Mandatory page-digest binding whenever HMAC authentication or require_checksum is active.
+        ch_raw = manifest.get("content_hash")
+        chk_raw = manifest.get("checksum")
+        has_ch = isinstance(ch_raw, str) and bool(ch_raw.strip())
+        has_chk = isinstance(chk_raw, str) and bool(chk_raw.strip())
+        if ch_raw is not None and not isinstance(ch_raw, str):
+            raise MongrelKVSecurityError("manifest.content_hash must be a string")
+        if chk_raw is not None and not isinstance(chk_raw, str):
+            raise MongrelKVSecurityError("manifest.checksum must be a string")
+        if hmac_key is not None or require_checksum:
+            if not has_ch or not has_chk:
+                raise MongrelKVSecurityError(
+                    "Authenticated / checksum-required manifest must bind non-empty content_hash and checksum"
+                )
+        if has_ch:
+            want_raw = _normalize_hex_digest(ch_raw, "manifest.content_hash")
             if raw_sidecar_bytes is None:
                 raise MongrelKVIntegrityError(
                     "MongrelKV manifest declares content_hash but sibling .raw payload is missing"
@@ -1481,8 +2260,8 @@ def verify_page_security(
                 raise MongrelKVIntegrityError(
                     "MongrelKV sibling .raw content_hash mismatch"
                 )
-        if manifest.get("checksum") is not None:
-            want_chk = _normalize_hex_digest(manifest["checksum"], "manifest.checksum")
+        if has_chk:
+            want_chk = _normalize_hex_digest(chk_raw, "manifest.checksum")
             if raw_sidecar_bytes is None:
                 raise MongrelKVIntegrityError(
                     "MongrelKV manifest declares combined checksum but sibling .raw payload is missing"
@@ -1492,41 +2271,71 @@ def verify_page_security(
                 raise MongrelKVIntegrityError(
                     "MongrelKV manifest combined checksum mismatch"
                 )
+
         if manifest.get("base_fingerprint") is not None:
             bfp_val = manifest["base_fingerprint"]
-            if isinstance(bfp_val, Mapping):
-                _validate_base_fingerprint_obj(bfp_val, "manifest.base_fingerprint")
-            elif isinstance(bfp_val, str):
-                _normalize_fingerprint_value(bfp_val, "manifest.base_fingerprint")
-            else:
+            if not isinstance(bfp_val, Mapping):
                 raise MongrelKVSecurityError(
-                    "MongrelKV manifest.base_fingerprint must be a string or BaseFingerprint object"
+                    "MongrelKV manifest.base_fingerprint must be a BaseFingerprint JSON object"
                 )
-        if manifest.get("vo_basis_sha256") is not None:
-            _normalize_hex_digest(
-                manifest["vo_basis_sha256"], "manifest.vo_basis_sha256"
+            _validate_base_fingerprint_obj(
+                bfp_val, "manifest.base_fingerprint", require_schema=False
             )
-        if (
-            "is_oscar_rv_folded" in manifest
-            and manifest["is_oscar_rv_folded"] is not None
-            and not isinstance(manifest["is_oscar_rv_folded"], bool)
-        ):
-            raise MongrelKVSecurityError(
-                "MongrelKV manifest.is_oscar_rv_folded must be a boolean"
-            )
+
+        if expected_principal_scope is not None:
+            ps = manifest.get("principal_scope")
+            if (
+                not isinstance(ps, (list, tuple))
+                or len(ps) != 2
+                or tuple(ps) != tuple(expected_principal_scope)
+            ):
+                raise MongrelKVSecurityError(
+                    f"Manifest principal_scope {ps!r} does not match authorized scope {expected_principal_scope!r}"
+                )
+        if min_policy_generation is not None:
+            pg = manifest.get("policy_generation", 0)
+            if (
+                isinstance(pg, bool)
+                or not isinstance(pg, int)
+                or pg < min_policy_generation
+            ):
+                raise MongrelKVSecurityError(
+                    f"Manifest policy_generation {pg!r} < required {min_policy_generation}"
+                )
+        if min_transaction_generation is not None:
+            tg = manifest.get("transaction_generation", 0)
+            if (
+                isinstance(tg, bool)
+                or not isinstance(tg, int)
+                or tg < min_transaction_generation
+            ):
+                raise MongrelKVSecurityError(
+                    f"Manifest transaction_generation {tg!r} < required {min_transaction_generation}"
+                )
+        if current_unix_ts is not None:
+            vf = manifest.get("valid_from_ts", 0)
+            vt = manifest.get("valid_to_ts", 0)
+            if (
+                isinstance(vf, bool)
+                or isinstance(vt, bool)
+                or not isinstance(vf, int)
+                or not isinstance(vt, int)
+                or current_unix_ts < vf
+                or (vt > 0 and current_unix_ts > vt)
+            ):
+                raise MongrelKVSecurityError(
+                    f"Manifest validity window [{vf}, {vt}] excludes timestamp {current_unix_ts}"
+                )
+
         if isinstance(page, MongrelKVPage):
-            if manifest.get("representation_kind") is not None:
-                if manifest["representation_kind"] != "mongrel_kv":
+            rep_k = manifest.get("representation_kind")
+            if isinstance(rep_k, str) and rep_k:
+                if rep_k != "mongrel_kv":
                     raise MongrelKVSecurityError(
-                        f"MongrelKV manifest representation_kind {manifest['representation_kind']!r} != 'mongrel_kv'"
+                        f"MongrelKV manifest representation_kind {rep_k!r} != 'mongrel_kv'"
                     )
-            if manifest.get("scope") is not None:
-                if manifest["scope"] != page.scope:
-                    raise MongrelKVSecurityError(
-                        f"MongrelKV manifest scope {manifest['scope']!r} != {page.scope!r}"
-                    )
-            if manifest.get("layer_set") is not None:
-                raw_ls = manifest["layer_set"]
+            raw_ls = manifest.get("layer_set")
+            if raw_ls is not None and raw_ls != []:
                 if not isinstance(raw_ls, list) or any(
                     isinstance(x, bool) or not isinstance(x, int) for x in raw_ls
                 ):
@@ -1545,19 +2354,21 @@ def verify_page_security(
                 exp_quants, exp_dtype = ("int8_g32",), "int8"
             else:
                 exp_quants, exp_dtype = ("int4_g32",), "int4"
-            if manifest.get("quantization") is not None:
-                if manifest["quantization"] not in exp_quants:
+            mq = manifest.get("quantization")
+            if isinstance(mq, str) and mq:
+                if mq not in exp_quants:
                     raise MongrelKVSecurityError(
-                        f"MongrelKV manifest quantization {manifest['quantization']!r} not in {exp_quants!r}"
+                        f"MongrelKV manifest quantization {mq!r} not in {exp_quants!r}"
                     )
-            if manifest.get("dtype") is not None:
-                if manifest["dtype"] != exp_dtype:
+            md = manifest.get("dtype")
+            if isinstance(md, str) and md:
+                if md != exp_dtype:
                     raise MongrelKVSecurityError(
-                        f"MongrelKV manifest dtype {manifest['dtype']!r} != {exp_dtype!r}"
+                        f"MongrelKV manifest dtype {md!r} != {exp_dtype!r}"
                     )
-            if manifest.get("shape") is not None:
+            raw_shape = manifest.get("shape")
+            if raw_shape is not None and raw_shape != []:
                 exp_shape = [len(page.layers), page.n_tokens, page.n_kv_heads]
-                raw_shape = manifest["shape"]
                 if (
                     not isinstance(raw_shape, list)
                     or any(
@@ -1569,6 +2380,10 @@ def verify_page_security(
                         f"MongrelKV manifest shape {raw_shape!r} != {exp_shape!r}"
                     )
         elif isinstance(page, (Qwen4StatePage, CascadeStatePage)):
+            if manifest.get("captured_token_origin") not in (None, 0):
+                raise MongrelKVSecurityError(
+                    f"Hybrid manifest captured_token_origin must be 0, got {manifest.get('captured_token_origin')!r}"
+                )
             exp_family = "qwen4" if isinstance(page, Qwen4StatePage) else "cascade"
             exp_rep = (
                 "qwen4_hybrid_state"
@@ -1579,12 +2394,10 @@ def verify_page_security(
                 raise MongrelKVSecurityError(
                     f"Hybrid manifest family {manifest['family']!r} != {exp_family!r}"
                 )
-            if (
-                manifest.get("representation_kind") is not None
-                and manifest["representation_kind"] != exp_rep
-            ):
+            rep_k = manifest.get("representation_kind")
+            if isinstance(rep_k, str) and rep_k and rep_k != exp_rep:
                 raise MongrelKVSecurityError(
-                    f"Hybrid manifest representation_kind {manifest['representation_kind']!r} != {exp_rep!r}"
+                    f"Hybrid manifest representation_kind {rep_k!r} != {exp_rep!r}"
                 )
             if manifest.get("n_pos") is not None:
                 m_npos = manifest["n_pos"]
@@ -1617,130 +2430,158 @@ def verify_page_security(
                         "Hybrid manifest prefix_token_sha256 does not match envelope"
                     )
 
-    if expected_system_prompt_sha256 is not None:
-        want_sys = _normalize_hex_digest(
-            expected_system_prompt_sha256, "expected_system_prompt_sha256"
-        )
-        got_sys = (
-            manifest.get("system_prompt_sha256")
-            if isinstance(manifest, Mapping)
-            else None
-        )
-        if not isinstance(got_sys, str) or not got_sys.strip():
+    # Mandatory manifest provenance for system_prompt_sha256.
+    m_sys = (
+        manifest.get("system_prompt_sha256") if isinstance(manifest, Mapping) else None
+    )
+    if m_sys is not None:
+        m_sys_norm = _normalize_hex_digest(m_sys, "manifest.system_prompt_sha256")
+    else:
+        m_sys_norm = None
+    if require_system_prompt_sha256 or expected_system_prompt_sha256 is not None:
+        if m_sys_norm is None:
             raise MongrelKVSecurityError(
                 "MongrelKV page missing required system_prompt_sha256 in manifest"
             )
-        got_sys_norm = _normalize_hex_digest(got_sys, "manifest.system_prompt_sha256")
-        if not hmac.compare_digest(got_sys_norm, want_sys):
-            raise MongrelKVSecurityError("MongrelKV system_prompt_sha256 mismatch")
+        if expected_system_prompt_sha256 is not None:
+            want_sys = _normalize_hex_digest(
+                expected_system_prompt_sha256, "expected_system_prompt_sha256"
+            )
+            if not hmac.compare_digest(m_sys_norm, want_sys):
+                raise MongrelKVSecurityError("MongrelKV system_prompt_sha256 mismatch")
 
-    if expected_base_fingerprint is not None:
-        want_base = _normalize_fingerprint_value(
-            expected_base_fingerprint, "expected_base_fingerprint"
+    # Mandatory manifest nested base_fingerprint provenance (NEVER falls back to hybrid envelope or model_fingerprint!).
+    need_bfp = (
+        require_base_fingerprint
+        or expected_base_fingerprint is not None
+        or expected_is_oscar_rv_folded is not None
+    )
+    if need_bfp:
+        bfp_obj = (
+            manifest.get("base_fingerprint") if isinstance(manifest, Mapping) else None
         )
-        checked = False
-        if isinstance(page, (Qwen4StatePage, CascadeStatePage)):
-            page.envelope.verify_fingerprints(expected_model=want_base)
-            checked = True
-        if isinstance(manifest, Mapping):
-            bfp_obj = manifest.get("base_fingerprint")
-            if isinstance(bfp_obj, Mapping):
-                schema = bfp_obj.get("schema")
-                if (
-                    schema is not None
-                    and schema not in SUPPORTED_BASE_FINGERPRINT_SCHEMAS
-                ):
-                    raise MongrelKVSecurityError(
-                        f"Unsupported nested manifest base_fingerprint schema {schema!r}"
-                    )
-                if "is_oscar_rv_folded" in bfp_obj and not isinstance(
-                    bfp_obj["is_oscar_rv_folded"], bool
-                ):
-                    raise MongrelKVSecurityError(
-                        "manifest.base_fingerprint.is_oscar_rv_folded must be a boolean"
-                    )
-                vo_val = bfp_obj.get("vo_basis_sha256")
-                if not isinstance(vo_val, str) or not vo_val.strip():
-                    raise MongrelKVSecurityError(
-                        "manifest.base_fingerprint object missing vo_basis_sha256"
-                    )
-                got_vo = _normalize_fingerprint_value(
-                    vo_val, "manifest.base_fingerprint.vo_basis_sha256"
+        if not isinstance(bfp_obj, Mapping):
+            raise MongrelKVSecurityError(
+                "base_fingerprint verification requires nested manifest.base_fingerprint provenance"
+            )
+        if require_base_fingerprint or expected_base_fingerprint is not None:
+            vo_val = bfp_obj.get("vo_basis_sha256")
+            if not isinstance(vo_val, str) or not vo_val.strip():
+                raise MongrelKVSecurityError(
+                    "manifest.base_fingerprint missing required vo_basis_sha256"
+                )
+            got_vo = _normalize_hex_digest(
+                vo_val, "manifest.base_fingerprint.vo_basis_sha256"
+            )
+            if expected_base_fingerprint is not None:
+                want_base = _normalize_hex_digest(
+                    expected_base_fingerprint, "expected_base_fingerprint"
                 )
                 if not hmac.compare_digest(got_vo, want_base):
                     raise MongrelKVSecurityError(
                         "MongrelKV manifest.base_fingerprint.vo_basis_sha256 does not match expected base_fingerprint"
                     )
-                checked = True
-            explicit_keys = [
-                key
-                for key in ("base_fingerprint", "vo_basis_sha256")
-                if isinstance(manifest.get(key), str) and manifest.get(key).strip()
-            ]
-            keys_to_check = explicit_keys or (
-                ["model_fingerprint"]
-                if not checked
-                and isinstance(manifest.get("model_fingerprint"), str)
-                and manifest.get("model_fingerprint").strip()
-                else []
-            )
-            for key in keys_to_check:
-                got_norm = _normalize_fingerprint_value(
-                    manifest[key], f"manifest.{key}"
+        if expected_is_oscar_rv_folded is not None:
+            if not isinstance(expected_is_oscar_rv_folded, bool):
+                raise MongrelKVSecurityError(
+                    "expected_is_oscar_rv_folded must be a boolean"
                 )
-                if not hmac.compare_digest(got_norm, want_base):
-                    raise MongrelKVSecurityError(
-                        f"MongrelKV {key} does not match expected base_fingerprint"
-                    )
-                checked = True
-        if not checked:
-            raise MongrelKVSecurityError(
-                "MongrelKV page missing base/model fingerprint required by verification policy"
-            )
+            if bfp_obj.get("is_oscar_rv_folded") is not expected_is_oscar_rv_folded:
+                raise MongrelKVSecurityError(
+                    f"manifest.base_fingerprint.is_oscar_rv_folded ({bfp_obj.get('is_oscar_rv_folded')!r}) "
+                    f"!= expected {expected_is_oscar_rv_folded!r}"
+                )
 
-    if expected_tokenizer_fingerprint is not None:
-        want_tok = _normalize_fingerprint_value(
-            expected_tokenizer_fingerprint, "expected_tokenizer_fingerprint"
+    # Separate serving-contract verification (model / tokenizer / adapter / prefix_token_sha256).
+    is_hybrid = isinstance(page, (Qwen4StatePage, CascadeStatePage))
+    if is_hybrid:
+        if require_complete_hybrid_contract and (
+            expected_model_fingerprint is None
+            or expected_tokenizer_fingerprint is None
+            or expected_adapter_fingerprint is None
+            or expected_prefix_token_sha256 is None
+        ):
+            raise MongrelKVSecurityError(
+                "Complete hybrid serving contract requires expected model, tokenizer, adapter, and prefix_token_sha256"
+            )
+        page.envelope.verify_fingerprints(
+            expected_model=expected_model_fingerprint,
+            expected_tokenizer=expected_tokenizer_fingerprint,
+            expected_adapter=expected_adapter_fingerprint,
+            expected_prefix_token_sha256=expected_prefix_token_sha256,
         )
-        checked_tok = False
-        if isinstance(page, (Qwen4StatePage, CascadeStatePage)):
-            page.envelope.verify_fingerprints(
-                expected_model=None, expected_tokenizer=want_tok
+    else:
+        if expected_model_fingerprint is not None:
+            want_m = _normalize_fingerprint_value(
+                expected_model_fingerprint, "expected_model_fingerprint"
             )
-            checked_tok = True
-        if isinstance(manifest, Mapping) and manifest.get("tokenizer_fingerprint"):
-            got_tok = _normalize_fingerprint_value(
-                manifest["tokenizer_fingerprint"], "manifest.tokenizer_fingerprint"
+            got_m = (
+                manifest.get("model_fingerprint")
+                if isinstance(manifest, Mapping)
+                else None
             )
-            if not hmac.compare_digest(got_tok, want_tok):
+            if not isinstance(got_m, str) or not got_m.strip():
+                raise MongrelKVSecurityError(
+                    "MongrelKV page missing model_fingerprint in manifest"
+                )
+            if not hmac.compare_digest(
+                _normalize_fingerprint_value(got_m, "manifest.model_fingerprint"),
+                want_m,
+            ):
+                raise MongrelKVSecurityError("MongrelKV model_fingerprint mismatch")
+        if expected_tokenizer_fingerprint is not None:
+            want_tok = _normalize_fingerprint_value(
+                expected_tokenizer_fingerprint, "expected_tokenizer_fingerprint"
+            )
+            got_tok = (
+                manifest.get("tokenizer_fingerprint")
+                if isinstance(manifest, Mapping)
+                else None
+            )
+            if not isinstance(got_tok, str) or not got_tok.strip():
+                raise MongrelKVSecurityError(
+                    "MongrelKV page missing tokenizer_fingerprint in manifest"
+                )
+            if not hmac.compare_digest(
+                _normalize_fingerprint_value(got_tok, "manifest.tokenizer_fingerprint"),
+                want_tok,
+            ):
                 raise MongrelKVSecurityError("MongrelKV tokenizer_fingerprint mismatch")
-            checked_tok = True
-        if not checked_tok:
-            raise MongrelKVSecurityError(
-                "MongrelKV page missing tokenizer_fingerprint required by verification policy"
+        if expected_adapter_fingerprint is not None:
+            want_adp = _normalize_fingerprint_value(
+                expected_adapter_fingerprint, "expected_adapter_fingerprint"
             )
-
-    if expected_adapter_fingerprint is not None:
-        want_adp = _normalize_fingerprint_value(
-            expected_adapter_fingerprint, "expected_adapter_fingerprint"
-        )
-        checked_adp = False
-        if isinstance(page, (Qwen4StatePage, CascadeStatePage)):
-            page.envelope.verify_fingerprints(
-                expected_model=None, expected_adapter=want_adp
+            got_adp = (
+                manifest.get("adapter_fingerprint")
+                if isinstance(manifest, Mapping)
+                else None
             )
-            checked_adp = True
-        if isinstance(manifest, Mapping) and manifest.get("adapter_fingerprint"):
-            got_adp = _normalize_fingerprint_value(
-                manifest["adapter_fingerprint"], "manifest.adapter_fingerprint"
-            )
-            if not hmac.compare_digest(got_adp, want_adp):
+            if not isinstance(got_adp, str) or not got_adp.strip():
+                raise MongrelKVSecurityError(
+                    "MongrelKV page missing adapter_fingerprint in manifest"
+                )
+            if not hmac.compare_digest(
+                _normalize_fingerprint_value(got_adp, "manifest.adapter_fingerprint"),
+                want_adp,
+            ):
                 raise MongrelKVSecurityError("MongrelKV adapter_fingerprint mismatch")
-            checked_adp = True
-        if not checked_adp:
-            raise MongrelKVSecurityError(
-                "MongrelKV page missing adapter_fingerprint required by verification policy"
+        if expected_prefix_token_sha256 is not None:
+            want_pre = _normalize_hex_digest(
+                expected_prefix_token_sha256, "expected_prefix_token_sha256"
             )
+            got_pre = (
+                manifest.get("prefix_token_sha256")
+                if isinstance(manifest, Mapping)
+                else None
+            )
+            if not isinstance(got_pre, str) or not got_pre.strip():
+                raise MongrelKVSecurityError(
+                    "MongrelKV page missing prefix_token_sha256 in manifest"
+                )
+            if not hmac.compare_digest(
+                _normalize_hex_digest(got_pre, "manifest.prefix_token_sha256"), want_pre
+            ):
+                raise MongrelKVSecurityError("MongrelKV prefix_token_sha256 mismatch")
 
     return blob_sha256, blob_crc32
 
@@ -1803,14 +2644,74 @@ def load_mongrelkv_page(
     expected_sha256: Optional[str] = None,
     expected_system_prompt_sha256: Optional[str] = None,
     expected_base_fingerprint: Optional[Union[str, bytes]] = None,
+    expected_is_oscar_rv_folded: Optional[bool] = None,
+    expected_model_fingerprint: Optional[Union[str, bytes]] = None,
     expected_tokenizer_fingerprint: Optional[Union[str, bytes]] = None,
     expected_adapter_fingerprint: Optional[Union[str, bytes]] = None,
+    expected_prefix_token_sha256: Optional[Union[str, bytes]] = None,
     hmac_key: Optional[Union[bytes, str]] = None,
+    require_manifest: bool = False,
+    require_checksum: bool = False,
+    require_system_prompt_sha256: bool = False,
+    require_base_fingerprint: bool = False,
+    require_complete_hybrid_contract: bool = False,
+    expected_principal_scope: Optional[Tuple[int, int]] = None,
+    min_policy_generation: Optional[int] = None,
+    min_transaction_generation: Optional[int] = None,
+    current_unix_ts: Optional[int] = None,
     strict_bolt_geometry: bool = False,
 ) -> LoadedMongrelKVPage:
-    """Load, parse, and verify a MongrelKV (`.mkkv`, `MHSP`, or `CHSP`) page from disk."""
+    """Load, parse, and verify a MongrelKV (`.mkkv`, `MHSP`, or `CHSP`) page from disk.
+
+    When `allowed_dir` is provided, all opens (page, sibling `.manifest.json`, and `.raw`
+    sidecar) use descriptor-pinned `openat(..., O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`
+    eliminating intermediate-directory TOCTOU races.
+    """
+    manifest_obj: Optional[Dict[str, Any]] = None
+    raw_sidecar_bytes: Optional[bytes] = None
+
     if allowed_dir is not None:
-        resolved = resolve_mongrelkv_page_path(str(path), allowed_dir)
+        parent_fd, leaf, resolved = _open_confined_parent_dirfd(allowed_dir, str(path))
+        try:
+            raw_blob = _read_confined_leaf(
+                parent_fd, leaf, MAX_MONGREL_KV_BLOB_BYTES, str(path), optional=False
+            )
+            assert raw_blob is not None
+            stem = Path(leaf).stem
+            raw_sidecar_bytes = _read_confined_leaf(
+                parent_fd,
+                f"{stem}.raw",
+                MAX_MONGREL_KV_BLOB_BYTES,
+                f"{stem}.raw",
+                optional=True,
+            )
+            if manifest_path is None:
+                raw_manifest = _read_confined_leaf(
+                    parent_fd,
+                    f"{stem}.manifest.json",
+                    MAX_MANIFEST_BYTES,
+                    f"{stem}.manifest.json",
+                    optional=True,
+                )
+                if raw_manifest is None:
+                    raw_manifest = _read_confined_leaf(
+                        parent_fd,
+                        f"{leaf}.manifest.json",
+                        MAX_MANIFEST_BYTES,
+                        f"{leaf}.manifest.json",
+                        optional=True,
+                    )
+                if raw_manifest is not None:
+                    manifest_obj = parse_strict_json_object(
+                        raw_manifest, f"{stem}.manifest.json"
+                    )
+        finally:
+            os.close(parent_fd)
+        if manifest_path is not None:
+            raw_manifest, _ = _read_confined_file(
+                allowed_dir, str(manifest_path), MAX_MANIFEST_BYTES
+            )
+            manifest_obj = parse_strict_json_object(raw_manifest, str(manifest_path))
     else:
         resolved = Path(path)
         try:
@@ -1819,89 +2720,47 @@ def load_mongrelkv_page(
             raise MongrelKVValidationError(f"MongrelKV page not found: {path}") from exc
         if stat.S_ISLNK(st.st_mode):
             raise MongrelKVSecurityError(f"Refusing to open symlinked file: {path}")
+        raw_blob = _read_bounded_regular_file(resolved, MAX_MONGREL_KV_BLOB_BYTES)
 
-    raw_blob = _read_bounded_regular_file(resolved, MAX_MONGREL_KV_BLOB_BYTES)
+        mpath: Optional[Path] = (
+            Path(manifest_path) if manifest_path is not None else None
+        )
+        rpath: Optional[Path] = None
+        if mpath is None:
+            mpath, rpath = _discover_sidecar_manifest(resolved)
+        else:
+            rpath = resolved.with_suffix(".raw")
+            if not _path_exists_no_follow(rpath):
+                rpath = None
+        if mpath is not None:
+            try:
+                mst = os.lstat(mpath)
+            except OSError as exc:
+                raise MongrelKVSecurityError(
+                    f"Sidecar manifest not found: {mpath}"
+                ) from exc
+            if stat.S_ISLNK(mst.st_mode):
+                raise MongrelKVSecurityError(
+                    f"Refusing to open symlinked sidecar manifest: {mpath}"
+                )
+            raw_manifest = _read_bounded_regular_file(mpath, MAX_MANIFEST_BYTES)
+            manifest_obj = parse_strict_json_object(raw_manifest, str(mpath))
+        if rpath is not None:
+            try:
+                rst = os.lstat(rpath)
+            except OSError as exc:
+                raise MongrelKVSecurityError(
+                    f"Sidecar .raw file not found: {rpath}"
+                ) from exc
+            if stat.S_ISLNK(rst.st_mode):
+                raise MongrelKVSecurityError(
+                    f"Refusing to open symlinked sidecar .raw file: {rpath}"
+                )
+            raw_sidecar_bytes = _read_bounded_regular_file(
+                rpath, MAX_MONGREL_KV_BLOB_BYTES
+            )
+
     page = parse_mongrelkv_page(raw_blob, strict_bolt_geometry=strict_bolt_geometry)
-
-    manifest_obj: Optional[Dict[str, Any]] = None
-    raw_sidecar_bytes: Optional[bytes] = None
-    mpath: Optional[Path] = Path(manifest_path) if manifest_path is not None else None
-    rpath: Optional[Path] = None
-    if mpath is None:
-        mpath, rpath = _discover_sidecar_manifest(resolved)
-    else:
-        rpath = resolved.with_suffix(".raw")
-        if not _path_exists_no_follow(rpath):
-            rpath = None
-    if mpath is not None:
-        try:
-            mst = os.lstat(mpath)
-        except OSError as exc:
-            raise MongrelKVSecurityError(
-                f"Sidecar manifest not found: {mpath}"
-            ) from exc
-        if stat.S_ISLNK(mst.st_mode):
-            raise MongrelKVSecurityError(
-                f"Refusing to open symlinked sidecar manifest: {mpath}"
-            )
-        if allowed_dir is not None:
-            allowed_root = Path(allowed_dir).resolve(strict=True)
-            mpath_resolved = mpath.resolve(strict=True)
-            if not mpath_resolved.is_relative_to(allowed_root):
-                raise MongrelKVSecurityError(
-                    "Sidecar manifest path escapes allowed MongrelKV directory"
-                )
-            rel_m = mpath_resolved.relative_to(allowed_root)
-            # Also reject any symlink components along the relative path inside allowed_root.
-            m_cur = allowed_root
-            if mpath.is_absolute():
-                raw_rel_m = None
-                for base_dir in (allowed_root, Path(allowed_dir)):
-                    try:
-                        raw_rel_m = mpath.relative_to(base_dir)
-                        break
-                    except ValueError:
-                        continue
-                if raw_rel_m is None:
-                    raw_rel_m = rel_m
-            else:
-                raw_rel_m = mpath
-            for part in raw_rel_m.parts:
-                if part in ("..", ".", ""):
-                    raise MongrelKVSecurityError(
-                        "Sidecar manifest path contains forbidden traversal component"
-                    )
-                m_cur = m_cur / part
-                if stat.S_ISLNK(os.lstat(m_cur).st_mode):
-                    raise MongrelKVSecurityError(
-                        f"Refusing symlink component in sidecar manifest path: {mpath}"
-                    )
-        raw_manifest = _read_bounded_regular_file(mpath, 4 * 1024 * 1024)
-        try:
-            manifest_obj = json.loads(raw_manifest.decode("utf-8"))
-        except Exception as exc:
-            raise MongrelKVSecurityError(
-                f"Malformed sidecar manifest {mpath}: {exc}"
-            ) from exc
-    if rpath is not None:
-        try:
-            rst = os.lstat(rpath)
-        except OSError as exc:
-            raise MongrelKVSecurityError(
-                f"Sidecar .raw file not found: {rpath}"
-            ) from exc
-        if stat.S_ISLNK(rst.st_mode):
-            raise MongrelKVSecurityError(
-                f"Refusing to open symlinked sidecar .raw file: {rpath}"
-            )
-        if allowed_dir is not None:
-            allowed_root = Path(allowed_dir).resolve(strict=True)
-            if not rpath.resolve(strict=True).is_relative_to(allowed_root):
-                raise MongrelKVSecurityError(
-                    "Sidecar .raw path escapes allowed MongrelKV directory"
-                )
-        raw_sidecar_bytes = _read_bounded_regular_file(rpath, MAX_MONGREL_KV_BLOB_BYTES)
-
     blob_sha256, blob_crc32 = verify_page_security(
         raw_blob,
         page,
@@ -1911,9 +2770,21 @@ def load_mongrelkv_page(
         expected_sha256=expected_sha256,
         expected_system_prompt_sha256=expected_system_prompt_sha256,
         expected_base_fingerprint=expected_base_fingerprint,
+        expected_is_oscar_rv_folded=expected_is_oscar_rv_folded,
+        expected_model_fingerprint=expected_model_fingerprint,
         expected_tokenizer_fingerprint=expected_tokenizer_fingerprint,
         expected_adapter_fingerprint=expected_adapter_fingerprint,
+        expected_prefix_token_sha256=expected_prefix_token_sha256,
         hmac_key=hmac_key,
+        require_manifest=require_manifest,
+        require_checksum=require_checksum,
+        require_system_prompt_sha256=require_system_prompt_sha256,
+        require_base_fingerprint=require_base_fingerprint,
+        require_complete_hybrid_contract=require_complete_hybrid_contract,
+        expected_principal_scope=expected_principal_scope,
+        min_policy_generation=min_policy_generation,
+        min_transaction_generation=min_transaction_generation,
+        current_unix_ts=current_unix_ts,
     )
     return LoadedMongrelKVPage(
         page=page,
@@ -1923,3 +2794,15 @@ def load_mongrelkv_page(
         manifest=manifest_obj,
         source_path=resolved,
     )
+
+
+def load_trusted_local_mongrelkv_page(
+    path: Union[str, Path],
+    **kwargs: Any,
+) -> LoadedMongrelKVPage:
+    """Explicitly load an administrator-configured local page path (never for untrusted request paths)."""
+    if kwargs.get("allowed_dir") is not None:
+        raise MongrelKVSecurityError(
+            "Use load_mongrelkv_page(..., allowed_dir=...) for confined untrusted paths"
+        )
+    return load_mongrelkv_page(path, allowed_dir=None, **kwargs)

@@ -63,6 +63,7 @@ from mongrelkv import (
     encode_chsp,
     encode_hybrid_kv_tensor,
     encode_mhsp,
+    encode_mkkv_v1,
     encode_mkkv_v2,
     parse_chsp,
     parse_mhsp,
@@ -244,14 +245,113 @@ class TestMongrelKVMlxAdapter(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+
+            def _canon_manifest(**overrides):
+                m = {
+                    "memory_id": 1,
+                    "revision_id": 1,
+                    "parent_id": None,
+                    "lineage_id": 1,
+                    "principal_scope": [1, 1],
+                    "policy_generation": 1,
+                    "transaction_generation": 1,
+                    "valid_from_ts": 0,
+                    "valid_to_ts": 0,
+                    "content_hash": "",
+                    "source_byte_ranges": [],
+                    "tokenizer_fingerprint": "",
+                    "token_ids": [],
+                    "byte_token_map": [],
+                    "embedder_fingerprint": "",
+                    "representation_kind": "mongrel_kv",
+                    "model_fingerprint": "",
+                    "adapter_fingerprint": None,
+                    "layer_set": [5, 11, 17, 23],
+                    "shape": [4, len(page_tokens), 2],
+                    "dtype": "mixed_v2",
+                    "quantization": "mixed_v2",
+                    "position_contract": "rope_origin_0",
+                    "payload_reference": "ok.mkkv",
+                    "checksum": "",
+                }
+                m.update(overrides)
+                return m
+
             (page_dir / "ok.mkkv").write_bytes(mkkv_blob)
             (page_dir / "ok.manifest.json").write_text(
-                json.dumps({"vo_basis_sha256": good_fp}), encoding="utf-8"
+                json.dumps(
+                    _canon_manifest(
+                        base_fingerprint={
+                            "schema": BASE_FINGERPRINT_SCHEMA_V2,
+                            "vo_basis_sha256": good_fp,
+                        }
+                    )
+                ),
+                encoding="utf-8",
             )
             (page_dir / "bad_fp.mkkv").write_bytes(mkkv_blob)
             (page_dir / "bad_fp.manifest.json").write_text(
-                json.dumps({"vo_basis_sha256": bad_fp}), encoding="utf-8"
+                json.dumps(
+                    _canon_manifest(
+                        base_fingerprint={
+                            "schema": BASE_FINGERPRINT_SCHEMA_V2,
+                            "vo_basis_sha256": bad_fp,
+                        }
+                    )
+                ),
+                encoding="utf-8",
             )
+
+            # Negative pos_offset fails closed in generate_with_mongrelkv!
+            with self.assertRaises(MongrelKVValidationError):
+                generate_with_mongrelkv(
+                    model,
+                    _FakeTokenizer([1, 2, 3, 4, 5, 6]),
+                    "sys+user",
+                    page_dir / "ok.mkkv",
+                    pos_offset=-1,
+                    max_tokens=2,
+                )
+
+            # Stale reused SWA cache fails closed during sparse MKKV hydration!
+            stale_cache = model.make_cache()
+            _ = model(mx.array([[1, 2]], dtype=mx.int32), cache=stale_cache)
+            mx.eval([c.state for c in stale_cache])
+            # Reset only global caches to 0, leaving SWA layers stale at offset=2!
+            for lid in (5, 11, 17, 23):
+                stale_cache[lid].keys = None
+                stale_cache[lid].values = None
+                stale_cache[lid].offset = 0
+            with self.assertRaises(MongrelKVCompatibilityError):
+                hydrate_prompt_cache(
+                    model, stale_cache, parse_mkkv(mkkv_blob), pos_offset=0
+                )
+
+            # captured_token_origin > 0 with pos_offset=0 performs negative delta RoPE rebasing!
+            (page_dir / "origin10.mkkv").write_bytes(mkkv_blob)
+            (page_dir / "origin10.manifest.json").write_text(
+                json.dumps(
+                    _canon_manifest(
+                        captured_token_origin=10,
+                        base_fingerprint={
+                            "schema": BASE_FINGERPRINT_SCHEMA_V2,
+                            "vo_basis_sha256": good_fp,
+                        },
+                    )
+                ),
+                encoding="utf-8",
+            )
+            _, hyd_orig = generate_with_mongrelkv(
+                model,
+                _FakeTokenizer([1, 2, 3, 4, 5, 6]),
+                "sys+user",
+                page_dir / "origin10.mkkv",
+                pos_offset=4,
+                max_tokens=2,
+                return_hydration=True,
+            )
+            self.assertEqual(hyd_orig.extra_metadata["captured_token_origin"], 10)
+            self.assertEqual(hyd_orig.extra_metadata["delta_pos"], -6)
 
             out_text, hyd = generate_with_mongrelkv(
                 model,
@@ -355,7 +455,36 @@ class TestMongrelKVMlxAdapter(unittest.TestCase):
                 ),
                 mx.default_stream(mx.default_device()),
             )
-            self.assertIsInstance(rq_bad.get(), MongrelKVSecurityError)
+            # Request supplying a matching forged mongrel_kv_base_fingerprint for bad_fp.mkkv
+            # MUST NOT disable automatic local model base-fingerprint enforcement!
+            gen_bypass = MongrelKVGenerationArguments(
+                model=ModelDescription(str(model_dir), "default_model", None),
+                sampling=SamplingArguments(0.0, 1.0, 0, 0.0, 0.0, 0.1),
+                logits=LogitsProcessorArguments(None, 0.0, 20, 0.0, 20, 0.0, 20),
+                stop_words=[],
+                max_tokens=2,
+                num_draft_tokens=0,
+                logprobs=False,
+                top_logprobs=-1,
+                seed=None,
+                chat_template_kwargs=None,
+                mongrel_kv=MongrelKVArguments(
+                    page="bad_fp.mkkv",
+                    pos_offset=4,
+                    base_fingerprint=bad_fp,
+                    from_request=True,
+                ),
+            )
+            rq_bypass = Queue()
+            rg._serve_single(
+                (
+                    rq_bypass,
+                    CompletionRequest("text", "sys+user", [], None, None),
+                    gen_bypass,
+                ),
+                mx.default_stream(mx.default_device()),
+            )
+            self.assertIsInstance(rq_bypass.get(), MongrelKVSecurityError)
 
     def test_qwen4_mhsp_and_cascade3_chsp_exact_continuation_parity(self):
         # 1. Qwen4 MHSP v1/v2 with live sparse QSAIndexer (n_pos=12 > budget=8) + PLE.
@@ -442,6 +571,10 @@ class TestMongrelKVMlxAdapter(unittest.TestCase):
             kv_type=Qwen4KvType.F16,
             has_mtp=0,
         )
+        qtok_hist = np.array(qprefix, dtype=np.int32)
+        qprefix_sha = hashlib.sha256(
+            np.ascontiguousarray(qtok_hist, dtype="<u4").tobytes()
+        ).digest()
         qpage = Qwen4StatePage(
             envelope=HybridEnvelope(
                 magic=MHSP_MAGIC,
@@ -454,7 +587,7 @@ class TestMongrelKVMlxAdapter(unittest.TestCase):
                 model_fingerprint=_fp(1),
                 tokenizer_fingerprint=_fp(2),
                 adapter_fingerprint=_fp(3),
-                prefix_token_sha256=_fp(4),
+                prefix_token_sha256=qprefix_sha,
             ),
             header=qh,
             layers=(
@@ -680,6 +813,290 @@ class TestMongrelKVMlxAdapter(unittest.TestCase):
             )
             h.handle_completion(CompletionRequest("text", "hi", [], None, None), [])
             self.assertEqual(codes, [expected_code])
+
+    def test_round2_audit_thinking_flat_rope_and_expired_swa_regressions(self):
+        from mongrelkv_mlx.cli import main as cli_main
+        from mongrelkv_mlx.hydrate import _infer_layer_rope_params
+
+        # 1. [P1-5a/b] _infer_layer_rope_params rejects YaRN / mscale / unsupported types on
+        #    BOTH flat cfg.rope_scaling AND flat non-nested cfg.rope_parameters!
+        class _DummyRoPE:
+            dims = 64
+            base = 10000.0
+            scale = 1.0
+            traditional = False
+
+        _DummyRoPE.__name__ = "RoPE"
+        for cfg in (
+            SimpleNamespace(
+                rope_scaling={"type": "yarn", "factor": 4.0, "mscale": 1.2}
+            ),
+            SimpleNamespace(
+                rope_parameters={"rope_type": "yarn", "factor": 2.0, "ext_factor": 1.0}
+            ),
+            SimpleNamespace(rope_scaling={"rope_type": "default", "factor": 2.0}),
+        ):
+            attn = SimpleNamespace(rope=_DummyRoPE(), config=cfg, is_sliding=False)
+            model = SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)], args=cfg)
+            with self.assertRaises(MongrelKVCompatibilityError):
+                _infer_layer_rope_params(model, 0, 64)
+
+        # 2. [P1-5c] prepare_and_hydrate_prompt_cache clears expired pre-window SWA entries
+        #    when pos_offset > 0 and page.n_tokens >= swa_cache.max_size.
+        mx.random.seed(99)
+        bolt_args = gemma4_text.ModelArgs(
+            model_type="gemma4_text",
+            hidden_size=32,
+            num_hidden_layers=24,
+            intermediate_size=64,
+            num_attention_heads=2,
+            head_dim=32,
+            global_head_dim=64,
+            num_key_value_heads=2,
+            num_global_key_value_heads=2,
+            vocab_size=64,
+            sliding_window=16,
+            sliding_window_pattern=6,
+            rope_parameters={
+                "full_attention": {
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 1_000_000.0,
+                    "rope_type": "proportional",
+                },
+                "sliding_attention": {
+                    "rope_theta": 10_000.0,
+                    "rope_type": "default",
+                },
+            },
+            layer_types=[
+                "full_attention" if lid in (5, 11, 17, 23) else "sliding_attention"
+                for lid in range(24)
+            ],
+            num_kv_shared_layers=0,
+            use_double_wide_mlp=False,
+            attention_k_eq_v=False,
+        )
+        bolt_model = gemma4_text.Model(bolt_args)
+        n_doc = 20  # >= sliding_window=16!
+        layers_kv = {
+            lid: (
+                np.zeros((n_doc, 2, 64), dtype=np.float32),
+                np.zeros((n_doc, 2, 64), dtype=np.float32),
+            )
+            for lid in (5, 11, 17, 23)
+        }
+        mkkv_page = parse_mkkv(
+            encode_mkkv_v1(
+                scope="fa_5_11_17_23",
+                quant=KvQuantKind.BF16,
+                n_tokens=n_doc,
+                n_kv_heads=2,
+                layers_kv=layers_kv,
+                strict_bolt_geometry=False,
+            ),
+            strict_bolt_geometry=False,
+        )
+        cache, cont, hyd = prepare_and_hydrate_prompt_cache(
+            bolt_model,
+            [1, 2, 3, 4, 5, 6],
+            mkkv_page,
+            pos_offset=4,
+            dtype=mx.float32,
+        )
+        self.assertEqual(cont, [5, 6])
+        self.assertEqual(hyd.pos_offset, 4)
+        self.assertEqual(cache[5].offset, 24)
+        # Every untouched SWA RotatingKVCache MUST be cleared (empty, offset == 0)!
+        self.assertTrue(isinstance(cache[0], RotatingKVCache))
+        self.assertTrue(cache[0].empty())
+        self.assertEqual(cache[0].offset, 0)
+
+        # 3. [P1-4] enable_thinking == true / reasoning mode rejected fail-closed in BOTH
+        #    server APIHandler, ResponseGenerator._serve_single, and CLI main!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            page_path = root / "p.mkkv"
+            page_path.write_bytes(
+                encode_mkkv_v1(
+                    scope="fa_5_11_17_23",
+                    quant=KvQuantKind.BF16,
+                    n_tokens=2,
+                    n_kv_heads=2,
+                    layers_kv={
+                        lid: (
+                            np.zeros((2, 2, 64), dtype=np.float32),
+                            np.zeros((2, 2, 64), dtype=np.float32),
+                        )
+                        for lid in (5, 11, 17, 23)
+                    },
+                    strict_bolt_geometry=False,
+                )
+            )
+            for bad_body, bad_server_tpl in (
+                (
+                    {
+                        "mongrel_kv_page": "p.mkkv",
+                        "chat_template_kwargs": {"enable_thinking": True},
+                    },
+                    {},
+                ),
+                (
+                    {"mongrel_kv_page": "p.mkkv", "enable_thinking": True},
+                    {},
+                ),
+                (
+                    {"mongrel_kv_page": "p.mkkv", "reasoning_effort": "high"},
+                    {},
+                ),
+                (
+                    {"mongrel_kv_page": "p.mkkv"},
+                    {"enable_thinking": True},
+                ),
+            ):
+                handler = MongrelKVAPIHandler.__new__(MongrelKVAPIHandler)
+                handler.body = bad_body
+                handler.response_generator = SimpleNamespace(
+                    cli_args=SimpleNamespace(
+                        mongrel_kv_dir=str(root),
+                        mongrel_kv_page=None,
+                        mongrel_kv_system_prompt_sha256=None,
+                        mongrel_kv_base_fingerprint=None,
+                        chat_template_args=bad_server_tpl,
+                    )
+                )
+                with self.assertRaises(ValueError):
+                    handler._validate_mongrel_kv_parameters()
+
+            # ResponseGenerator._serve_single rejects initial_state="reasoning".
+            fake_tok = SimpleNamespace(
+                has_thinking=True,
+                has_tool_calling=False,
+                tool_parser=None,
+                encode=lambda s, add_special_tokens=True: [1, 2],
+            )
+            gen = MongrelKVResponseGenerator.__new__(MongrelKVResponseGenerator)
+            gen.model_provider = SimpleNamespace(
+                model=bolt_model,
+                tokenizer=fake_tok,
+                draft_model=None,
+                model_key=None,
+                cli_args=SimpleNamespace(
+                    mongrel_kv_dir=str(root),
+                    mongrel_kv_hmac_key_file=None,
+                    chat_template_args={},
+                    prefill_step_size=64,
+                    kv_bits=None,
+                    kv_group_size=64,
+                    quantized_kv_start=0,
+                    model=None,
+                ),
+            )
+            gen._tokenize = lambda _t, _r, _a: ([1, 2], None, None, "reasoning", None)
+            rq: Queue = Queue()
+            req_args = MongrelKVGenerationArguments(
+                model=ModelDescription("m", "default_model", None),
+                sampling=SamplingArguments(0.0, 1.0, 0, 0.0, 0.0, 0.1),
+                logits=LogitsProcessorArguments(None, 0.0, 20, 0.0, 20, 0.0, 20),
+                stop_words=[],
+                max_tokens=4,
+                num_draft_tokens=0,
+                logprobs=False,
+                top_logprobs=-1,
+                seed=None,
+                chat_template_kwargs={},
+                mongrel_kv=MongrelKVArguments(page="p.mkkv", from_request=True),
+            )
+            gen._serve_single(
+                (rq, CompletionRequest("text", "hi", [], None, None), req_args),
+                mx.default_stream(mx.default_device()),
+            )
+            err = rq.get()
+            self.assertIsInstance(err, MongrelKVCompatibilityError)
+
+            # CLI rejects --chat-template-config '{"enable_thinking": true}' with --mongrel-kv-page.
+            with self.assertRaises(ValueError):
+                cli_main(
+                    [
+                        "--mongrel-kv-page",
+                        str(page_path),
+                        "--chat-template-config",
+                        '{"enable_thinking": true}',
+                    ]
+                )
+
+    def test_p1_5_transactional_rollback_idx_and_recurrent_caches(self):
+        """P1.5: Failed commit rolls back RotatingKVCache._idx and MHSP/CHSP recurrent slots."""
+        from mlx_lm.models.cache import KVCache
+        from mongrelkv.mkkv import SCOPE_LAYERS, is_global_layer
+
+        # 1. RotatingKVCache _idx rollback on MKKV failure during Phase-2 commit
+        all_lids = SCOPE_LAYERS["full_0_23"]
+        blob = encode_mkkv_v1(
+            scope="full_0_23",
+            quant=KvQuantKind.BF16,
+            n_tokens=2,
+            layers_kv={
+                lid: (
+                    np.zeros((2, 2, 32), dtype=np.float32),
+                    np.zeros((2, 2, 32), dtype=np.float32),
+                )
+                for lid in all_lids
+            },
+        )
+        page = parse_mkkv(blob)
+        # Pre-fill all layers to offset=2 so rot0 has non-zero _idx=2 before failing on rot1
+        cache = [
+            KVCache() if is_global_layer(lid) else RotatingKVCache(max_size=8)
+            for lid in range(max(all_lids) + 1)
+        ]
+        seed_kv = mx.zeros((1, 2, 2, 32), dtype=mx.bfloat16)
+        for c in cache:
+            c.update_and_fetch(seed_kv, seed_kv)
+        rot0 = cache[0]
+        rot1 = cache[1]
+        assert isinstance(rot0, RotatingKVCache) and isinstance(rot1, RotatingKVCache)
+        self.assertEqual(rot0.offset, 2)
+        self.assertEqual(rot0._idx, 2)
+        orig_u = rot1.update_and_fetch
+
+        def _boom(*_a, **_kw):
+            raise RuntimeError("injected commit failure")
+
+        rot1.update_and_fetch = _boom  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            hydrate_prompt_cache(
+                None,
+                cache,
+                page,
+                pos_offset=2,
+                captured_token_origin=2,
+            )
+        self.assertEqual(rot0.offset, 2)
+        self.assertEqual(rot0._idx, 2)
+        rot1.update_and_fetch = orig_u  # type: ignore[method-assign]
+
+        # 2. CHSP rollback restores Mamba ArraysCache slots when Attn update_and_fetch fails!
+        chsp_blob = (
+            Path(__file__).resolve().parents[3]
+            / "conformance"
+            / "positive"
+            / "chsp_v1.chsp"
+        ).read_bytes()
+        chsp_page = parse_chsp(chsp_blob)
+        chsp_caches = [
+            ArraysCache(size=2) if ch == ord("M") else KVCache()
+            for ch in chsp_page.header.layer_pattern
+            if ch in (ord("M"), ord("*"), ord("A"))
+        ]
+        m_cache = next(c for c in chsp_caches if isinstance(c, ArraysCache))
+        a_cache = next(c for c in chsp_caches if isinstance(c, KVCache))
+        a_cache.update_and_fetch = _boom  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            hydrate_prompt_cache(None, chsp_caches, chsp_page)
+        self.assertIsNone(m_cache[0])
+        self.assertIsNone(m_cache[1])
+        self.assertIsNone(a_cache.keys)
+        self.assertEqual(a_cache.offset, 0)
 
 
 if __name__ == "__main__":

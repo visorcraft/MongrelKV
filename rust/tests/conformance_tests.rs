@@ -3,15 +3,18 @@ use std::path::PathBuf;
 
 use mongrelkv::{
     compute_combined_page_checksum, compute_prefix_cache_isolation_salt, constant_time_eq,
-    crc32_ieee, decode_mkkv, dequantize_hybrid_kv_to_f32, dequantize_mkkv_page_to_f32,
-    dequantize_mkkv_tensor_to_f32, encode_mkkv_v1, encode_mkkv_v2, escape_standard_cache_salt,
-    f16_to_f32, f32_to_f16, hmac_sha256_hex, quantize_mkkv_tensor, read_base_fingerprint_file,
-    read_bounded_regular_file, rebase_rope_keys_f32, resolve_confined_path, sha256_hex,
-    verify_page_security, CascadeAttnLayer, CascadeHeader, CascadeKvType, CascadeMambaLayer,
-    CascadeStatePage, HybridEnvelope, HybridFamily, HybridRecurrentQuant, KvQuantKind,
-    MemoryPageManifest, MkkvLayer, MkkvPage, MongrelKvScope, PageFormat, PageSecurityPolicy,
-    Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState,
-    Qwen4StatePage, RopeStyle, BOLT_GLOBAL_HEAD_DIM, BOLT_KV_HEADS, MHSP_INDEXER_RING_ENTRIES,
+    crc32_ieee, decode_mkkv, decode_mkkv_with_options, dequantize_hybrid_kv_to_f32,
+    dequantize_mkkv_page_to_f32, dequantize_mkkv_tensor_to_f32, encode_mkkv_v1,
+    encode_mkkv_v1_with_options, encode_mkkv_v2, escape_standard_cache_salt, f16_to_f32,
+    f32_to_f16, hmac_sha256_hex, parse_manifest_json, quantize_f32_to_q8_0_bytes,
+    quantize_mkkv_tensor, read_base_fingerprint_file, read_bounded_regular_file,
+    read_confined_file, rebase_rope_keys_f32, resolve_confined_path, sha256_bytes, sha256_hex,
+    try_compute_prefix_cache_isolation_salt, verify_page_security, CascadeAttnLayer, CascadeHeader,
+    CascadeKvType, CascadeMambaLayer, CascadeStatePage, HybridEnvelope, HybridFamily,
+    HybridRecurrentQuant, KvQuantKind, MemoryPageManifest, MkkvLayer, MkkvPage, MongrelKvScope,
+    PageFormat, PageSecurityPolicy, PartialRopeDeltaTable, Qwen4GdnState, Qwen4Header,
+    Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage, RopeStyle,
+    BOLT_GLOBAL_HEAD_DIM, BOLT_KV_HEADS, MAX_ROPE_DELTA_POS, MHSP_INDEXER_RING_ENTRIES,
     MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN,
     MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
 };
@@ -302,10 +305,10 @@ fn conformance_security_hmac_bundle_and_negative_policies() {
         serde_json::from_slice(&fs::read(cdir.join("vectors.json")).expect("read vectors.json"))
             .expect("parse vectors.json");
 
-    // 1. Frozen Mindfall Rust HMAC-SHA256 golden manifest
+    // 1. Frozen Mindfall Rust HMAC-SHA256 golden manifest (compact AND pretty whitespace-varied)
     let hg = &vectors["security"]["hmac_golden"];
     let m_raw = fs::read(cdir.join(hg["manifest_path"].as_str().unwrap())).unwrap();
-    let manifest: MemoryPageManifest = serde_json::from_slice(&m_raw).unwrap();
+    let manifest = parse_manifest_json(&m_raw).unwrap();
     let key = hg["hmac_key_utf8"].as_str().unwrap().as_bytes();
     manifest.verify_hmac(key).unwrap();
     assert_eq!(
@@ -313,15 +316,71 @@ fn conformance_security_hmac_bundle_and_negative_policies() {
         hg["expected_hmac_hex"].as_str().unwrap()
     );
     assert!(manifest.verify_hmac(b"wrong-hmac-key").is_err());
+    let pretty_raw = fs::read(cdir.join(hg["pretty_manifest_path"].as_str().unwrap())).unwrap();
+    let pretty_manifest = parse_manifest_json(&pretty_raw).unwrap();
+    pretty_manifest.verify_hmac(key).unwrap();
+
+    // 1b. Cross-language cache-salt golden vector + Q8_0 direct-division boundary
+    let cs = &vectors["security"]["cache_salt_golden"];
+    let cs_pages: Vec<&str> = cs["page_sha256s"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let got_salt = try_compute_prefix_cache_isolation_salt(
+        cs["tenant_id"].as_str().unwrap(),
+        &cs_pages,
+        cs["system_prompt_sha256"].as_str(),
+        cs["base_fingerprint"].as_str(),
+        cs["pos_offset"].as_u64().unwrap() as u32,
+    )
+    .unwrap();
+    assert_eq!(got_salt, cs["expected_salt"].as_str().unwrap());
+
+    let q8b = &vectors["numeric_parity"]["q8_0_direct_division_boundary"];
+    let q8_in: Vec<f32> = q8b["input_f32_32"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap() as f32)
+        .collect();
+    let q8_out = quantize_f32_to_q8_0_bytes(&q8_in, "q8 boundary").unwrap();
+    assert_eq!(
+        mongrelkv::security::bytes_to_hex(&q8_out),
+        q8b["expected_q8_0_hex"].as_str().unwrap()
+    );
+
+    // 1c. Negative manifest vectors (unknown field, duplicate key, unbound HMAC manifest)
+    let unk_raw = fs::read(cdir.join("security/unknown_field_manifest.json")).unwrap();
+    assert!(parse_manifest_json(&unk_raw).is_err());
+    let dup_raw = fs::read(cdir.join("security/duplicate_key_manifest.json")).unwrap();
+    assert!(parse_manifest_json(&dup_raw).is_err());
 
     // 2. Complete bound security bundle
     let bb = &vectors["security"]["bound_bundle"];
     let page_bytes = fs::read(cdir.join(bb["page_path"].as_str().unwrap())).unwrap();
     let raw_bytes = fs::read(cdir.join(bb["raw_path"].as_str().unwrap())).unwrap();
-    let bm: MemoryPageManifest = serde_json::from_slice(
-        &fs::read(cdir.join(bb["manifest_path"].as_str().unwrap())).unwrap(),
+    let bm =
+        parse_manifest_json(&fs::read(cdir.join(bb["manifest_path"].as_str().unwrap())).unwrap())
+            .unwrap();
+    let unbound_raw = fs::read(cdir.join("security/unbound_hmac_manifest.json")).unwrap();
+    let unbound_m = parse_manifest_json(&unbound_raw).unwrap();
+    let unbound_pol = PageSecurityPolicy {
+        manifest_hmac_key: Some(bb["hmac_key_utf8"].as_str().unwrap().as_bytes().to_vec()),
+        ..Default::default()
+    };
+    assert!(verify_page_security(
+        &page_bytes,
+        &unbound_pol,
+        Some(&unbound_m),
+        Some(&raw_bytes),
+        None,
+        None,
+        None,
+        None,
     )
-    .unwrap();
+    .is_err());
     let bfp = read_base_fingerprint_file(&cdir.join(bb["base_fingerprint_path"].as_str().unwrap()))
         .unwrap();
     assert_eq!(
@@ -478,13 +537,14 @@ fn conformance_rope_vectors_match_tolerance_and_preserve_unrotated_bits() {
         let hd = entry["head_dim"].as_u64().unwrap() as usize;
         let rd = entry["rope_dim"].as_u64().unwrap() as usize;
         let base = entry["rope_base"].as_f64().unwrap();
+        let fscale = entry["freq_scale"].as_f64().unwrap();
         let delta = entry["delta_pos"].as_i64().unwrap() as i128;
         let tol = entry["max_abs_tol"].as_f64().unwrap() as f32;
 
         let inp = load_f32_le_file(&cdir.join(entry["input_f32_path"].as_str().unwrap()));
         let exp = load_f32_le_file(&cdir.join(entry["expected_f32_path"].as_str().unwrap()));
-        let got =
-            rebase_rope_keys_f32(&inp, hd, delta, rd, base, style, 1.0, None, false, 0.0).unwrap();
+        let got = rebase_rope_keys_f32(&inp, hd, delta, rd, base, style, fscale, None, false, 0.0)
+            .unwrap();
         assert_eq!(got.len(), exp.len(), "{id}");
         for (i, (&g, &e)) in got.iter().zip(exp.iter()).enumerate() {
             assert!((g - e).abs() <= tol, "{id}[{i}]: {g} vs {e}");
@@ -548,8 +608,8 @@ fn signed_int4_twos_complement_full_range_and_hybrid_compression_ratios() {
         n_kv_heads: 2,
         head_dim: 64,
         idx_hd: 16,
-        idx_kpool: 4,
-        ple_index: 0,
+        idx_kpool: 2,
+        ple_index: 1,
         hc: 1,
         gdn_nk: 4,
         gdn_nv: 16,
@@ -635,6 +695,11 @@ fn signed_int4_twos_complement_full_range_and_hybrid_compression_ratios() {
             }),
         },
     ];
+    let tok_hist = vec![1, 2, 3, 4];
+    let tok_hist_le: Vec<u8> = tok_hist
+        .iter()
+        .flat_map(|&t: &i32| (t as u32).to_le_bytes())
+        .collect();
     let q_page = Qwen4StatePage {
         envelope: HybridEnvelope::new(
             HybridFamily::Qwen4,
@@ -643,10 +708,10 @@ fn signed_int4_twos_complement_full_range_and_hybrid_compression_ratios() {
             [1; 32],
             [2; 32],
             [3; 32],
-            [4; 32],
+            sha256_bytes(&tok_hist_le),
         ),
         ple_conv: vec![0.0; q_hdr.ple_conv_elements().unwrap()],
-        tok_hist: vec![1, 2, 3, 4],
+        tok_hist,
         last_h_nextn: vec![0.0; q_hdr.nextn_elements().unwrap()],
         header: q_hdr,
         layers: q_layers,
@@ -671,9 +736,9 @@ fn signed_int4_twos_complement_full_range_and_hybrid_compression_ratios() {
         head_dim: 64,
         rope_dim: 0,
         ssm_conv_kernel: 4,
-        ssm_inner_size: 64,
+        ssm_inner_size: 256,
         ssm_n_groups: 2,
-        ssm_state_size: 32,
+        ssm_state_size: 128,
         ssm_n_heads: 8,
         ssm_head_dim: 32,
         kv_type: CascadeKvType::Q8_0,
@@ -785,9 +850,45 @@ fn path_confinement_symlink_traversal_and_isolation_salts() {
     assert!(constant_time_eq(b"abc", b"abc"));
     assert!(!constant_time_eq(b"abc", b"abd"));
     assert_eq!(
-        hmac_sha256_hex(b"key", b"The quick brown fox jumps over the lazy dog"),
+        hmac_sha256_hex(b"key", b"The quick brown fox jumps over the lazy dog").unwrap(),
         "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
     );
+    assert!(hmac_sha256_hex(b"", b"msg").is_err());
+
+    // Descriptor-pinned TOCTOU-free confined loader works on regular files & rejects escapes/symlinks.
+    assert_eq!(
+        read_confined_file(
+            std::path::Path::new("page.mkkv"),
+            std::slice::from_ref(&allowed),
+            64
+        )
+        .unwrap(),
+        b"payload"
+    );
+    assert!(read_confined_file(
+        std::path::Path::new("../outside/secret.mkkv"),
+        std::slice::from_ref(&allowed),
+        64
+    )
+    .is_err());
+    assert!(read_confined_file(
+        std::path::Path::new("page.mkkv"),
+        std::slice::from_ref(&allowed),
+        4
+    )
+    .is_err());
+    // Cache salt rejects embedded NUL bytes.
+    assert!(try_compute_prefix_cache_isolation_salt("t\0a", &["aa"], None, None, 0).is_err());
+    // Debug redacts HMAC key material.
+    let dbg_pol = format!(
+        "{:?}",
+        PageSecurityPolicy {
+            manifest_hmac_key: Some(b"super-secret-hmac-key".to_vec()),
+            ..Default::default()
+        }
+    );
+    assert!(!dbg_pol.contains("super-secret-hmac-key"));
+    assert!(dbg_pol.contains("[REDACTED]"));
 
     // Confirm empty-bolt MKKV encode fails closed on invalid n_tokens=0.
     let bad_page = MkkvPage {
@@ -824,7 +925,7 @@ fn hybrid_subnormal_clamp_partial_tail_and_envelope_fingerprints() {
         head_dim: 32,
         rope_dim: 0,
         ssm_conv_kernel: 2,
-        ssm_inner_size: 4,
+        ssm_inner_size: 1,
         ssm_n_groups: 1,
         ssm_state_size: 33, // 1 * 1 * 33 = 33 elements (non-multiple of 32!)
         ssm_n_heads: 1,
@@ -870,10 +971,21 @@ fn hybrid_subnormal_clamp_partial_tail_and_envelope_fingerprints() {
     );
     assert!((dec.mamba_layers[0].ssm_state[32] - 0.5).abs() < 1e-2);
 
-    // HybridEnvelope::verify_fingerprints fail-closed checks
+    // HybridEnvelope::verify_fingerprints & complete 4-digest verify_serving_contract
     dec.envelope
         .verify_fingerprints(Some(&[0xAA; 32]), Some(&[0xBB; 32]), Some(&[0xCC; 32]))
         .unwrap();
+    dec.envelope
+        .verify_serving_contract(&[0xAA; 32], &[0xBB; 32], &[0xCC; 32], &[0xDD; 32])
+        .unwrap();
+    assert!(dec
+        .envelope
+        .verify_serving_contract(&[0xAA; 32], &[0xBB; 32], &[0x00; 32], &[0xDD; 32])
+        .is_err());
+    assert!(dec
+        .envelope
+        .verify_serving_contract(&[0xAA; 32], &[0xBB; 32], &[0xCC; 32], &[0x00; 32])
+        .is_err());
     assert!(dec
         .envelope
         .verify_fingerprints(None, Some(&[0xBB; 32]), None)
@@ -1036,4 +1148,98 @@ fn security_fifo_intermediate_symlink_manifestless_fp_and_quant_none() {
             "manifest quantization='none' must fail closed on {label}"
         );
     }
+
+    // 4. Generic relaxed MKKV BF16 odd head_dim=13 works, while spoofed is_global fails even relaxed.
+    let odd_vals = vec![0.25f32; 2 * 13];
+    let (kd, ks) = quantize_mkkv_tensor(&odd_vals, KvQuantKind::Bf16).unwrap();
+    let odd_page = MkkvPage {
+        scope: MongrelKvScope::Donor23Only,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens: 2,
+        n_kv_heads: 1,
+        is_mixed_v2: false,
+        layers: vec![MkkvLayer {
+            layer_id: 23,
+            head_dim: 13,
+            is_global: true,
+            quant: None,
+            k_data: kd.clone(),
+            v_data: kd,
+            k_scales_f16: ks.clone(),
+            v_scales_f16: ks,
+        }],
+    };
+    let odd_wire = encode_mkkv_v1_with_options(&odd_page, false).unwrap();
+    let odd_dec = decode_mkkv_with_options(&odd_wire, false).unwrap();
+    assert_eq!(odd_dec.layers[0].head_dim, 13);
+    assert!(decode_mkkv(&odd_wire).is_err());
+
+    let spoof_wire = fs::read(cdir.join("negative/mkkv_spoofed_is_global.mkkv")).unwrap();
+    assert!(decode_mkkv_with_options(&spoof_wire, false).is_err());
+
+    // 5. PartialRopeDeltaTable rejects mutated inconsistent cos/sin lengths and delta > 2^53-1; atomic failure!
+    let mut bad_tbl = PartialRopeDeltaTable::new(4, 8, 4, 10_000.0).unwrap();
+    bad_tbl.sin.pop();
+    let mut k_vec = vec![1.0f32; 8];
+    assert!(bad_tbl.apply_in_place(&mut k_vec).is_err());
+    assert!(PartialRopeDeltaTable::new(MAX_ROPE_DELTA_POS + 1, 8, 4, 10_000.0).is_err());
+    let mut atom_keys = vec![1.0f32; 16];
+    atom_keys[15] = f32::NAN;
+    let good_tbl = PartialRopeDeltaTable::new(4, 8, 4, 10_000.0).unwrap();
+    assert!(good_tbl.apply_batch_in_place(&mut atom_keys).is_err());
+    assert_eq!(
+        atom_keys[0], 1.0f32,
+        "atomic RoPE failure must not mutate earlier keys"
+    );
+
+    // 6. MHSP rejects PRESENCE_INDEXER with header idx_hd == 0 on both encode and decode,
+    //    even when wire payload_bytes matches the zero-width indexer section exactly.
+    let mhsp_ok_bytes = fs::read(cdir.join("positive/mhsp_v1.mhsp")).unwrap();
+    let mut bad_idx_page = Qwen4StatePage::decode(&mhsp_ok_bytes).unwrap();
+    assert!(
+        bad_idx_page
+            .layers
+            .iter()
+            .any(|l| (l.row.presence & MHSP_PRESENCE_INDEXER) != 0),
+        "positive mhsp_v1 fixture must include an indexer layer"
+    );
+    let idx_hd = bad_idx_page.header.idx_hd as usize;
+    let mut idx_section_bytes = 0usize;
+    let mut kv_section_bytes = 0usize;
+    let kv_bytes = bad_idx_page
+        .header
+        .kv_tensor_bytes(bad_idx_page.envelope.n_pos)
+        .unwrap();
+    for l in &bad_idx_page.layers {
+        if (l.row.presence & MHSP_PRESENCE_KV) != 0 {
+            kv_section_bytes += 2 * kv_bytes;
+        }
+        if (l.row.presence & MHSP_PRESENCE_INDEXER) != 0 {
+            idx_section_bytes += (MHSP_INDEXER_RING_ENTRIES + l.row.n_pool as usize) * idx_hd * 4;
+        }
+    }
+    let idx_start = 228 + bad_idx_page.layers.len() * 16 + kv_section_bytes;
+    let mut bad_idx_wire = Vec::with_capacity(mhsp_ok_bytes.len() - idx_section_bytes);
+    bad_idx_wire.extend_from_slice(&mhsp_ok_bytes[..idx_start]);
+    bad_idx_wire.extend_from_slice(&mhsp_ok_bytes[idx_start + idx_section_bytes..]);
+    let new_payload = (bad_idx_wire.len() - 228) as u32;
+    bad_idx_wire[12..16].copy_from_slice(&new_payload.to_le_bytes());
+    bad_idx_wire[152 + 24..152 + 28].copy_from_slice(&0u32.to_le_bytes());
+    let err = Qwen4StatePage::decode(&bad_idx_wire).unwrap_err();
+    assert!(
+        err.to_string().contains("idx_hd == 0"),
+        "expected explicit idx_hd == 0 error, got: {err}"
+    );
+    bad_idx_page.header.idx_hd = 0;
+    for l in &mut bad_idx_page.layers {
+        if let Some(idx) = &mut l.indexer {
+            idx.ring.clear();
+            idx.pooled_keys.clear();
+        }
+    }
+    assert!(
+        bad_idx_page.validate().is_err(),
+        "MHSP validate must reject idx_hd == 0 when PRESENCE_INDEXER is set"
+    );
 }

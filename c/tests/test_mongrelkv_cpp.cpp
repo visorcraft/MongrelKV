@@ -125,9 +125,10 @@ void test_cpp_conformance_fixtures(const char *conf_dir) {
     mk_chsp_page_free(&cp);
     mk_free(raw);
 
-    /* 4. Golden Manifest HMAC-SHA256 verification */
+    /* 4. Golden Manifest HMAC-SHA256 verification (compact + pretty + adversarial negatives) */
+    CPP_ASSERT(mk_has_confined_posix_loader() == 1);
     CPP_ASSERT(mk_read_file_confined(conf_dir, "security/golden_manifest.json",
-                                     1024 * 1024, &raw, &raw_len) == MK_OK);
+                                     MK_MAX_MANIFEST_BYTES, &raw, &raw_len) == MK_OK);
     const char *golden_key = "mindfall-hmac-golden-key";
     CPP_ASSERT(mk_verify_manifest_json_hmac(
                    raw, raw_len, reinterpret_cast<const uint8_t *>(golden_key),
@@ -137,7 +138,42 @@ void test_cpp_conformance_fixtures(const char *conf_dir) {
                MK_ERR_HMAC_MISMATCH);
     mk_free(raw);
 
-    /* 5. Adversarial negative fixtures fail closed */
+    CPP_ASSERT(mk_read_file_confined(conf_dir, "security/golden_manifest_pretty.json",
+                                     MK_MAX_MANIFEST_BYTES, &raw, &raw_len) == MK_OK);
+    CPP_ASSERT(mk_verify_manifest_json_hmac(
+                   raw, raw_len, reinterpret_cast<const uint8_t *>(golden_key),
+                   std::strlen(golden_key)) == MK_OK);
+    mk_free(raw);
+
+    CPP_ASSERT(mk_read_file_confined(conf_dir, "security/unknown_field_manifest.json",
+                                     MK_MAX_MANIFEST_BYTES, &raw, &raw_len) == MK_OK);
+    CPP_ASSERT(mk_verify_manifest_json_hmac(
+                   raw, raw_len, reinterpret_cast<const uint8_t *>(golden_key),
+                   std::strlen(golden_key)) == MK_ERR_SECURITY);
+    mk_free(raw);
+
+    CPP_ASSERT(mk_read_file_confined(conf_dir, "security/duplicate_key_manifest.json",
+                                     MK_MAX_MANIFEST_BYTES, &raw, &raw_len) == MK_OK);
+    CPP_ASSERT(mk_verify_manifest_json_hmac(
+                   raw, raw_len, reinterpret_cast<const uint8_t *>(golden_key),
+                   std::strlen(golden_key)) == MK_ERR_SECURITY);
+    mk_free(raw);
+
+    /* 5. Prefix-cache isolation salt parity */
+    const char *salt_pages[2] = {
+        "99fa206f7fbf42d3295463ea38b1cf5718bf473bd01eb88b2a16c18ae519b746",
+        "0101010101010101010101010101010101010101010101010101010101010101"
+    };
+    char salt_out[MK_CACHE_SALT_BUF_LEN];
+    CPP_ASSERT(mk_derive_cache_salt(
+                   "tenant-alpha", 128u,
+                   "e72ee908c9e5a8f5a3f9ff0aa8f17df2d9a840a401d5358cf93d97c440b5ac1b",
+                   "19bc4da26d8ec113e3c5dc42dca2cc9227f249accc8e9dbc021266ee3687d420",
+                   salt_pages, 2u, salt_out) == MK_OK);
+    CPP_ASSERT(std::strcmp(salt_out,
+                           "mongrelkv:c4a4c0bd7c72bfb93c9de369c2dfae91d44f57a085fcec3b58ab686396794ed6") == 0);
+
+    /* 6. Adversarial negative fixtures fail closed */
     CPP_ASSERT(mk_read_file_confined(conf_dir, "negative/mkkv_nan_bf16.mkkv",
                                      MK_MAX_PAGE_BYTES, &raw, &raw_len) == MK_OK);
     CPP_ASSERT(mk_mkkv_parse(raw, raw_len, 1, &mp) == MK_ERR_NON_FINITE);

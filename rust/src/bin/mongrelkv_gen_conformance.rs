@@ -13,15 +13,16 @@ use std::path::{Path, PathBuf};
 use mongrelkv::{
     compute_combined_page_checksum, crc32_ieee, decode_mkkv, dequantize_hybrid_kv_to_f32,
     dequantize_mkkv_page_to_f32, encode_mkkv_v1, encode_mkkv_v2, quantize_f32_to_f16_bytes,
-    quantize_f32_to_q8_0_bytes, quantize_mkkv_tensor, rebase_rope_keys_f32, sha256_hex,
-    BaseFingerprint, CascadeAttnLayer, CascadeHeader, CascadeKvType, CascadeMambaLayer,
-    CascadeStatePage, HybridEnvelope, HybridFamily, HybridRecurrentQuant, KvQuantKind,
-    MemoryPageManifest, MkkvLayer, MkkvPage, MongrelKvScope, Qwen4GdnState, Qwen4Header,
-    Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage, Result,
-    RopeStyle, BASE_FINGERPRINT_SCHEMA_V2, BOLT_GLOBAL_HEAD_DIM, BOLT_GLOBAL_ROPE_BASE,
-    BOLT_GLOBAL_ROPE_DIM, BOLT_KV_HEADS, BOLT_LOCAL_HEAD_DIM, HYBRID_FINGERPRINT_BYTES,
-    MHSP_INDEXER_RING_ENTRIES, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV,
-    MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
+    quantize_f32_to_q8_0_bytes, quantize_mkkv_tensor, rebase_rope_keys_f32, sha256_bytes,
+    sha256_hex, try_compute_prefix_cache_isolation_salt, BaseFingerprint, CascadeAttnLayer,
+    CascadeHeader, CascadeKvType, CascadeMambaLayer, CascadeStatePage, HybridEnvelope,
+    HybridFamily, HybridRecurrentQuant, KvQuantKind, MemoryPageManifest, MkkvLayer, MkkvPage,
+    MongrelKvScope, Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow,
+    Qwen4LayerState, Qwen4StatePage, Result, RopeStyle, BASE_FINGERPRINT_SCHEMA_V2,
+    BOLT_GLOBAL_HEAD_DIM, BOLT_GLOBAL_ROPE_BASE, BOLT_GLOBAL_ROPE_DIM, BOLT_KV_HEADS,
+    BOLT_LOCAL_HEAD_DIM, HYBRID_FINGERPRINT_BYTES, MHSP_INDEXER_RING_ENTRIES, MHSP_LAYER_TYPE_GDN,
+    MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER,
+    MHSP_PRESENCE_KV,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -142,8 +143,8 @@ fn build_qwen4_page(kv_type: Qwen4KvType, n_pos: u32, seed: usize) -> Result<Qwe
         n_kv_heads: 2,
         head_dim: 64,
         idx_hd: 16,
-        idx_kpool: 4,
-        ple_index: 0,
+        idx_kpool: 2,
+        ple_index: 1,
         hc: 2,
         gdn_nk: 2,
         gdn_nv: 4,
@@ -171,10 +172,16 @@ fn build_qwen4_page(kv_type: Qwen4KvType, n_pos: u32, seed: usize) -> Result<Qwe
             quantize_f32_to_q8_0_bytes(&v_f32, "mhsp v")?,
         ),
     };
-    let ring = dyadic_vec(
-        MHSP_INDEXER_RING_ENTRIES * (header.idx_hd as usize),
-        seed + 2,
-    );
+    let idx_hd = header.idx_hd as usize;
+    let mut ring = vec![0.0f32; MHSP_INDEXER_RING_ENTRIES * idx_hd];
+    let active_ring_entries = (n_pos as usize).min(MHSP_INDEXER_RING_ENTRIES);
+    let active_vals = dyadic_vec(active_ring_entries * idx_hd, seed + 2);
+    for m in 0..active_ring_entries {
+        let pos = (n_pos as usize) - active_ring_entries + m;
+        let slot = pos & (MHSP_INDEXER_RING_ENTRIES - 1);
+        ring[slot * idx_hd..(slot + 1) * idx_hd]
+            .copy_from_slice(&active_vals[m * idx_hd..(m + 1) * idx_hd]);
+    }
     let pool_stride = 2u32;
     let n_pool = n_pos / pool_stride;
     let pooled_keys = dyadic_vec((n_pool as usize) * (header.idx_hd as usize), seed + 3);
@@ -182,6 +189,11 @@ fn build_qwen4_page(kv_type: Qwen4KvType, n_pos: u32, seed: usize) -> Result<Qwe
     let gdn_state = dyadic_vec(header.gdn_state_elements()?, seed + 5);
     let ple_conv = dyadic_vec(header.ple_conv_elements()?, seed + 6);
     let tok_hist: Vec<i32> = (0..n_pos).map(|i| (100 + i * 7) as i32).collect();
+    let tok_hist_le: Vec<u8> = tok_hist
+        .iter()
+        .flat_map(|&t| (t as u32).to_le_bytes())
+        .collect();
+    let prefix_token_sha256 = sha256_bytes(&tok_hist_le);
     let last_h_nextn = dyadic_vec(header.nextn_elements()?, seed + 7);
 
     let envelope = HybridEnvelope::new(
@@ -191,7 +203,7 @@ fn build_qwen4_page(kv_type: Qwen4KvType, n_pos: u32, seed: usize) -> Result<Qwe
         fp32_seed(0x11),
         fp32_seed(0x22),
         fp32_seed(0x33),
-        fp32_seed(0x44),
+        prefix_token_sha256,
     );
     let qsa_layer = Qwen4LayerState {
         row: Qwen4LayerRow {
@@ -249,7 +261,7 @@ fn build_cascade_page(
         head_dim: 64,
         rope_dim,
         ssm_conv_kernel: 4,
-        ssm_inner_size: 32,
+        ssm_inner_size: 64,
         ssm_n_groups: 2,
         ssm_state_size: 16,
         ssm_n_heads: 4,
@@ -377,6 +389,7 @@ fn generate_all(out_dir: &Path) -> Result<()> {
     let mut mkkv_v1_int8_wire = Vec::new();
     let mut mkkv_v1_int4_wire = Vec::new();
     let mut mkkv_v2_mixed_wire = Vec::new();
+    let mut mkkv_v1_fa_plus_22_wire = Vec::new();
 
     for spec in &mkkv_specs {
         let MkkvSpec {
@@ -431,6 +444,7 @@ fn generate_all(out_dir: &Path) -> Result<()> {
             "mkkv_v1_int8_g32" => mkkv_v1_int8_wire = wire,
             "mkkv_v1_int4_g32" => mkkv_v1_int4_wire = wire,
             "mkkv_v2_mixed_l23q8_restq4" => mkkv_v2_mixed_wire = wire,
+            "mkkv_v1_fa_plus_22_int4" => mkkv_v1_fa_plus_22_wire = wire,
             _ => {}
         }
     }
@@ -646,6 +660,39 @@ fn generate_all(out_dir: &Path) -> Result<()> {
         "security/golden_manifest.json",
         &serde_json::to_vec(&rust_golden_manifest)?,
     )?;
+    write_bytes(
+        out_dir,
+        "security/golden_manifest_pretty.json",
+        format!("{}\n", serde_json::to_string_pretty(&rust_golden_manifest)?).as_bytes(),
+    )?;
+
+    // 4a-neg. Adversarial manifest JSONs (unbound HMAC, unknown unsigned field, duplicate key)
+    let mut unbound_manifest = rust_golden_manifest.clone();
+    unbound_manifest.content_hash = String::new();
+    unbound_manifest.checksum = String::new();
+    unbound_manifest.sign_hmac(bundle_hmac_key_const())?;
+    write_bytes(
+        out_dir,
+        "security/unbound_hmac_manifest.json",
+        &serde_json::to_vec(&unbound_manifest)?,
+    )?;
+    let mut unknown_field_val = serde_json::to_value(&rust_golden_manifest)?;
+    unknown_field_val["vo_basis_sha256"] = json!("e".repeat(64));
+    write_bytes(
+        out_dir,
+        "security/unknown_field_manifest.json",
+        &serde_json::to_vec(&unknown_field_val)?,
+    )?;
+    let dup_key_json = format!(
+        "{{\"memory_id\":42,\"memory_id\":99,\"checksum\":\"{}\",\"manifest_hmac_hex\":\"{}\"}}",
+        "b".repeat(64),
+        golden_hmac
+    );
+    write_bytes(
+        out_dir,
+        "security/duplicate_key_manifest.json",
+        dup_key_json.as_bytes(),
+    )?;
 
     // 4b. Complete bound security bundle (page + .raw + manifest + base_fingerprint).
     let bundle_raw = b"MongrelKV conformance bound memory document payload.\n";
@@ -697,7 +744,7 @@ fn generate_all(out_dir: &Path) -> Result<()> {
         base_fingerprint: Some(bundle_bfp.clone()),
         ..Default::default()
     };
-    let bundle_hmac_key = b"mongrelkv-conformance-bundle-key";
+    let bundle_hmac_key = bundle_hmac_key_const();
     bundle_manifest.sign_hmac(bundle_hmac_key)?;
     let bundle_hmac = bundle_manifest.manifest_hmac_hex.clone().expect("signed");
 
@@ -1094,7 +1141,142 @@ fn generate_all(out_dir: &Path) -> Result<()> {
         &b,
     )?;
 
-    // --- 7. Negative security fixture (CRC32 corruption of syntactically valid page) ---
+    // 6.25 MKKV int8_g32 non-canonical q == -128
+    let mut b = mkkv_v1_int8_wire.clone();
+    b[20 + 22] = 0x80u8; // first K element q = -128
+    add_neg(
+        "mkkv_int8_q_min_i8",
+        "MKKV",
+        "mkkv",
+        "non_canonical_int8",
+        "MKKV int8_g32 contains non-canonical q == -128",
+        &b,
+    )?;
+
+    // 6.26 MKKV int8_g32 negative FP16 scale (-1.0)
+    let mut b = mkkv_v1_int8_wire.clone();
+    b[ks_off_i8..ks_off_i8 + 2].copy_from_slice(&0xBC00u16.to_le_bytes());
+    add_neg(
+        "mkkv_int8_neg_scale",
+        "MKKV",
+        "mkkv",
+        "negative_scale",
+        "MKKV int8_g32 contains negative FP16 scale (-1.0)",
+        &b,
+    )?;
+
+    // 6.27 MKKV int8_g32 negative-zero FP16 scale (0x8000)
+    let mut b = mkkv_v1_int8_wire.clone();
+    b[ks_off_i8..ks_off_i8 + 2].copy_from_slice(&0x8000u16.to_le_bytes());
+    b[20 + 22..20 + 22 + 32].fill(0u8);
+    add_neg(
+        "mkkv_int8_neg_zero_scale",
+        "MKKV",
+        "mkkv",
+        "negative_scale",
+        "MKKV int8_g32 contains negative-zero FP16 scale (0x8000)",
+        &b,
+    )?;
+
+    // 6.28 MKKV int8_g32 zero scale with non-zero quantized element
+    let mut b = mkkv_v1_int8_wire.clone();
+    b[ks_off_i8..ks_off_i8 + 2].copy_from_slice(&0x0000u16.to_le_bytes());
+    b[20 + 22] = 1u8;
+    add_neg(
+        "mkkv_int8_zero_scale_nonzero_q",
+        "MKKV",
+        "mkkv",
+        "non_canonical_zero_scale",
+        "MKKV int8_g32 has zero scale with non-zero element q=1",
+        &b,
+    )?;
+
+    // 6.29 MKKV spoofed is_global=1 on local layer 22 (fa_plus_22)
+    // Layer 22 is index 3 (after global layers 5, 11, 17). Each global int4 layer is:
+    // 22 desc + 2048 k + 2048 v + 256 ks + 256 vs = 4630 bytes.
+    let mut b = mkkv_v1_fa_plus_22_wire.clone();
+    let l22_desc_off = 20 + 3 * (22 + 2048 + 2048 + 256 + 256);
+    assert_eq!(
+        u16::from_le_bytes([b[l22_desc_off], b[l22_desc_off + 1]]),
+        22
+    );
+    b[l22_desc_off + 4] = 1u8; // spoof local layer 22 as global!
+    add_neg(
+        "mkkv_spoofed_is_global",
+        "MKKV",
+        "mkkv",
+        "invalid_layer_id",
+        "MKKV local layer 22 spoofed with is_global=1",
+        &b,
+    )?;
+
+    // 6.30 MHSP prefix_token_sha256 mismatch against tok_hist
+    let mut b = mhsp_v1_wire.clone();
+    b[120] ^= 0xFF;
+    add_neg(
+        "mhsp_prefix_sha_mismatch",
+        "MHSP",
+        "mhsp",
+        "prefix_sha_mismatch",
+        "MHSP envelope prefix_token_sha256 does not match SHA256(le32(tok_hist))",
+        &b,
+    )?;
+
+    // 6.31 CHSP ssm_inner_size != ssm_n_heads * ssm_head_dim
+    let mut b = chsp_v1_wire.clone();
+    // ssm_inner_size is field 8 -> offset 152 + 8*4 = 184; set to 32 (4*16=64)
+    b[184..188].copy_from_slice(&32u32.to_le_bytes());
+    add_neg(
+        "chsp_ssm_inner_mismatch",
+        "CHSP",
+        "chsp",
+        "invalid_header",
+        "CHSP ssm_inner_size=32 does not match ssm_n_heads*ssm_head_dim=64",
+        &b,
+    )?;
+
+    // 6.32 CHSP invalid layer_pattern character
+    let mut b = chsp_v1_wire.clone();
+    // position_contract="pure_nope" (9 bytes) at 152+58=210..219, layer_pattern="MMA" at 219..222
+    b[219] = b'X';
+    add_neg(
+        "chsp_invalid_layer_pattern",
+        "CHSP",
+        "chsp",
+        "invalid_header",
+        "CHSP layer_pattern contains unsupported char 'X'",
+        &b,
+    )?;
+
+    // 6.33 CHSP embedded NUL in position_contract
+    let mut b = chsp_v1_wire.clone();
+    b[214] = 0u8;
+    add_neg(
+        "chsp_nul_position_contract",
+        "CHSP",
+        "chsp",
+        "invalid_header",
+        "CHSP position_contract contains embedded NUL byte",
+        &b,
+    )?;
+
+    // --- 7. Cross-language Q8_0 direct-division boundary & cache-salt golden vectors ---
+    let mut q8_boundary_vals = vec![0.0f32; 32];
+    q8_boundary_vals[0] = 173_990.0f32 / 1024.0f32; // exact 169.912109375
+    q8_boundary_vals[1] = 2_055.0f32 / 1024.0f32; // exact 2.0068359375
+    q8_boundary_vals[2] = -2_055.0f32 / 1024.0f32; // exact -2.0068359375
+    let q8_boundary_bytes = quantize_f32_to_q8_0_bytes(&q8_boundary_vals, "q8 boundary")?;
+    let q8_boundary_hex = mongrelkv::security::bytes_to_hex(&q8_boundary_bytes);
+
+    let cache_salt_expected = try_compute_prefix_cache_isolation_salt(
+        "tenant-alpha",
+        &[&bundle_page_sha, &"01".repeat(32)],
+        Some(&bundle_sys_sha),
+        Some(&bundle_vo_sha),
+        128,
+    )?;
+
+    // --- 8. Negative security fixture (CRC32 corruption of syntactically valid page) ---
     let mut crc_bad = mkkv_v2_mixed_wire.clone();
     let flip_idx = crc_bad.len() - 3;
     crc_bad[flip_idx] ^= 0x01; // flip 1 bit inside quantized data (still syntactically valid!)
@@ -1108,18 +1290,35 @@ fn generate_all(out_dir: &Path) -> Result<()> {
         "description": "Official MongrelKV cross-language conformance test vectors (MKKV v1/v2, MHSP v1/v2, CHSP v1/v2, Security/HMAC, RoPE, and Adversarial Negative fixtures).",
         "positive": positive_entries,
         "hybrid_compression_ratios": {
+            "note": "Production ratios reflect full Qwen4-27B and Cascade-3-30B-A3B Q8_0 KV geometries; fixture byte counts compare identical Q8_0 KV geometries in v1 (FP32 recurrent) vs v2 (Int8Group32 recurrent).",
             "mhsp_v2_int8_g32_qwen4_27b_production_ratio": 3.22,
             "chsp_v2_int8_g32_cascade3_30b_production_ratio": 3.42,
-            "mhsp_fixture_v1_bytes": mhsp_q8_v1_len,
-            "mhsp_fixture_v2_int8_g32_bytes": mhsp_v2_len,
-            "chsp_fixture_v1_bytes": chsp_q8_v1_len,
-            "chsp_fixture_v2_int8_g32_bytes": chsp_v2_len,
+            "mhsp_q8_0_fixture_v1_bytes": mhsp_q8_v1_len,
+            "mhsp_q8_0_fixture_v2_int8_g32_bytes": mhsp_v2_len,
+            "chsp_q8_0_fixture_v1_bytes": chsp_q8_v1_len,
+            "chsp_q8_0_fixture_v2_int8_g32_bytes": chsp_v2_len,
+        },
+        "numeric_parity": {
+            "q8_0_direct_division_boundary": {
+                "description": "Exact direct FP32 division x / s_eff (must emit q[1]=2, NOT reciprocal q[1]=1).",
+                "input_f32_32": q8_boundary_vals,
+                "expected_q8_0_hex": q8_boundary_hex,
+            }
         },
         "security": {
             "hmac_golden": {
                 "manifest_path": "security/golden_manifest.json",
+                "pretty_manifest_path": "security/golden_manifest_pretty.json",
                 "hmac_key_utf8": "mindfall-hmac-golden-key",
                 "expected_hmac_hex": golden_hmac,
+            },
+            "cache_salt_golden": {
+                "tenant_id": "tenant-alpha",
+                "pos_offset": 128,
+                "system_prompt_sha256": bundle_sys_sha,
+                "base_fingerprint": bundle_vo_sha,
+                "page_sha256s": [bundle_page_sha, "01".repeat(32)],
+                "expected_salt": cache_salt_expected,
             },
             "bound_bundle": {
                 "page_path": "security/bound_page.mkkv",
@@ -1178,6 +1377,26 @@ fn generate_all(out_dir: &Path) -> Result<()> {
                 "expected_system_prompt_sha256": bundle_sys_sha,
                 "expected_vo_basis_sha256": bundle_vo_sha,
                 "expected_error": "missing_manifest_provenance",
+            },
+            {
+                "id": "unbound_hmac_manifest",
+                "page_path": "security/bound_page.mkkv",
+                "manifest_path": "security/unbound_hmac_manifest.json",
+                "raw_path": "security/bound_page.raw",
+                "hmac_key_utf8": "mongrelkv-conformance-bundle-key",
+                "expected_error": "unbound_manifest_checksum",
+            },
+            {
+                "id": "unknown_field_manifest",
+                "manifest_path": "security/unknown_field_manifest.json",
+                "hmac_key_utf8": "mindfall-hmac-golden-key",
+                "expected_error": "unknown_manifest_field",
+            },
+            {
+                "id": "duplicate_key_manifest",
+                "manifest_path": "security/duplicate_key_manifest.json",
+                "hmac_key_utf8": "mindfall-hmac-golden-key",
+                "expected_error": "duplicate_manifest_key",
             }
         ]
     });
@@ -1185,6 +1404,10 @@ fn generate_all(out_dir: &Path) -> Result<()> {
     let pretty = serde_json::to_string_pretty(&vectors)?;
     write_bytes(out_dir, "vectors.json", format!("{pretty}\n").as_bytes())?;
     Ok(())
+}
+
+fn bundle_hmac_key_const() -> &'static [u8] {
+    b"mongrelkv-conformance-bundle-key"
 }
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {

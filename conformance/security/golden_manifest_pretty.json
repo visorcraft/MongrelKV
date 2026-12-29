@@ -1,0 +1,59 @@
+{
+  "memory_id": 42,
+  "revision_id": 1,
+  "parent_id": null,
+  "lineage_id": 7,
+  "principal_scope": [
+    100,
+    200
+  ],
+  "policy_generation": 3,
+  "transaction_generation": 9,
+  "valid_from_ts": 1700000000,
+  "valid_to_ts": 1800000000,
+  "content_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "source_byte_ranges": [
+    [
+      0,
+      12
+    ]
+  ],
+  "tokenizer_fingerprint": "bolt-tok-v1",
+  "token_ids": [
+    1,
+    2,
+    3,
+    4
+  ],
+  "byte_token_map": [
+    [
+      0,
+      0
+    ],
+    [
+      3,
+      1
+    ]
+  ],
+  "embedder_fingerprint": "none",
+  "representation_kind": "mongrel_kv",
+  "model_fingerprint": "bolt-e4b-v1",
+  "adapter_fingerprint": null,
+  "layer_set": [
+    5,
+    11,
+    17,
+    23
+  ],
+  "shape": [
+    4,
+    4,
+    2
+  ],
+  "dtype": "mixed_v2",
+  "quantization": "mixed_v2",
+  "position_contract": "rope_delta",
+  "payload_reference": "doc1.mkkv",
+  "checksum": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "manifest_hmac_hex": "4490e62d1234e7f69ac29ee90d171dcf352c6a9051b7de3ba25ccf621174f5d2"
+}

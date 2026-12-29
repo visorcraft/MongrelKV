@@ -395,6 +395,40 @@ impl HybridEnvelope {
         }
         Ok(())
     }
+
+    /// Complete four-digest hybrid serving-contract verification (constant time).
+    ///
+    /// Pass `[0u8; 32]` for `expected_adapter` when serving a base-only model so
+    /// base-only vs adapter-bound pages are explicitly distinguished.
+    pub fn verify_serving_contract(
+        &self,
+        expected_model: &[u8; HYBRID_FINGERPRINT_BYTES],
+        expected_tokenizer: &[u8; HYBRID_FINGERPRINT_BYTES],
+        expected_adapter: &[u8; HYBRID_FINGERPRINT_BYTES],
+        expected_prefix_token_sha256: &[u8; HYBRID_FINGERPRINT_BYTES],
+    ) -> Result<()> {
+        if !constant_time_eq(&self.model_fingerprint, expected_model) {
+            return Err(Error::Security(
+                "hybrid-state page model fingerprint mismatch".into(),
+            ));
+        }
+        if !constant_time_eq(&self.tokenizer_fingerprint, expected_tokenizer) {
+            return Err(Error::Security(
+                "hybrid-state page tokenizer fingerprint mismatch".into(),
+            ));
+        }
+        if !constant_time_eq(&self.adapter_fingerprint, expected_adapter) {
+            return Err(Error::Security(
+                "hybrid-state page adapter fingerprint mismatch".into(),
+            ));
+        }
+        if !constant_time_eq(&self.prefix_token_sha256, expected_prefix_token_sha256) {
+            return Err(Error::Security(
+                "hybrid-state page prefix_token_sha256 mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Result<u16> {

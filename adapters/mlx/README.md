@@ -25,7 +25,7 @@ model, tokenizer = load("/path/to/model")
 cache = make_prompt_cache(model)
 page = load_mongrelkv_page(
     "/path/to/context.mhsp",
-    expected_base_fingerprint="<64-hex-sha256>",
+    expected_model_fingerprint="<64-hex-sha256>",
 )
 hydrate_prompt_cache(model, cache, page)
 print(
@@ -47,7 +47,7 @@ mongrelkv-mlx-generate \
 mongrelkv-mlx-server \
   --model /path/to/model \
   --mongrel-kv-dir /srv/mongrelkv-pages \
-  --mongrel-kv-base-fingerprint <64-hex-sha256>
+  --mongrel-kv-base-fingerprint "${MONGRELKV_BASE_FP}"
 ```
 
 ## License

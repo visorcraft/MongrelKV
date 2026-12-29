@@ -10,21 +10,26 @@ CFLAGS_C11   = -std=c11 -O2 -g -Wall -Wextra -Werror -pedantic -Wshadow -Wconver
 CXXFLAGS_17  = -std=c++17 -O2 -g -Wall -Wextra -Werror -Wshadow $(SAN_FLAGS)
 LDFLAGS      = -lm $(SAN_FLAGS)
 
-BUILD_DIR    = build
-TEST_C       = $(BUILD_DIR)/test_mongrelkv_c
-TEST_CPP     = $(BUILD_DIR)/test_mongrelkv_cpp
-TEST_MULTITU = $(BUILD_DIR)/test_multitu
-TEST_STATIC  = $(BUILD_DIR)/test_static
+BUILD_DIR     = build
+TEST_C        = $(BUILD_DIR)/test_mongrelkv_c
+TEST_C_UCHAR  = $(BUILD_DIR)/test_mongrelkv_c_uchar
+TEST_CPP      = $(BUILD_DIR)/test_mongrelkv_cpp
+TEST_MULTITU  = $(BUILD_DIR)/test_multitu
+TEST_STATIC   = $(BUILD_DIR)/test_static
+TEST_INCORDER = $(BUILD_DIR)/test_incorder
 
 .PHONY: all test clean
 
-all: $(TEST_C) $(TEST_CPP) $(TEST_MULTITU) $(TEST_STATIC)
+all: $(TEST_C) $(TEST_C_UCHAR) $(TEST_CPP) $(TEST_MULTITU) $(TEST_STATIC) $(TEST_INCORDER)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
 $(TEST_C): mongrelkv.h tests/test_mongrelkv_c.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS_C11) tests/test_mongrelkv_c.c -o $@ $(LDFLAGS)
+
+$(TEST_C_UCHAR): mongrelkv.h tests/test_mongrelkv_c.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS_C11) -funsigned-char tests/test_mongrelkv_c.c -o $@ $(LDFLAGS)
 
 $(TEST_CPP): mongrelkv.h tests/test_mongrelkv_cpp.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS_17) tests/test_mongrelkv_cpp.cpp -o $@ $(LDFLAGS)
@@ -46,11 +51,18 @@ $(TEST_STATIC): mongrelkv.h | $(BUILD_DIR)
 	printf '#define MONGRELKV_STATIC\n#define MONGRELKV_IMPLEMENTATION\n#include "mongrelkv.h"\nint main(void){return mk_crc32((const uint8_t*)"123456789",9)==0xCBF43926u?0:1;}\n' | \
 		$(CC) $(CFLAGS_C11) -I. -x c - -o $@ $(LDFLAGS)
 
+# Verify standard headers included BEFORE mongrelkv.h work with -D_POSIX_C_SOURCE=200809L
+$(TEST_INCORDER): mongrelkv.h | $(BUILD_DIR)
+	printf '#include <stdio.h>\n#define MONGRELKV_IMPLEMENTATION\n#include "mongrelkv.h"\nint main(void){return (MK_HAS_CONFINED_POSIX_LOADER==1 && mk_has_confined_posix_loader()==1)?0:1;}\n' | \
+		$(CC) $(CFLAGS_C11) -D_POSIX_C_SOURCE=200809L -I. -x c - -o $@ $(LDFLAGS)
+
 test: all
 	./$(TEST_C)
+	./$(TEST_C_UCHAR)
 	./$(TEST_CPP)
 	./$(TEST_MULTITU)
 	./$(TEST_STATIC)
+	./$(TEST_INCORDER)
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -9,7 +9,7 @@ import json
 import logging
 from dataclasses import dataclass
 from http.server import ThreadingHTTPServer
-from typing import Any, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 import mlx.core as mx
 from mlx_lm.generate import (
@@ -32,15 +32,19 @@ from mlx_lm.server import (
     _run_http_server,
 )
 from mlx_lm.utils import _parse_size, maybe_set_recommended_wired_limit
+from pathlib import Path
+
 from mongrelkv import (
     MongrelKVCompatibilityError,
     MongrelKVError,
     extract_chat_system_prompt,
     load_mongrelkv_page,
+    load_trusted_local_mongrelkv_page,
     resolve_mongrelkv_page_path,
     verify_effective_system_prompt,
     verify_local_model_base_fingerprint,
 )
+from mongrelkv.security import _read_bounded_regular_file
 
 from .hydrate import prepare_and_hydrate_prompt_cache
 
@@ -57,6 +61,69 @@ class MongrelKVArguments:
 @dataclass
 class MongrelKVGenerationArguments(GenerationArguments):
     mongrel_kv: Optional[MongrelKVArguments] = None
+
+
+def _enforce_mongrel_kv_thinking_disabled(
+    *,
+    chat_template_kwargs: Optional[Dict[str, Any]] = None,
+    server_template_args: Optional[Dict[str, Any]] = None,
+    body: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Fail closed if thinking/reasoning mode is requested alongside MongrelKV (spec/SECURITY.md §2.3)."""
+    merged: Dict[str, Any] = {}
+    if server_template_args is not None:
+        if not isinstance(server_template_args, dict):
+            raise MongrelKVCompatibilityError(
+                "Server chat_template_args must be a JSON object"
+            )
+        merged.update(server_template_args)
+    if chat_template_kwargs is not None:
+        if not isinstance(chat_template_kwargs, dict):
+            raise MongrelKVCompatibilityError(
+                "chat_template_kwargs must be a JSON object"
+            )
+        merged.update(chat_template_kwargs)
+
+    if isinstance(body, dict):
+        body_et = body.get("enable_thinking")
+        if body_et is not None and body_et is not False:
+            raise MongrelKVCompatibilityError(
+                "enable_thinking=true is forbidden with MongrelKV pages (spec/SECURITY.md §2.3)"
+            )
+        body_thinking = body.get("thinking")
+        if body_thinking is not None:
+            if isinstance(body_thinking, dict):
+                t_type = str(body_thinking.get("type", "")).strip().lower()
+                if t_type not in ("", "disabled", "none", "off"):
+                    raise MongrelKVCompatibilityError(
+                        "thinking mode is forbidden with MongrelKV pages (spec/SECURITY.md §2.3)"
+                    )
+            elif body_thinking is not False:
+                raise MongrelKVCompatibilityError(
+                    "thinking mode is forbidden with MongrelKV pages (spec/SECURITY.md §2.3)"
+                )
+        body_re = body.get("reasoning_effort")
+        if body_re is not None and str(body_re).strip().lower() not in (
+            "",
+            "none",
+            "off",
+        ):
+            raise MongrelKVCompatibilityError(
+                "reasoning_effort is forbidden with MongrelKV pages (spec/SECURITY.md §2.3)"
+            )
+
+    et_val = merged.get("enable_thinking")
+    if et_val is not None and et_val is not False:
+        raise MongrelKVCompatibilityError(
+            "chat_template enable_thinking=true is forbidden with MongrelKV pages (spec/SECURITY.md §2.3)"
+        )
+    re_val = merged.get("reasoning_effort")
+    if re_val is not None and str(re_val).strip().lower() not in ("", "none", "off"):
+        raise MongrelKVCompatibilityError(
+            "chat_template reasoning_effort is forbidden with MongrelKV pages (spec/SECURITY.md §2.3)"
+        )
+    merged["enable_thinking"] = False
+    return merged
 
 
 class MongrelKVResponseGenerator(ResponseGenerator):
@@ -90,7 +157,32 @@ class MongrelKVResponseGenerator(ResponseGenerator):
                 else ""
             )
 
-            prompt, _, _, initial_state, vision = self._tokenize(tokenizer, req, args)
+            # Enforce enable_thinking == false (spec/SECURITY.md §2.3) across server & request args.
+            effective_tpl_kwargs = _enforce_mongrel_kv_thinking_disabled(
+                chat_template_kwargs=getattr(args, "chat_template_kwargs", None),
+                server_template_args=getattr(self.cli_args, "chat_template_args", None),
+            )
+            tokenize_args = MongrelKVGenerationArguments(
+                model=args.model,
+                sampling=args.sampling,
+                logits=args.logits,
+                stop_words=args.stop_words,
+                max_tokens=args.max_tokens,
+                num_draft_tokens=args.num_draft_tokens,
+                logprobs=args.logprobs,
+                top_logprobs=args.top_logprobs,
+                seed=args.seed,
+                chat_template_kwargs=effective_tpl_kwargs,
+                mongrel_kv=mongrel_kv,
+            )
+
+            prompt, _, _, initial_state, vision = self._tokenize(
+                tokenizer, req, tokenize_args
+            )
+            if str(initial_state or "").strip().lower() in ("reasoning", "thinking"):
+                raise MongrelKVCompatibilityError(
+                    "Reasoning/thinking generation state is forbidden with MongrelKV pages (spec/SECURITY.md §2.3)"
+                )
             stop_sm = TextStateMachine.from_stop_words(args.stop_words)
             text_sm = TextStateMachine.from_tokenizer(tokenizer)
 
@@ -100,16 +192,52 @@ class MongrelKVResponseGenerator(ResponseGenerator):
                 )
 
             allowed_dir = getattr(self.cli_args, "mongrel_kv_dir", None)
-            if mongrel_kv.from_request and allowed_dir is None:
-                raise MongrelKVError(
-                    "Per-request mongrel_kv_page requires starting the server with --mongrel-kv-dir."
+            hmac_key_file = getattr(self.cli_args, "mongrel_kv_hmac_key_file", None)
+            hmac_key = (
+                _read_bounded_regular_file(Path(hmac_key_file), 64 * 1024).rstrip(
+                    b"\r\n"
                 )
-            loaded_page = load_mongrelkv_page(
-                mongrel_kv.page,
-                allowed_dir=allowed_dir if mongrel_kv.from_request else None,
-                expected_system_prompt_sha256=mongrel_kv.system_prompt_sha256,
-                expected_base_fingerprint=mongrel_kv.base_fingerprint,
+                if hmac_key_file
+                else None
             )
+            load_kwargs = {
+                "expected_system_prompt_sha256": mongrel_kv.system_prompt_sha256,
+                "expected_base_fingerprint": mongrel_kv.base_fingerprint,
+                "expected_model_fingerprint": getattr(
+                    self.cli_args, "mongrel_kv_model_fingerprint", None
+                ),
+                "expected_tokenizer_fingerprint": getattr(
+                    self.cli_args, "mongrel_kv_tokenizer_fingerprint", None
+                ),
+                "expected_adapter_fingerprint": getattr(
+                    self.cli_args, "mongrel_kv_adapter_fingerprint", None
+                ),
+                "expected_prefix_token_sha256": getattr(
+                    self.cli_args, "mongrel_kv_prefix_token_sha256", None
+                ),
+                "hmac_key": hmac_key,
+            }
+            if mongrel_kv.from_request:
+                if allowed_dir is None:
+                    raise MongrelKVError(
+                        "Per-request mongrel_kv_page requires starting the server with --mongrel-kv-dir."
+                    )
+                loaded_page = load_mongrelkv_page(
+                    mongrel_kv.page,
+                    allowed_dir=allowed_dir,
+                    **load_kwargs,
+                )
+            else:
+                loaded_page = load_trusted_local_mongrelkv_page(
+                    mongrel_kv.page,
+                    **load_kwargs,
+                )
+            if vision is not None and (
+                mongrel_kv.pos_offset > 0 or loaded_page.captured_token_origin != 0
+            ):
+                raise MongrelKVCompatibilityError(
+                    "Non-zero mongrel_kv_pos_offset or captured_token_origin is not supported with image inputs."
+                )
             verify_effective_system_prompt(
                 loaded_page,
                 effective_sys_prompt,
@@ -119,6 +247,7 @@ class MongrelKVResponseGenerator(ResponseGenerator):
             model_key_path = (
                 model_key[0] if isinstance(model_key, tuple) and model_key else None
             )
+            # Always enforces local model fingerprint; request expected_base_fingerprint can only tighten!
             verify_local_model_base_fingerprint(
                 loaded_page,
                 model_key_path,
@@ -136,7 +265,7 @@ class MongrelKVResponseGenerator(ResponseGenerator):
                 )
 
             ctx = GenerationContext(
-                has_thinking=tokenizer.has_thinking,
+                has_thinking=False,
                 has_tool_calling=tokenizer.has_tool_calling,
                 tool_parser=tokenizer.tool_parser,
                 text_sm=text_sm,
@@ -336,6 +465,16 @@ class MongrelKVAPIHandler(APIHandler):
             effective_base_fp = req_base_fp
         else:
             effective_base_fp = server_base_fp
+
+        # Fail closed on any truthy enable_thinking / reasoning_effort (request or server default).
+        try:
+            _enforce_mongrel_kv_thinking_disabled(
+                chat_template_kwargs=self.body.get("chat_template_kwargs"),
+                server_template_args=getattr(cli_args, "chat_template_args", None),
+                body=self.body,
+            )
+        except MongrelKVError as e:
+            raise ValueError(str(e)) from e
 
         self.mongrel_kv_args = MongrelKVArguments(
             page=effective_page,
@@ -542,7 +681,37 @@ def setup_arg_parser() -> argparse.ArgumentParser:
         "--mongrel-kv-base-fingerprint",
         type=str,
         default=None,
-        help="Expected base/model fingerprint hex digest enforced on MongrelKV pages.",
+        help="Expected base V/O basis fingerprint hex digest enforced on MongrelKV pages.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-hmac-key-file",
+        type=str,
+        default=None,
+        help="Optional path to a regular file holding the HMAC-SHA256 key for sidecar manifests.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-model-fingerprint",
+        type=str,
+        default=None,
+        help="Expected model fingerprint enforced on hybrid/manifest pages.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-tokenizer-fingerprint",
+        type=str,
+        default=None,
+        help="Expected tokenizer fingerprint enforced on hybrid/manifest pages.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-adapter-fingerprint",
+        type=str,
+        default=None,
+        help="Expected adapter fingerprint enforced on hybrid/manifest pages.",
+    )
+    parser.add_argument(
+        "--mongrel-kv-prefix-token-sha256",
+        type=str,
+        default=None,
+        help="Expected prefix_token_sha256 enforced on hybrid/manifest pages.",
     )
     return parser
 

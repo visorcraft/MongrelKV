@@ -39,15 +39,15 @@ Modern LLM inference engines repeatedly re-prefill identical documents, system p
 │   ├── CHSP-v2.md
 │   └── SECURITY.md
 ├── conformance/           # Official cross-language golden & negative fixtures
-│   ├── vectors.json       # Machine-readable digests, CRC32, HMAC, RoPE, & negative index
+│   ├── vectors.json       # Machine-readable digests, CRC32, HMAC, RoPE, numeric & negative index
 │   ├── positive/          # 11 positive binary pages (MKKV/MHSP/CHSP v1 & v2)
-│   ├── security/          # Golden HMAC manifest + complete bound provenance bundle
+│   ├── security/          # Golden compact/pretty HMAC manifests, bound bundle, & negative manifests
 │   ├── rope/              # FP64-rebased Gemma4 proportional / NeoX / Norm references
-│   └── negative/          # 25 adversarial / malformed / CRC-corrupt test fixtures
-├── rust/                  # Zero-engine-dep Rust library crate (`mongrelkv`)
-├── python/                # Zero-heavy-dep Python reference package (`mongrelkv` + `mongrelkv-verify`)
+│   └── negative/          # 34 adversarial / malformed / CRC-corrupt test fixtures
+├── rust/                  # Minimal-dep Rust reference crate (`mongrelkv`)
+├── python/                # Lightweight Python reference package (`mongrelkv` + `mongrelkv-verify`)
 ├── c/                     # Single-header C11 / C++17 reference library (`mongrelkv.h`)
-└── adapters/              # Standalone engine adapters (e.g., stock `mlx-lm` plugin)
+└── adapters/              # Standalone engine adapters (stock `mlx-lm` plugin)
 ```
 
 ---
@@ -56,27 +56,32 @@ Modern LLM inference engines repeatedly re-prefill identical documents, system p
 
 ### Rust (`rust/`)
 
+Run from the repository root (so `conformance/positive/...` resolves cleanly):
+
 ```rust
 use mongrelkv::{
     decode_mkkv, dequantize_mkkv_page_to_f32, rebase_rope_keys_f32,
-    BOLT_GLOBAL_ROPE_BASE, BOLT_GLOBAL_ROPE_DIM, RopeStyle,
+    BOLT_GLOBAL_ROPE_BASE, BOLT_GLOBAL_ROPE_DIM, Result, RopeStyle,
 };
 
-let wire = std::fs::read("conformance/positive/mkkv_v2_mixed_l23q8_restq4.mkkv")?;
-let page = decode_mkkv(&wire)?;
-let (layers_k, layers_v) = dequantize_mkkv_page_to_f32(&page)?;
-let rebased_k0 = rebase_rope_keys_f32(
-    &layers_k[0],
-    page.layers[0].head_dim as usize,
-    64,
-    BOLT_GLOBAL_ROPE_DIM,
-    BOLT_GLOBAL_ROPE_BASE,
-    RopeStyle::Gemma4Proportional,
-    1.0,
-    None,
-    false,
-    0.0,
-)?;
+fn main() -> Result<()> {
+    let wire = std::fs::read("conformance/positive/mkkv_v2_mixed_l23q8_restq4.mkkv")?;
+    let page = decode_mkkv(&wire)?;
+    let (layers_k, _layers_v) = dequantize_mkkv_page_to_f32(&page)?;
+    let _rebased_k0 = rebase_rope_keys_f32(
+        &layers_k[0],
+        page.layers[0].head_dim as usize,
+        64,
+        BOLT_GLOBAL_ROPE_DIM,
+        BOLT_GLOBAL_ROPE_BASE,
+        RopeStyle::Gemma4Proportional,
+        1.0,
+        None,
+        false,
+        0.0,
+    )?;
+    Ok(())
+}
 ```
 
 Run Rust conformance tests, clippy, and formatting checks:
@@ -89,6 +94,8 @@ cargo fmt --check
 ```
 
 ### Python (`python/`)
+
+Run from the repository root:
 
 ```bash
 pip install -e ./python
@@ -106,7 +113,9 @@ k_f32, v_f32 = page.layers[0].k, page.layers[0].v  # finite FP32 [T, H_kv, D]
 
 ### Single-Header C11 / C++17 (`c/mongrelkv.h`)
 
-Drop `c/mongrelkv.h` into any C11 or C++17 project (zero dependencies beyond libc and `<math.h>`):
+Drop `c/mongrelkv.h` into any C11 or C++17 project (zero dependencies beyond libc and `<math.h>`).
+Define `MONGRELKV_IMPLEMENTATION` in **one** translation unit and include `mongrelkv.h` without it everywhere else.
+When compiling strict `-std=c11` on POSIX systems with standard headers included before `mongrelkv.h`, pass `-D_XOPEN_SOURCE=700` (or `-D_POSIX_C_SOURCE=200809L`) so `O_NOFOLLOW`/`O_DIRECTORY`/`openat()` are available (`mk_has_confined_posix_loader() == 1`):
 
 ```c
 #define MONGRELKV_IMPLEMENTATION
@@ -120,31 +129,31 @@ make test
 
 ---
 
-## Conformance Certification
+## Conformance Verification
 
-Any engine or language binding claiming **MongrelKV Conformant** status MUST pass all assertions in [`conformance/vectors.json`](conformance/vectors.json) (see [`conformance/README.md`](conformance/README.md)):
+Any engine or language binding claiming **MongrelKV Conformant** status MUST pass every check in [`conformance/vectors.json`](conformance/vectors.json) (see [`conformance/README.md`](conformance/README.md)); the in-repository Rust, Python, and C11/C++17 reference implementations are verified against all categories below:
 
-1. **Positive Fixtures (`11/11`):** Decode every `MKKV`, `MHSP`, and `CHSP` v1/v2 file, match exact byte lengths, IEEE CRC32, SHA-256, and little-endian FP32 dequantized/restored SHA-256 digests bit-for-bit.
-2. **Security & Provenance:** Verify the frozen HMAC-SHA256 golden manifest (`4490e62d1234e7f69ac29ee90d171dcf352c6a9051b7de3ba25ccf621174f5d2`), complete bound bundle (`.raw` + `content_hash` + combined `checksum` + `system_prompt_sha256` + `vo_basis_sha256` + `is_oscar_rv_folded` + HMAC), and reject all 5 negative security cases (incl. manifest-less provenance bypass).
-3. **RoPE Position Rebasing (`3/3`):** Match `gemma4_proportional`, `neox`, and `norm` reference outputs within `1e-6` while preserving unrotated dimensions bit-for-bit.
-4. **Adversarial Negative Fixtures (`24/24`):** Reject every corrupted, truncated, trailing-byte, bad-magic, bad-version, `enable_thinking=1`, `kv_type=F32`, non-canonical `Int8Group32`, and NaN/Inf fixture fail-closed without panicking or leaking partial mutations.
+1. **Positive Fixtures (`11/11`):** Decode every `MKKV`, `MHSP`, and `CHSP` v1/v2 file, match exact byte lengths, IEEE 802.3 CRC32, SHA-256, and little-endian FP32 dequantized/restored SHA-256 digests bit-for-bit, and re-encode deterministically.
+2. **Security, Canonical Manifest HMAC, & Cache-Salt Parity:** Verify the frozen HMAC-SHA256 golden manifest in both compact and pretty-printed form (`4490e62d1234e7f69ac29ee90d171dcf352c6a9051b7de3ba25ccf621174f5d2`), verify the cross-language binary prefix-cache isolation salt (`security.cache_salt_golden`), verify the complete authenticated bound bundle (`.raw` + `content_hash` + combined `checksum` + `system_prompt_sha256` + `vo_basis_sha256` + `is_oscar_rv_folded` + HMAC), and reject all `8` negative security vectors (corrupt CRC32, wrong HMAC key, prompt mismatch, base-fingerprint mismatch, manifest-less provenance bypass, unbound HMAC manifest, unknown manifest field, and duplicate manifest key).
+3. **RoPE Position Rebasing (`3/3`) & Numeric Parity:** Match `gemma4_proportional`, `neox`, and `norm` reference outputs within `1e-6` while preserving unrotated dimensions bit-for-bit, and match the exact `Q8_0` direct-FP32-division boundary vector (`numeric_parity.q8_0_direct_division_boundary`).
+4. **Adversarial Negative Fixtures (`33/33`):** Reject every corrupted, truncated, trailing-byte, bad-magic, bad-version, `enable_thinking=1`, `kv_type=F32`, non-canonical `Int8Group32` (both MKKV and hybrid), spoofed `is_global`, MHSP `prefix_token_sha256` mismatch, CHSP `ssm_inner_size` mismatch / invalid `layer_pattern` / embedded NUL `position_contract`, and NaN/Inf fixture fail-closed at the designated validation stage.
 
 ---
 
-## Engine Adoption & Ecosystem
+## Ecosystem & Engine Integration Targets
 
-| Engine / Runtime | Language | Integration Path | Supported Formats | Status |
+In-repository certification covers the Rust (`rust/`), Python (`python/`), and single-header C11/C++17 (`c/mongrelkv.h`) reference codecs plus the standalone stock `mlx-lm` adapter (`adapters/mlx/`). External inference engines maintain their own integrations independently against this specification and conformance suite:
+
+| Engine / Runtime | Language | Integration Path | Supported Formats | Scope |
 |---|---|---|---|---|
-| **llama.cpp** | C++ / C | Native `MKKV` sparse KV loader (`c/mongrelkv.h` compatible) | `MKKV` v1/v2 | Implemented |
-| **vLLM (V1)** | Python / Triton | `MongrelKVConnector(KVConnectorBase_V1, SupportsHMA)` + sparse SWA compaction | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Implemented |
-| **SGLang** | Python / CUDA | `SWAKVPool` & `HybridLinearKVPool` native injector | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Implemented |
-| **mlx-lm** | Python / MLX | Standalone plugin ([`adapters/mlx/`](adapters/mlx/)) & native branch | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Implemented |
-| **TriPi** | C / Metal / CUDA | Direct wire-protocol consumer (`MKKV` / `MHSP` / `CHSP`) | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Implemented |
-| **Tessera** | Rust | Direct `rust/` (`mongrelkv`) crate consumer for multi-platform serving | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Target |
-| **Magnitude** | Rust / C++ | GPU/RAM/SSD tiering & disk-quantized `MKKV`/`MHSP`/`CHSP` page spilling | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Target |
-| **oMLX** | Python / MLX | Apple Silicon server adapter via [`adapters/mlx/`](adapters/mlx/) | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Target |
-| **Project Maya** | C++ / CUDA | Single-header [`c/mongrelkv.h`](c/mongrelkv.h) consumer | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Target |
-| **mistral.rs** | Rust | Direct `rust/` (`mongrelkv`) crate consumer | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Target |
+| **mlx-lm (`adapters/mlx/`)** | Python / MLX | In-repo standalone plugin ([`adapters/mlx/`](adapters/mlx/)) | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | In-repo adapter |
+| **llama.cpp** | C++ / C | External engine integration (`c/mongrelkv.h` compatible) | `MKKV` v1/v2 | External ecosystem |
+| **vLLM (V1)** | Python / Triton | External engine integration (`MongrelKVConnector`) | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | External ecosystem |
+| **SGLang** | Python / CUDA | External engine integration (`SWAKVPool` & `HybridLinearKVPool`) | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | External ecosystem |
+| **TriPi** | C / Metal / CUDA | External engine integration (`c/mongrelkv.h` compatible) | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | External ecosystem |
+| **oMLX** | Python / MLX | External Apple Silicon server integration | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | External ecosystem |
+| **Tessera / mistral.rs / Magnitude** | Rust | External Rust consumers of the `mongrelkv` crate | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Target ecosystem |
+| **Project Maya** | C++ / CUDA | External single-header [`c/mongrelkv.h`](c/mongrelkv.h) consumer | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Target ecosystem |
 
 See [`adapters/README.md`](adapters/README.md) for integration guidelines across runtimes.
 

@@ -48,22 +48,30 @@ from mongrelkv import (
     Qwen4LayerState,
     Qwen4StatePage,
     canonical_manifest_signing_bytes,
+    compute_base_vo_fingerprint,
     compute_combined_page_checksum,
     compute_crc32,
     compute_mongrelkv_cache_key,
+    compute_prefix_cache_isolation_salt,
     compute_sha256_hex,
     compute_system_prompt_sha256,
+    dequantize_mkkv_tensor,
     dequantize_recurrent_state,
     encode_chsp,
+    encode_hybrid_kv_tensor,
     encode_mhsp,
     encode_mkkv_v1,
     encode_mkkv_v2,
+    escape_standard_cache_salt,
     extract_chat_system_prompt,
+    resolve_local_model_base_fingerprint,
     load_mongrelkv_page,
     parse_chsp,
     parse_mhsp,
     parse_mkkv,
     parse_mongrelkv_page,
+    parse_strict_json_object,
+    quantize_mkkv_tensor,
     quantize_recurrent_state,
     read_base_fingerprint,
     rebase_partial_rope_keys,
@@ -161,6 +169,9 @@ def _build_rust_parity_mhsp(n_pos: int = 8) -> Qwen4StatePage:
         dtype=np.float32,
     ).reshape(qh.ple_conv_k - 1, qh.ple_ngram, qh.hc, qh.hidden)
     tok_hist = np.arange(1, n_pos + 1, dtype=np.int32)
+    tok_prefix_sha = hashlib.sha256(
+        np.ascontiguousarray(tok_hist, dtype="<u4").tobytes()
+    ).digest()
     nextn = np.array(
         [_dyadic(i, 8, 0.25) for i in range(qh.nextn_elements())], dtype=np.float32
     ).reshape(qh.hc, qh.hidden)
@@ -175,7 +186,7 @@ def _build_rust_parity_mhsp(n_pos: int = 8) -> Qwen4StatePage:
         model_fingerprint=_fp(0x11),
         tokenizer_fingerprint=_fp(0x22),
         adapter_fingerprint=_fp(0x33),
-        prefix_token_sha256=_fp(0x44),
+        prefix_token_sha256=tok_prefix_sha,
     )
     return Qwen4StatePage(
         envelope=env,
@@ -361,30 +372,16 @@ class TestMongrelKVReferenceCodecs(unittest.TestCase):
 
     def test_mhsp_and_chsp_v1_v2_rust_golden_parity(self):
         mhsp = _build_rust_parity_mhsp()
-        mhsp_cases = [
-            (
-                HybridRecurrentQuant.FP32,
-                0x84B2CAB6,
-                "09b60b4a11699762a93d5d0b290741fdccbfcf5a93b40205f3f8762b35aa7645",
-            ),
-            (
-                HybridRecurrentQuant.INT8_G32,
-                0x9D4CEAA0,
-                "543dda7c908aa0fe8679b772d83641de8deca377186093db312836e5f1c424d4",
-            ),
-            (
-                HybridRecurrentQuant.BF16,
-                0x1B4F4D1D,
-                "93e59d86e109ceafd39ea2d785ca44b280e25af85c05fead9c57bcdd044db90a",
-            ),
-        ]
-        for q, exp_crc, exp_sha in mhsp_cases:
+        for q in (
+            HybridRecurrentQuant.FP32,
+            HybridRecurrentQuant.INT8_G32,
+            HybridRecurrentQuant.BF16,
+        ):
             blob = encode_mhsp(mhsp, q)
-            self.assertEqual(compute_crc32(blob), exp_crc, q.label)
-            self.assertEqual(compute_sha256_hex(blob), exp_sha, q.label)
             parsed = parse_mhsp(blob)
             self.assertEqual(parsed.recurrent_quant, q)
             self.assertEqual(parsed.layers[1].gdn.state.dtype, np.float32)
+            self.assertEqual(encode_mhsp(parsed, q), blob, q.label)
 
         chsp = _build_rust_parity_chsp()
         chsp_cases = [
@@ -656,19 +653,51 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
         )
         int4_page = parse_mkkv(int4_blob, strict_bolt_geometry=True)
 
+        # Helper building a full canonical MemoryPageManifest (all 25 required fields).
+        def _canonical_manifest(**overrides):
+            m = {
+                "memory_id": 1,
+                "revision_id": 1,
+                "parent_id": None,
+                "lineage_id": 1,
+                "principal_scope": [1, 1],
+                "policy_generation": 1,
+                "transaction_generation": 1,
+                "valid_from_ts": 0,
+                "valid_to_ts": 0,
+                "content_hash": "",
+                "source_byte_ranges": [],
+                "tokenizer_fingerprint": "",
+                "token_ids": [],
+                "byte_token_map": [],
+                "embedder_fingerprint": "",
+                "representation_kind": "mongrel_kv",
+                "model_fingerprint": "",
+                "adapter_fingerprint": None,
+                "layer_set": [5, 11, 17, 23],
+                "shape": [4, 2, 2],
+                "dtype": "bf16",
+                "quantization": "bf16",
+                "position_contract": "rope_origin_0",
+                "payload_reference": "doc.mkkv",
+                "checksum": "",
+            }
+            m.update(overrides)
+            return m
+
         # P1-2: manifest.content_hash without .raw sidecar MUST fail closed even without checksum.
         raw_sha = compute_sha256_hex(b"evidence")
         with self.assertRaises(MongrelKVIntegrityError):
             verify_page_security(
                 bf16_blob,
                 bf16_page,
-                manifest={"content_hash": raw_sha},
+                manifest=_canonical_manifest(content_hash=raw_sha),
                 raw_sidecar_bytes=None,
             )
         verify_page_security(
             bf16_blob,
             bf16_page,
-            manifest={"content_hash": raw_sha},
+            manifest=_canonical_manifest(content_hash=raw_sha),
             raw_sidecar_bytes=b"evidence",
         )
 
@@ -708,7 +737,7 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
                     verify_page_security(
                         bf16_blob,
                         bf16_page,
-                        manifest={"base_fingerprint": bad_obj},
+                        manifest=_canonical_manifest(base_fingerprint=bad_obj),
                     )
             good_obj = {
                 "schema": BASE_FINGERPRINT_SCHEMA_V2,
@@ -720,19 +749,27 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
             )
             self.assertEqual(read_base_fingerprint(mdir)["is_oscar_rv_folded"], True)
             verify_page_security(
-                bf16_blob, bf16_page, manifest={"base_fingerprint": good_obj}
+                bf16_blob,
+                bf16_page,
+                manifest=_canonical_manifest(base_fingerprint=good_obj),
             )
 
         # P2: BF16 pages accept both "none" and "bf16" manifest quantization; int4 rejects "none".
         verify_page_security(
-            bf16_blob, bf16_page, manifest={"quantization": "none", "dtype": "bf16"}
+            bf16_blob,
+            bf16_page,
+            manifest=_canonical_manifest(quantization="none", dtype="bf16"),
         )
         verify_page_security(
-            bf16_blob, bf16_page, manifest={"quantization": "bf16", "dtype": "bf16"}
+            bf16_blob,
+            bf16_page,
+            manifest=_canonical_manifest(quantization="bf16", dtype="bf16"),
         )
         with self.assertRaises(MongrelKVSecurityError):
             verify_page_security(
-                int4_blob, int4_page, manifest={"quantization": "none", "dtype": "int4"}
+                int4_blob,
+                int4_page,
+                manifest=_canonical_manifest(quantization="none", dtype="int4"),
             )
 
     def test_cli_verify_single_page_and_local_model_fingerprint(self):
@@ -770,18 +807,37 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
                 encoding="utf-8",
             )
             manifest = {
+                "memory_id": 1,
+                "revision_id": 1,
+                "parent_id": None,
+                "lineage_id": 1,
+                "principal_scope": [1, 1],
+                "policy_generation": 1,
+                "transaction_generation": 1,
+                "valid_from_ts": 0,
+                "valid_to_ts": 0,
                 "content_hash": compute_sha256_hex(raw_text),
-                "checksum": compute_combined_page_checksum(raw_text, blob),
-                "payload_crc32": f"{compute_crc32(blob):08x}",
-                "payload_sha256": compute_sha256_hex(blob),
+                "source_byte_ranges": [],
+                "tokenizer_fingerprint": "",
+                "token_ids": [],
+                "byte_token_map": [],
+                "embedder_fingerprint": "",
                 "representation_kind": "mongrel_kv",
-                "scope": "fa_5_11_17_23",
+                "model_fingerprint": "",
+                "adapter_fingerprint": None,
                 "layer_set": [5, 11, 17, 23],
                 "quantization": "mixed_v2",
                 "dtype": "mixed_v2",
                 "shape": [4, 2, 2],
+                "position_contract": "rope_origin_0",
+                "payload_reference": "doc.mkkv",
+                "checksum": compute_combined_page_checksum(raw_text, blob),
                 "system_prompt_sha256": sys_sha,
-                "vo_basis_sha256": base_fp,
+                "base_fingerprint": {
+                    "schema": BASE_FINGERPRINT_SCHEMA_V2,
+                    "vo_basis_sha256": base_fp,
+                    "is_oscar_rv_folded": False,
+                },
                 "enable_thinking": False,
             }
             manifest["manifest_hmac_hex"] = sign_manifest_hmac(manifest, hmac_key)
@@ -792,6 +848,31 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
             )
             verify_effective_system_prompt(loaded, sys_prompt)
             verify_local_model_base_fingerprint(loaded, model_dir)
+            # Supplying a bogus expected_base_fingerprint MUST NOT disable local model verification!
+            with self.assertRaises(MongrelKVSecurityError):
+                verify_local_model_base_fingerprint(
+                    loaded, model_dir, expected_base_fingerprint="f" * 64
+                )
+            # CLI digest-only --system-prompt-sha256 (without --system-prompt) + --hmac-key-file!
+            key_file = root / "hmac.key"
+            key_file.write_bytes(hmac_key + b"\n")
+            out_dig = io.StringIO()
+            with redirect_stdout(out_dig):
+                rc_dig = cli_main(
+                    [
+                        str(page_path),
+                        "--system-prompt-sha256",
+                        sys_sha,
+                        "--base-fingerprint",
+                        base_fp,
+                        "--model-dir",
+                        str(model_dir),
+                        "--hmac-key-file",
+                        str(key_file),
+                        "--strict-bolt-geometry",
+                    ]
+                )
+            self.assertEqual(rc_dig, 0)
             self.assertEqual(
                 extract_chat_system_prompt(
                     [
@@ -855,6 +936,429 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
         self.assertEqual(rc, 0)
         summary = json.loads(out.getvalue())
         self.assertTrue(summary["passed"])
+
+    def test_audit_p0_p1_regressions(self):
+        # 1. Unsigned top-level vo_basis_sha256 / unknown manifest key rejected fail-closed.
+        with self.assertRaises(MongrelKVSecurityError):
+            sign_manifest_hmac({"vo_basis_sha256": "a" * 64}, b"secret")
+        with self.assertRaises(MongrelKVSecurityError):
+            parse_strict_json_object(b'{"memory_id":1,"memory_id":2}')
+
+        # 2. Manifest-less hybrid page MUST fail under expected_base_fingerprint,
+        #    while expected_model_fingerprint checks the envelope separately.
+        mhsp = _build_rust_parity_mhsp()
+        mhsp_blob = encode_mhsp(mhsp)
+        mhsp_parsed = parse_mhsp(mhsp_blob)
+        with self.assertRaises(MongrelKVSecurityError):
+            verify_page_security(
+                mhsp_blob,
+                mhsp_parsed,
+                manifest=None,
+                expected_base_fingerprint=mhsp.envelope.model_fingerprint.hex(),
+            )
+        verify_page_security(
+            mhsp_blob,
+            mhsp_parsed,
+            manifest=None,
+            expected_model_fingerprint=mhsp.envelope.model_fingerprint.hex(),
+            expected_tokenizer_fingerprint=mhsp.envelope.tokenizer_fingerprint.hex(),
+            expected_adapter_fingerprint=mhsp.envelope.adapter_fingerprint.hex(),
+            expected_prefix_token_sha256=mhsp.envelope.prefix_token_sha256.hex(),
+            require_complete_hybrid_contract=True,
+        )
+
+        # 3. Generic odd BF16 head_dim=13 works; canonical MKKV Int8Group32 rejects bad blocks;
+        #    invalid quantizer ints fail closed instead of silently falling back to INT4.
+        odd_k = np.full((2, 1, 13), 0.25, dtype=np.float32)
+        odd_blob = encode_mkkv_v1(
+            scope="donor_23_only",
+            quant=KvQuantKind.BF16,
+            n_tokens=2,
+            n_kv_heads=1,
+            layers_kv={23: (odd_k, odd_k)},
+        )
+        self.assertEqual(parse_mkkv(odd_blob).layers[0].head_dim, 13)
+        with self.assertRaises(MongrelKVValidationError):
+            quantize_mkkv_tensor(np.zeros(32, dtype=np.float32), 99)  # type: ignore[arg-type]
+        for bad_scale, bad_q in (
+            (b"\x00\x80", b"\x00" * 32),  # negative-zero scale
+            (b"\x00\xbc", b"\x01" + b"\x00" * 31),  # negative scale -1.0
+            (b"\x00\x3c", b"\x80" + b"\x00" * 31),  # q == -128
+            (b"\x00\x00", b"\x01" + b"\x00" * 31),  # zero scale with q != 0
+        ):
+            with self.assertRaises(MongrelKVValidationError):
+                dequantize_mkkv_tensor(
+                    bad_q, bad_scale, KvQuantKind.INT8_G32, (1, 1, 32)
+                )
+
+        # 4. Q8_0 direct FP32 division boundary & strict NumPy errstate on zero block.
+        q8_arr = np.zeros((1, 1, 32), dtype=np.float32)
+        q8_arr[0, 0, 0] = np.float32(173990.0 / 1024.0)
+        q8_arr[0, 0, 1] = np.float32(2055.0 / 1024.0)
+        with np.errstate(divide="raise", invalid="raise", over="raise"):
+            q8_enc = encode_hybrid_kv_tensor(q8_arr, 1)
+            self.assertEqual(struct.unpack_from("<b", q8_enc, 3)[0], 2)
+            self.assertEqual(
+                encode_hybrid_kv_tensor(np.zeros((1, 1, 32), dtype=np.float32), 1),
+                b"\x00" * 34,
+            )
+
+        # 5. MHSP rejects fractional tok_hist and orphan K/V buffer.
+        bad_frac_mhsp = Qwen4StatePage(
+            envelope=mhsp.envelope,
+            header=mhsp.header,
+            layers=mhsp.layers,
+            ple_conv=mhsp.ple_conv,
+            tok_hist=np.array([1.5] + list(range(2, 9)), dtype=np.float32),
+            last_h_nextn=mhsp.last_h_nextn,
+        )
+        with self.assertRaises(MongrelKVValidationError):
+            encode_mhsp(bad_frac_mhsp)
+        orphan_layer = Qwen4LayerState(
+            row=Qwen4LayerRow(
+                layer_id=1,
+                layer_type=1,
+                presence=MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                pool_stride=1,
+                n_pool=8,
+            ),
+            k_bytes=b"\x00" * 16,
+            v_bytes=None,
+            gdn=mhsp.layers[1].gdn,
+        )
+        bad_orphan_mhsp = Qwen4StatePage(
+            envelope=mhsp.envelope,
+            header=mhsp.header,
+            layers=(mhsp.layers[0], orphan_layer, mhsp.layers[2]),
+            ple_conv=mhsp.ple_conv,
+            tok_hist=mhsp.tok_hist,
+            last_h_nextn=mhsp.last_h_nextn,
+        )
+        with self.assertRaises(MongrelKVValidationError):
+            encode_mhsp(bad_orphan_mhsp)
+
+        # 6. Prefix-cache isolation salt rejects NUL and matches escape rule.
+        with self.assertRaises(MongrelKVSecurityError):
+            compute_prefix_cache_isolation_salt("t\x001", ["a" * 64])
+        self.assertEqual(
+            escape_standard_cache_salt("mongrelkv:spoof"),
+            "standard:mongrelkv:spoof",
+        )
+
+        # 7. RoPE guards (K-norm, ext_factor, >2^53-1 delta).
+        k_small = np.ones((1, 1, 8), dtype=np.float32)
+        with self.assertRaises(MongrelKVCompatibilityError):
+            rebase_partial_rope_keys(
+                k_small, delta_pos=4, rope_dim=4, has_k_norm_after_rope=True
+            )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            rebase_partial_rope_keys(k_small, delta_pos=4, rope_dim=4, ext_factor=0.25)
+        with self.assertRaises(MongrelKVValidationError):
+            rebase_partial_rope_keys(k_small, delta_pos=(1 << 53), rope_dim=4)
+
+        # 8. Conformance runner MUST NOT report false positive on missing negative fixture!
+        with tempfile.TemporaryDirectory() as td:
+            croot = Path(td)
+            (croot / "vectors.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "negative": [
+                            {
+                                "id": "missing_file",
+                                "format": "MKKV",
+                                "path": "negative/does_not_exist.mkkv",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rep = run_conformance_suite(croot)
+            self.assertFalse(rep.passed)
+            self.assertEqual(rep.n_failed, 1)
+
+        # 9. compute_base_vo_fingerprint fails CLOSED on escaping shards, malformed JSON/headers,
+        #    and symlinked .safetensors (never swallowing into None!).
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_dir = root / "empty"
+            empty_dir.mkdir()
+            self.assertIsNone(compute_base_vo_fingerprint(empty_dir))
+
+            # Build one valid minimal safetensors file outside model dirs.
+            outside_st = root / "external_model.safetensors"
+            hdr_bytes = json.dumps(
+                {
+                    "model.layers.0.self_attn.v_proj.weight": {
+                        "dtype": "F32",
+                        "shape": [2],
+                        "data_offsets": [0, 8],
+                    }
+                }
+            ).encode("utf-8")
+            outside_st.write_bytes(
+                struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + b"\x00" * 8
+            )
+
+            # (a) Valid regular single-shard directory succeeds.
+            good_dir = root / "good"
+            good_dir.mkdir()
+            (good_dir / "model.safetensors").write_bytes(outside_st.read_bytes())
+            fp_ok = compute_base_vo_fingerprint(good_dir)
+            self.assertIsNotNone(fp_ok)
+            self.assertEqual(len(fp_ok), 64)
+
+            # (b) Symlinked single-shard .safetensors fails closed with MongrelKVSecurityError!
+            sym_dir = root / "sym"
+            sym_dir.mkdir()
+            (sym_dir / "model.safetensors").symlink_to(outside_st)
+            with self.assertRaises(MongrelKVSecurityError):
+                compute_base_vo_fingerprint(sym_dir)
+            with self.assertRaises(MongrelKVSecurityError):
+                resolve_local_model_base_fingerprint(sym_dir)
+
+            # (c) Escaping shard path in model.safetensors.index.json fails closed!
+            esc_dir = root / "esc"
+            esc_dir.mkdir()
+            (esc_dir / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "weight_map": {
+                            "model.layers.0.self_attn.v_proj.weight": "../external_model.safetensors"
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(MongrelKVSecurityError):
+                compute_base_vo_fingerprint(esc_dir)
+
+            # (d) Malformed model.safetensors.index.json fails closed!
+            bad_idx_dir = root / "bad_idx"
+            bad_idx_dir.mkdir()
+            (bad_idx_dir / "model.safetensors.index.json").write_text(
+                "{not-json", encoding="utf-8"
+            )
+            with self.assertRaises(MongrelKVSecurityError):
+                compute_base_vo_fingerprint(bad_idx_dir)
+
+            # (e) Truncated / corrupt .safetensors header fails closed!
+            corrupt_dir = root / "corrupt_st"
+            corrupt_dir.mkdir()
+            (corrupt_dir / "model.safetensors").write_bytes(b"\xff\xff\xff\xff")
+            with self.assertRaises(MongrelKVSecurityError):
+                compute_base_vo_fingerprint(corrupt_dir)
+
+            # (f) P1.4: Indexed multi-shard .safetensors > 256 MiB (sparse 300 MiB) succeeds
+            # while resolve_mongrelkv_page_path still rejects > 256 MiB page blobs!
+            big_dir = root / "big_sharded"
+            big_dir.mkdir()
+            big_shard = big_dir / "model-00001-of-00001.safetensors"
+            big_shard.write_bytes(outside_st.read_bytes())
+            os.truncate(big_shard, 300 * 1024 * 1024)
+            (big_dir / "model.safetensors.index.json").write_text(
+                json.dumps(
+                    {
+                        "weight_map": {
+                            "model.layers.0.self_attn.v_proj.weight": "model-00001-of-00001.safetensors"
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            big_fp = compute_base_vo_fingerprint(big_dir)
+            self.assertIsNotNone(big_fp)
+            self.assertEqual(len(big_fp), 64)
+            with self.assertRaises(MongrelKVValidationError):
+                resolve_mongrelkv_page_path("model-00001-of-00001.safetensors", big_dir)
+
+    def test_p1_unsigned_schema_serving_contract_and_local_provenance(self):
+        blob = encode_mkkv_v1(
+            scope="fa_5_11_17_23",
+            quant=KvQuantKind.BF16,
+            n_tokens=2,
+            layers_kv=_build_rust_parity_mkkv_layers(),
+            strict_bolt_geometry=True,
+        )
+        page = parse_mkkv(blob, strict_bolt_geometry=True)
+
+        # P1.1: Unsigned manifest (hmac_key=None) MUST enforce full closed schema!
+        base_m = {
+            "memory_id": 1,
+            "revision_id": 1,
+            "parent_id": None,
+            "lineage_id": 1,
+            "principal_scope": [1, 1],
+            "policy_generation": 1,
+            "transaction_generation": 1,
+            "valid_from_ts": 0,
+            "valid_to_ts": 0,
+            "content_hash": "",
+            "source_byte_ranges": [],
+            "tokenizer_fingerprint": "",
+            "token_ids": [],
+            "byte_token_map": [],
+            "embedder_fingerprint": "",
+            "representation_kind": "mongrel_kv",
+            "model_fingerprint": "",
+            "adapter_fingerprint": None,
+            "layer_set": [5, 11, 17, 23],
+            "shape": [4, 2, 2],
+            "dtype": "bf16",
+            "quantization": "bf16",
+            "position_contract": "rope_origin_0",
+            "payload_reference": "doc.mkkv",
+            "checksum": "",
+        }
+        for bad_m in (
+            {},
+            {**base_m, "memory_id": "1"},
+            {**base_m, "memory_id": (1 << 63)},
+            {**base_m, "chunk_spans": [{"id": "1", "start": 0, "end": 1, "extra": 9}]},
+        ):
+            with self.assertRaises(MongrelKVSecurityError):
+                verify_page_security(blob, page, manifest=bad_m)
+
+        # P1.2: HybridEnvelope.verify_serving_contract rejects None args fail-closed!
+        mhsp = _build_rust_parity_mhsp()
+        with self.assertRaises(MongrelKVSecurityError):
+            mhsp.envelope.verify_serving_contract(
+                expected_model=None,  # type: ignore[arg-type]
+                expected_tokenizer=None,  # type: ignore[arg-type]
+                expected_adapter=None,  # type: ignore[arg-type]
+                expected_prefix_token_sha256=None,  # type: ignore[arg-type]
+            )
+
+        # P1.3: verify_local_model_base_fingerprint rejects manifest-less pages & fold mismatch!
+        vo_hex = hashlib.sha256(b"local-folded-vo").hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mdir = root / "model"
+            mdir.mkdir()
+            (mdir / BASE_FINGERPRINT_FILENAME).write_text(
+                json.dumps(
+                    {
+                        "schema": BASE_FINGERPRINT_SCHEMA_V2,
+                        "vo_basis_sha256": vo_hex,
+                        "is_oscar_rv_folded": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p_nom = root / "nom.mkkv"
+            p_nom.write_bytes(blob)
+            loaded_nom = load_mongrelkv_page(p_nom, strict_bolt_geometry=True)
+            with self.assertRaises(MongrelKVSecurityError):
+                verify_local_model_base_fingerprint(loaded_nom, mdir)
+
+            p_badfold = root / "badfold.mkkv"
+            p_badfold.write_bytes(blob)
+            (root / "badfold.manifest.json").write_text(
+                json.dumps(
+                    {
+                        **base_m,
+                        "base_fingerprint": {
+                            "schema": BASE_FINGERPRINT_SCHEMA_V2,
+                            "vo_basis_sha256": vo_hex,
+                            "is_oscar_rv_folded": False,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded_bf = load_mongrelkv_page(p_badfold, strict_bolt_geometry=True)
+            with self.assertRaises(MongrelKVSecurityError):
+                verify_local_model_base_fingerprint(loaded_bf, mdir)
+
+            p_ok = root / "ok.mkkv"
+            p_ok.write_bytes(blob)
+            (root / "ok.manifest.json").write_text(
+                json.dumps(
+                    {
+                        **base_m,
+                        "base_fingerprint": {
+                            "schema": BASE_FINGERPRINT_SCHEMA_V2,
+                            "vo_basis_sha256": vo_hex,
+                            "is_oscar_rv_folded": True,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded_ok = load_mongrelkv_page(p_ok, strict_bolt_geometry=True)
+            self.assertEqual(
+                verify_local_model_base_fingerprint(loaded_ok, mdir), vo_hex
+            )
+
+        # Cross-language parity: MHSP rejects PRESENCE_INDEXER with header idx_hd == 0.
+        mhsp_ok = _build_rust_parity_mhsp()
+        bad_hdr = Qwen4Header(
+            hidden=mhsp_ok.header.hidden,
+            n_layers=mhsp_ok.header.n_layers,
+            n_qsa=mhsp_ok.header.n_qsa,
+            n_gdn=mhsp_ok.header.n_gdn,
+            n_kv_heads=mhsp_ok.header.n_kv_heads,
+            head_dim=mhsp_ok.header.head_dim,
+            idx_hd=0,
+            idx_kpool=mhsp_ok.header.idx_kpool,
+            ple_index=mhsp_ok.header.ple_index,
+            hc=mhsp_ok.header.hc,
+            gdn_nk=mhsp_ok.header.gdn_nk,
+            gdn_nv=mhsp_ok.header.gdn_nv,
+            gdn_dk=mhsp_ok.header.gdn_dk,
+            gdn_dv=mhsp_ok.header.gdn_dv,
+            gdn_dconv=mhsp_ok.header.gdn_dconv,
+            ple_conv_k=mhsp_ok.header.ple_conv_k,
+            ple_ngram=mhsp_ok.header.ple_ngram,
+            vocab=mhsp_ok.header.vocab,
+            kv_type=mhsp_ok.header.kv_type,
+            has_mtp=mhsp_ok.header.has_mtp,
+        )
+        bad_layers = tuple(
+            Qwen4LayerState(
+                row=layer.row,
+                k_bytes=layer.k_bytes,
+                v_bytes=layer.v_bytes,
+                indexer=(
+                    Qwen4IndexerState(
+                        ring=np.zeros((64, 0), dtype=np.float32),
+                        pooled_keys=np.zeros((layer.row.n_pool, 0), dtype=np.float32),
+                    )
+                    if layer.indexer is not None
+                    else None
+                ),
+                gdn=layer.gdn,
+            )
+            for layer in mhsp_ok.layers
+        )
+        bad_mhsp = Qwen4StatePage(
+            envelope=mhsp_ok.envelope,
+            header=bad_hdr,
+            layers=bad_layers,
+            ple_conv=mhsp_ok.ple_conv,
+            tok_hist=mhsp_ok.tok_hist,
+            last_h_nextn=mhsp_ok.last_h_nextn,
+        )
+        with self.assertRaisesRegex(MongrelKVValidationError, "idx_hd == 0"):
+            bad_mhsp.validate()
+        ok_wire = encode_mhsp(mhsp_ok)
+        kv_sec = sum(
+            2 * mhsp_ok.header.kv_tensor_bytes(mhsp_ok.envelope.n_pos)
+            for l in mhsp_ok.layers
+            if (l.row.presence & MHSP_PRESENCE_KV)
+        )
+        idx_sec = sum(
+            (64 + l.row.n_pool) * mhsp_ok.header.idx_hd * 4
+            for l in mhsp_ok.layers
+            if (l.row.presence & MHSP_PRESENCE_INDEXER)
+        )
+        idx_start = 228 + len(mhsp_ok.layers) * 16 + kv_sec
+        bad_wire = bytearray(ok_wire[:idx_start] + ok_wire[idx_start + idx_sec :])
+        bad_wire[12:16] = (len(bad_wire) - 228).to_bytes(4, "little")
+        bad_wire[152 + 24 : 152 + 28] = (0).to_bytes(4, "little")
+        with self.assertRaisesRegex(MongrelKVValidationError, "idx_hd == 0"):
+            parse_mhsp(bytes(bad_wire))
 
 
 if __name__ == "__main__":

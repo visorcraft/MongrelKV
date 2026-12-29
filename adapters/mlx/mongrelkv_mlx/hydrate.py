@@ -17,6 +17,7 @@ from mlx_lm.models.cache import (
     make_prompt_cache,
 )
 from mongrelkv import (
+    MAX_HYBRID_PAGE_BYTES,
     MHSP_INDEXER_RING_ENTRIES,
     MHSP_LAYER_TYPE_GDN,
     MHSP_LAYER_TYPE_MTP,
@@ -89,7 +90,7 @@ def _infer_model_dtype(model: Optional[Any]) -> mx.Dtype:
 def _infer_layer_rope_params(
     model: Any, layer_idx: int, head_dim: int
 ) -> Tuple[int, float, str, float]:
-    """Extract `(rope_dim, rope_base, rope_type, factor)` for a model attention layer."""
+    """Extract `(rope_dim, rope_base, rope_type, freq_scale)` for a model attention layer (fail closed)."""
     layers = getattr(model, "layers", None)
     if layers is None or layer_idx >= len(layers):
         raise MongrelKVCompatibilityError(
@@ -101,59 +102,131 @@ def _infer_layer_rope_params(
         raise MongrelKVCompatibilityError(
             f"Layer {layer_idx} has no attention module for RoPE rebasing"
         )
+    if getattr(attn, "k_norm_after_rope", False) or getattr(
+        attn, "has_k_norm_after_rope", False
+    ):
+        raise MongrelKVCompatibilityError(
+            f"Layer {layer_idx} applies K-norm after RoPE; non-zero delta_pos is unsupported"
+        )
     rope = getattr(attn, "rope", None)
-    if rope is None:
-        return 0, 10000.0, "proportional", 1.0
-
     cfg = getattr(attn, "config", None) or getattr(model, "args", None)
     is_sliding = getattr(attn, "is_sliding", False)
-    if cfg is not None and isinstance(getattr(cfg, "rope_parameters", None), dict):
-        key = "sliding_attention" if is_sliding else "full_attention"
-        rp = cfg.rope_parameters.get(key)
-        if isinstance(rp, dict):
-            rtype = str(rp.get("type") or rp.get("rope_type", "default"))
-            base = float(rp.get("rope_theta", 10000.0))
-            prf = float(rp.get("partial_rotary_factor", 1.0))
-            factor = float(rp.get("factor", 1.0))
-            if rtype == "proportional":
-                return int(head_dim * prf), base, "proportional", factor
-            if rtype in ("default", "linear"):
-                traditional = bool(getattr(cfg, "rope_traditional", False))
-                return (
-                    int(head_dim * prf),
-                    base,
-                    "traditional" if traditional else "neox",
-                    factor if rtype == "linear" else 1.0,
-                )
+
+    def _extract_layer_rope_cfg() -> Optional[Dict[str, Any]]:
+        if cfg is None:
+            return None
+        rp_map = getattr(cfg, "rope_parameters", None)
+        if isinstance(rp_map, dict):
+            key = "sliding_attention" if is_sliding else "full_attention"
+            if key in rp_map and isinstance(rp_map[key], dict):
+                return rp_map[key]
+            if "full_attention" not in rp_map and "sliding_attention" not in rp_map:
+                return rp_map
+        rs = getattr(cfg, "rope_scaling", None)
+        if isinstance(rs, dict):
+            return rs
+        return None
+
+    rp = _extract_layer_rope_cfg()
+    if rope is None:
+        # Only treat missing rope module as NoPE when config explicitly declares rotary width 0.
+        if rp is not None and float(rp.get("partial_rotary_factor", 1.0)) == 0.0:
+            return 0, 10000.0, "none", 1.0
+        if (
+            cfg is not None
+            and getattr(cfg, "partial_rotary_factor", None) is not None
+            and float(getattr(cfg, "partial_rotary_factor")) == 0.0
+        ):
+            return 0, 10000.0, "none", 1.0
+        raise MongrelKVCompatibilityError(
+            f"Layer {layer_idx} has no RoPE module and does not explicitly declare NoPE"
+        )
+
+    if rp is not None:
+        rtype = str(rp.get("type") or rp.get("rope_type") or "default").lower()
+        if (
+            float(rp.get("ext_factor", 0.0)) != 0.0
+            or float(rp.get("mscale", 1.0)) != 1.0
+            or float(rp.get("mscale_all_dim", 1.0)) != 1.0
+            or rp.get("beta_fast") is not None
+            or rp.get("beta_slow") is not None
+        ):
             raise MongrelKVCompatibilityError(
-                f"Non-zero pos_offset is unsupported for RoPE type {rtype!r}"
+                f"Non-zero delta_pos is unsupported for extended YaRN/mscale RoPE config on layer {layer_idx}"
             )
+        default_theta = (
+            float(getattr(cfg, "rope_theta", 10000.0)) if cfg is not None else 10000.0
+        )
+        default_prf = (
+            float(getattr(cfg, "partial_rotary_factor", 1.0))
+            if cfg is not None
+            else 1.0
+        )
+        base = float(rp.get("rope_theta", default_theta))
+        prf = float(rp.get("partial_rotary_factor", default_prf))
+        raw_rdim = head_dim * prf
+        rdim = int(round(raw_rdim))
+        if abs(raw_rdim - rdim) > 1e-9 or rdim < 0 or rdim > head_dim or rdim % 2 != 0:
+            raise MongrelKVCompatibilityError(
+                f"Layer {layer_idx} partial_rotary_factor={prf} yields invalid rope_dim={raw_rdim} for head_dim={head_dim}"
+            )
+        factor = float(rp.get("factor", 1.0))
+        if not np.isfinite(factor) or factor <= 0.0:
+            raise MongrelKVCompatibilityError(
+                f"Layer {layer_idx} has invalid non-positive RoPE factor {factor}"
+            )
+        if rtype == "proportional":
+            return rdim, base, "proportional", 1.0 / factor
+        if rtype in ("default", "linear"):
+            if rtype == "default" and factor != 1.0:
+                raise MongrelKVCompatibilityError(
+                    f"Layer {layer_idx} has unsupported default RoPE factor {factor} != 1.0"
+                )
+            traditional = bool(getattr(cfg, "rope_traditional", False))
+            freq_scale = (1.0 / factor) if rtype == "linear" else 1.0
+            return (
+                rdim,
+                base,
+                "traditional" if traditional else "neox",
+                freq_scale,
+            )
+        raise MongrelKVCompatibilityError(
+            f"Non-zero delta_pos is unsupported for RoPE type {rtype!r}"
+        )
 
     rope_cls = type(rope).__name__
     if rope_cls == "ProportionalRoPE":
-        freqs = np.asarray(rope._freqs)
+        freqs = np.asarray(rope._freqs, dtype=np.float64)
         finite_count = int(np.sum(np.isfinite(freqs)))
         if finite_count == 0:
-            return 0, 10000.0, "proportional", 1.0
+            return 0, 10000.0, "none", 1.0
         factor = float(freqs[0])
+        if not np.isfinite(factor) or factor <= 0.0:
+            raise MongrelKVCompatibilityError(
+                f"Layer {layer_idx} ProportionalRoPE has invalid frequency factor {factor}"
+            )
         if finite_count > 1:
             ratio = float(freqs[1]) / factor
             base = ratio ** (float(rope.dims) / 2.0)
         else:
             base = 1_000_000.0
-        return finite_count * 2, base, "proportional", factor
+        return finite_count * 2, base, "proportional", 1.0 / factor
     if rope_cls == "RoPE":
         traditional = bool(getattr(rope, "traditional", False))
         base = float(getattr(rope, "base", 10000.0))
         scale = float(getattr(rope, "scale", 1.0))
+        if not np.isfinite(scale) or scale <= 0.0:
+            raise MongrelKVCompatibilityError(
+                f"Layer {layer_idx} RoPE has invalid non-positive scale {scale}"
+            )
         return (
             int(rope.dims),
             base,
             "traditional" if traditional else "neox",
-            1.0 / scale if scale > 0 else 1.0,
+            scale,
         )
     raise MongrelKVCompatibilityError(
-        f"Non-zero pos_offset is unsupported for RoPE class {rope_cls!r}"
+        f"Non-zero delta_pos is unsupported for RoPE class {rope_cls!r}"
     )
 
 
@@ -174,11 +247,13 @@ def _hydrate_mkkv(
     page: MongrelKVPage,
     *,
     pos_offset: int,
+    captured_token_origin: int,
     dtype: mx.Dtype,
     rope_dim: Optional[int],
     rope_base: Optional[float],
     rope_type: Optional[str],
     allow_partial_layer_type_mismatch: bool,
+    allow_verified_prefilled_swa: bool,
 ) -> MongrelKVHydrationResult:
     if (
         isinstance(pos_offset, bool)
@@ -188,9 +263,19 @@ def _hydrate_mkkv(
         raise MongrelKVValidationError(
             f"pos_offset must be an integer >= 0, got {pos_offset!r}"
         )
-    if pos_offset > 0 and page.has_local_layers:
+    if (
+        isinstance(captured_token_origin, bool)
+        or not isinstance(captured_token_origin, int)
+        or captured_token_origin < 0
+    ):
+        raise MongrelKVValidationError(
+            f"captured_token_origin must be an integer >= 0, got {captured_token_origin!r}"
+        )
+    delta_pos = pos_offset - captured_token_origin
+    if delta_pos != 0 and page.has_local_layers:
         raise MongrelKVCompatibilityError(
-            "Non-zero pos_offset is unsupported for MKKV scopes containing local SWA layers"
+            "Non-zero RoPE delta (pos_offset - captured_token_origin) is unsupported "
+            "for MKKV scopes containing local SWA layers"
         )
 
     model_layers = getattr(model, "layers", None) if model is not None else None
@@ -252,28 +337,28 @@ def _hydrate_mkkv(
             )
 
         k_np = lv.k
-        if pos_offset > 0:
+        if delta_pos != 0:
             if rope_dim is not None:
                 r_dim = int(rope_dim)
                 r_base = float(rope_base if rope_base is not None else 1_000_000.0)
                 r_type = str(rope_type if rope_type is not None else "proportional")
-                r_factor = 1.0
+                r_freq_scale = 1.0
             elif model is not None:
-                r_dim, r_base, r_type, r_factor = _infer_layer_rope_params(
+                r_dim, r_base, r_type, r_freq_scale = _infer_layer_rope_params(
                     model, lid, lv.head_dim
                 )
             else:
-                r_dim = lv.head_dim // 4
-                r_base = float(rope_base if rope_base is not None else 1_000_000.0)
-                r_type = str(rope_type if rope_type is not None else "proportional")
-                r_factor = 1.0
+                raise MongrelKVCompatibilityError(
+                    "Non-zero RoPE delta requires either a model with resolvable RoPE parameters "
+                    "or explicit rope_dim/rope_base/rope_type arguments"
+                )
             k_np = rebase_partial_rope_keys(
                 k_np,
-                delta_pos=pos_offset,
+                delta_pos=delta_pos,
                 rope_dim=r_dim,
                 rope_base=r_base,
                 rope_type=r_type,
-                factor=r_factor,
+                freq_scale=r_freq_scale,
             )
 
         k_bhtd = np.transpose(k_np, (1, 0, 2))[None, ...]
@@ -282,6 +367,26 @@ def _hydrate_mkkv(
             (lid, _cast_checked_mx(k_bhtd, dtype), _cast_checked_mx(v_bhtd, dtype))
         )
         populated_set.add(lid)
+
+    # Guard against stale / prior-tenant SWA state in caller-supplied caches (spec/MKKV-v2.md §7).
+    expired_swa_lids: List[int] = []
+    for lid, c in enumerate(cache):
+        if isinstance(c, RotatingKVCache) and lid not in populated_set:
+            if allow_verified_prefilled_swa and pos_offset > 0:
+                if c.offset != pos_offset:
+                    raise MongrelKVCompatibilityError(
+                        f"Untouched SWA layer {lid} cache offset ({c.offset}) != verified prefilled pos_offset ({pos_offset})"
+                    )
+                # When the injected page spans >= the full sliding window, pre-window [0, pos_offset)
+                # tokens are completely expired and MUST be cleared rather than retained.
+                if page.n_tokens >= c.max_size:
+                    expired_swa_lids.append(lid)
+            elif not c.empty() or c.offset != 0:
+                raise MongrelKVCompatibilityError(
+                    f"Untouched SWA layer {lid} cache is non-empty (offset={c.offset}); "
+                    "refusing stale/unverified SWA state during sparse MKKV hydration"
+                )
+    expired_swa_set = set(expired_swa_lids)
 
     if not allow_partial_layer_type_mismatch:
         final_offsets_by_type: Dict[str, set] = {}
@@ -293,7 +398,9 @@ def _hydrate_mkkv(
             else:
                 continue
             final_off = (
-                (pos_offset + page.n_tokens) if lid in populated_set else c.offset
+                (pos_offset + page.n_tokens)
+                if lid in populated_set
+                else (0 if lid in expired_swa_set else c.offset)
             )
             final_offsets_by_type.setdefault(kind, set()).add(final_off)
         for kind, offs in final_offsets_by_type.items():
@@ -302,8 +409,52 @@ def _hydrate_mkkv(
                     f"Partial scope {page.scope!r} leaves {kind} layers at inconsistent offsets {sorted(offs)}"
                 )
 
-    for lid, k_mx, v_mx in staged:
-        cache[lid].update_and_fetch(k_mx, v_mx)
+    # Phase 2 transactional commit: evaluate all staged tensors first, and rollback on failure.
+    if staged:
+        mx.eval([arr for _, k_mx, v_mx in staged for arr in (k_mx, v_mx)])
+    saved_states = [
+        (
+            lid,
+            cache[lid].keys,
+            cache[lid].values,
+            cache[lid].offset,
+            getattr(cache[lid], "_idx", None),
+        )
+        for lid, _, _ in staged
+    ]
+    saved_expired_swa = [
+        (
+            lid,
+            cache[lid].keys,
+            cache[lid].values,
+            cache[lid].offset,
+            getattr(cache[lid], "_idx", None),
+        )
+        for lid in expired_swa_lids
+    ]
+    try:
+        for lid, k_mx, v_mx in staged:
+            cache[lid].update_and_fetch(k_mx, v_mx)
+        for lid in expired_swa_lids:
+            cache[lid].keys = None
+            cache[lid].values = None
+            cache[lid].offset = 0
+            if hasattr(cache[lid], "_idx"):
+                cache[lid]._idx = 0
+    except Exception:
+        for lid, old_k, old_v, old_off, old_idx in saved_states:
+            cache[lid].keys = old_k
+            cache[lid].values = old_v
+            cache[lid].offset = old_off
+            if old_idx is not None and hasattr(cache[lid], "_idx"):
+                cache[lid]._idx = old_idx
+        for lid, old_k, old_v, old_off, old_idx in saved_expired_swa:
+            cache[lid].keys = old_k
+            cache[lid].values = old_v
+            cache[lid].offset = old_off
+            if old_idx is not None and hasattr(cache[lid], "_idx"):
+                cache[lid]._idx = old_idx
+        raise
 
     untouched_swa = tuple(
         lid
@@ -319,6 +470,8 @@ def _hydrate_mkkv(
         extra_metadata={
             "scope": page.scope,
             "is_mixed_v2": page.is_mixed_v2,
+            "captured_token_origin": captured_token_origin,
+            "delta_pos": delta_pos,
             "layer_quants": {lv.layer_id: lv.quant.label for lv in page.layers},
         },
     )
@@ -522,6 +675,11 @@ def _hydrate_mhsp(
                     raise MongrelKVCompatibilityError(
                         f"MHSP QSA layer {lid} pool_stride={row.pool_stride} exceeds ring capacity {MHSP_INDEXER_RING_ENTRIES}"
                     )
+                idx_stage_bytes = 2 * n_pos * hdr.idx_hd * 4
+                if idx_stage_bytes > MAX_HYBRID_PAGE_BYTES:
+                    raise MongrelKVValidationError(
+                        f"MHSP QSA layer {lid} indexer staging size {idx_stage_bytes} exceeds {MAX_HYBRID_PAGE_BYTES}"
+                    )
                 raw_k_buf = np.zeros((1, 1, n_pos, hdr.idx_hd), dtype=np.float32)
                 ring_start = max(0, n_pos - MHSP_INDEXER_RING_ENTRIES)
                 for p in range(ring_start, n_pos):
@@ -598,22 +756,85 @@ def _hydrate_mhsp(
             f"MHSP did not populate model PLE layer {hdr.ple_index}"
         )
 
-    for lid, k_mx, v_mx, idx_pair in staged_qsa:
+    last_h_nextn_mx = mx.array(page.last_h_nextn, dtype=mx.float32)
+    eval_list: List[mx.array] = [last_h_nextn_mx]
+    for _, k_mx, v_mx, idx_pair in staged_qsa:
+        eval_list.extend((k_mx, v_mx))
+        if idx_pair is not None:
+            eval_list.extend(idx_pair)
+    for _, conv_mx, state_mx, ple_conv_mx, ple_tok_mx in staged_gdn:
+        eval_list.extend((conv_mx, state_mx))
+        if ple_conv_mx is not None:
+            eval_list.append(ple_conv_mx)
+        if ple_tok_mx is not None:
+            eval_list.append(ple_tok_mx)
+    mx.eval(eval_list)
+
+    # Phase 2 transactional commit: snapshot all QSA/indexer/GDN/PLE cache slots & rollback on error.
+    saved_qsa = []
+    for lid, _, _, idx_pair in staged_qsa:
         target = cache[lid]
         if isinstance(target, CacheList):
-            target[0].update_and_fetch(k_mx, v_mx)
-            if idx_pair is not None:
-                target[1].update_and_fetch(idx_pair[0], idx_pair[1])
+            c0 = target[0]
+            c1 = target[1] if idx_pair is not None else None
+            saved_qsa.append(
+                (
+                    c0,
+                    c0.keys,
+                    c0.values,
+                    c0.offset,
+                    getattr(c0, "_idx", None),
+                )
+            )
+            if c1 is not None:
+                saved_qsa.append(
+                    (
+                        c1,
+                        c1.keys,
+                        c1.values,
+                        c1.offset,
+                        getattr(c1, "_idx", None),
+                    )
+                )
         else:
-            target.update_and_fetch(k_mx, v_mx)
-    for lid, conv_mx, state_mx, ple_conv_mx, ple_tok_mx in staged_gdn:
-        target = cache[lid]
-        target[0] = conv_mx
-        target[1] = state_mx
-        if ple_conv_mx is not None:
-            target[2] = ple_conv_mx
-        if ple_tok_mx is not None:
-            target[3] = ple_tok_mx
+            saved_qsa.append(
+                (
+                    target,
+                    target.keys,
+                    target.values,
+                    target.offset,
+                    getattr(target, "_idx", None),
+                )
+            )
+    saved_gdn = [(cache[lid], list(cache[lid].cache)) for lid, _, _, _, _ in staged_gdn]
+    try:
+        for lid, k_mx, v_mx, idx_pair in staged_qsa:
+            target = cache[lid]
+            if isinstance(target, CacheList):
+                target[0].update_and_fetch(k_mx, v_mx)
+                if idx_pair is not None:
+                    target[1].update_and_fetch(idx_pair[0], idx_pair[1])
+            else:
+                target.update_and_fetch(k_mx, v_mx)
+        for lid, conv_mx, state_mx, ple_conv_mx, ple_tok_mx in staged_gdn:
+            target = cache[lid]
+            target[0] = conv_mx
+            target[1] = state_mx
+            if ple_conv_mx is not None:
+                target[2] = ple_conv_mx
+            if ple_tok_mx is not None:
+                target[3] = ple_tok_mx
+    except Exception:
+        for c_obj, old_k, old_v, old_off, old_idx in saved_qsa:
+            c_obj.keys = old_k
+            c_obj.values = old_v
+            c_obj.offset = old_off
+            if old_idx is not None and hasattr(c_obj, "_idx"):
+                c_obj._idx = old_idx
+        for target, old_slots in saved_gdn:
+            for slot_i, slot_v in enumerate(old_slots):
+                target[slot_i] = slot_v
+        raise
 
     return MongrelKVHydrationResult(
         format=f"mhsp_v{page.envelope.version}",
@@ -622,7 +843,7 @@ def _hydrate_mhsp(
         populated_layers=tuple(lid for lid, _, _, _ in staged_qsa),
         recurrent_layers=tuple(lid for lid, _, _, _, _ in staged_gdn),
         mtp_kv_present=mtp_kv_present,
-        last_h_nextn=mx.array(page.last_h_nextn, dtype=mx.float32),
+        last_h_nextn=last_h_nextn_mx,
         extra_metadata={
             "recurrent_quant": page.recurrent_quant.label,
             "kv_type": "f16" if hdr.kv_type == Qwen4KvType.F16 else "q8_0",
@@ -763,11 +984,51 @@ def _hydrate_chsp(
             f"expected ({hdr.n_mamba}, {hdr.n_attn})"
         )
 
-    for c_idx, conv_mx, ssm_mx in staged_mamba:
-        cache[c_idx][0] = conv_mx
-        cache[c_idx][1] = ssm_mx
-    for c_idx, k_mx, v_mx in staged_attn:
-        cache[c_idx].update_and_fetch(k_mx, v_mx)
+    last_hidden_mx = mx.array(page.last_hidden, dtype=mx.float32)
+    try:
+        pos_contract_str = hdr.position_contract.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise MongrelKVValidationError(
+            "CHSP position_contract must be valid ASCII"
+        ) from exc
+    eval_list: List[mx.array] = [last_hidden_mx]
+    for _, conv_mx, ssm_mx in staged_mamba:
+        eval_list.extend((conv_mx, ssm_mx))
+    for _, k_mx, v_mx in staged_attn:
+        eval_list.extend((k_mx, v_mx))
+    mx.eval(eval_list)
+
+    # Phase 2 transactional commit: snapshot all Mamba & Attn slots & rollback on error.
+    saved_mamba = [
+        (cache[c_idx], list(cache[c_idx].cache)) for c_idx, _, _ in staged_mamba
+    ]
+    saved_attn = [
+        (
+            cache[c_idx],
+            cache[c_idx].keys,
+            cache[c_idx].values,
+            cache[c_idx].offset,
+            getattr(cache[c_idx], "_idx", None),
+        )
+        for c_idx, _, _ in staged_attn
+    ]
+    try:
+        for c_idx, conv_mx, ssm_mx in staged_mamba:
+            cache[c_idx][0] = conv_mx
+            cache[c_idx][1] = ssm_mx
+        for c_idx, k_mx, v_mx in staged_attn:
+            cache[c_idx].update_and_fetch(k_mx, v_mx)
+    except Exception:
+        for target, old_slots in saved_mamba:
+            for slot_i, slot_v in enumerate(old_slots):
+                target[slot_i] = slot_v
+        for c_obj, old_k, old_v, old_off, old_idx in saved_attn:
+            c_obj.keys = old_k
+            c_obj.values = old_v
+            c_obj.offset = old_off
+            if old_idx is not None and hasattr(c_obj, "_idx"):
+                c_obj._idx = old_idx
+        raise
 
     return MongrelKVHydrationResult(
         format=f"chsp_v{page.envelope.version}",
@@ -775,15 +1036,47 @@ def _hydrate_chsp(
         pos_offset=0,
         populated_layers=tuple(c_idx for c_idx, _, _ in staged_attn),
         recurrent_layers=tuple(c_idx for c_idx, _, _ in staged_mamba),
-        last_hidden=mx.array(page.last_hidden, dtype=mx.float32),
+        last_hidden=last_hidden_mx,
         extra_metadata={
             "recurrent_quant": page.recurrent_quant.label,
             "kv_type": "f16" if hdr.kv_type == CascadeKvType.F16 else "q8_0",
-            "position_contract": hdr.position_contract.decode(
-                "utf-8", errors="replace"
-            ),
+            "position_contract": pos_contract_str,
         },
     )
+
+
+def _resolve_captured_token_origin(
+    page: Union[ParsedPage, LoadedMongrelKVPage],
+    explicit_origin: Optional[int],
+) -> int:
+    manifest_origin: Optional[int] = None
+    if isinstance(page, LoadedMongrelKVPage) and isinstance(page.manifest, dict):
+        raw_orig = page.manifest.get("captured_token_origin")
+        if raw_orig is not None:
+            if (
+                isinstance(raw_orig, bool)
+                or not isinstance(raw_orig, int)
+                or raw_orig < 0
+            ):
+                raise MongrelKVValidationError(
+                    f"manifest.captured_token_origin must be integer >= 0, got {raw_orig!r}"
+                )
+            manifest_origin = raw_orig
+    if explicit_origin is not None:
+        if (
+            isinstance(explicit_origin, bool)
+            or not isinstance(explicit_origin, int)
+            or explicit_origin < 0
+        ):
+            raise MongrelKVValidationError(
+                f"captured_token_origin must be integer >= 0, got {explicit_origin!r}"
+            )
+        if manifest_origin is not None and manifest_origin != explicit_origin:
+            raise MongrelKVCompatibilityError(
+                f"Explicit captured_token_origin ({explicit_origin}) conflicts with manifest ({manifest_origin})"
+            )
+        return explicit_origin
+    return manifest_origin if manifest_origin is not None else 0
 
 
 def hydrate_prompt_cache(
@@ -792,15 +1085,18 @@ def hydrate_prompt_cache(
     page: Union[ParsedPage, LoadedMongrelKVPage],
     *,
     pos_offset: int = 0,
+    captured_token_origin: Optional[int] = None,
     dtype: Optional[mx.Dtype] = None,
     rope_dim: Optional[int] = None,
     rope_base: Optional[float] = None,
     rope_type: Optional[str] = None,
     ple_eos_token_id: Optional[int] = None,
     allow_partial_layer_type_mismatch: bool = False,
+    _allow_verified_prefilled_swa: bool = False,
 ) -> MongrelKVHydrationResult:
     """Hydrate a validated `.mkkv`, `MHSP`, or `CHSP` page into native stock mlx_lm caches."""
     resolved_dtype = _infer_model_dtype(model) if dtype is None else dtype
+    origin = _resolve_captured_token_origin(page, captured_token_origin)
     inner = page.page if isinstance(page, LoadedMongrelKVPage) else page
     if isinstance(inner, MongrelKVPage):
         return _hydrate_mkkv(
@@ -808,11 +1104,17 @@ def hydrate_prompt_cache(
             cache,
             inner,
             pos_offset=pos_offset,
+            captured_token_origin=origin,
             dtype=resolved_dtype,
             rope_dim=rope_dim,
             rope_base=rope_base,
             rope_type=rope_type,
             allow_partial_layer_type_mismatch=allow_partial_layer_type_mismatch,
+            allow_verified_prefilled_swa=_allow_verified_prefilled_swa,
+        )
+    if origin != 0:
+        raise MongrelKVCompatibilityError(
+            f"Hybrid state pages require captured_token_origin == 0, got {origin}"
         )
     if isinstance(inner, Qwen4StatePage):
         return _hydrate_mhsp(
@@ -840,6 +1142,7 @@ def prepare_and_hydrate_prompt_cache(
     page: Union[ParsedPage, LoadedMongrelKVPage],
     *,
     pos_offset: int = 0,
+    captured_token_origin: Optional[int] = None,
     max_kv_size: Optional[int] = None,
     input_embeddings: Optional[mx.array] = None,
     prefill_step_size: int = 2048,
@@ -858,26 +1161,28 @@ def prepare_and_hydrate_prompt_cache(
         raise MongrelKVValidationError(
             f"pos_offset must be an integer >= 0, got {pos_offset!r}"
         )
+    origin = _resolve_captured_token_origin(page, captured_token_origin)
+    delta_pos = pos_offset - origin
     inner = page.page if isinstance(page, LoadedMongrelKVPage) else page
     tokens = [int(t) for t in prompt_tokens]
-    if pos_offset > 0:
+    if pos_offset > 0 or delta_pos != 0:
         if not isinstance(inner, MongrelKVPage):
             raise MongrelKVCompatibilityError(
-                "Non-zero pos_offset is only supported for global-only .mkkv pages"
+                "Non-zero pos_offset or captured_token_origin is only supported for .mkkv pages"
             )
-        if inner.has_local_layers:
+        if delta_pos != 0 and inner.has_local_layers:
             raise MongrelKVCompatibilityError(
-                "Non-zero pos_offset is unsupported for MKKV scopes containing local SWA layers"
+                "Non-zero RoPE delta is unsupported for MKKV scopes containing local SWA layers"
             )
         if input_embeddings is not None:
             raise MongrelKVCompatibilityError(
-                "Non-zero pos_offset is not supported with multimodal input_embeddings"
+                "Non-zero pos_offset or RoPE delta is not supported with multimodal input_embeddings"
             )
-        if len(tokens) <= pos_offset:
-            raise MongrelKVValidationError(
-                f"Prompt token length ({len(tokens)}) must exceed pos_offset ({pos_offset}) "
-                "to leave at least 1 continuation token"
-            )
+    if pos_offset > 0 and len(tokens) <= pos_offset:
+        raise MongrelKVValidationError(
+            f"Prompt token length ({len(tokens)}) must exceed pos_offset ({pos_offset}) "
+            "to leave at least 1 continuation token"
+        )
 
     cache = make_prompt_cache(model, max_kv_size=max_kv_size)
     if pos_offset > 0:
@@ -897,10 +1202,12 @@ def prepare_and_hydrate_prompt_cache(
         cache,
         page,
         pos_offset=pos_offset,
+        captured_token_origin=origin,
         dtype=dtype,
         rope_dim=rope_dim,
         rope_base=rope_base,
         rope_type=rope_type,
         ple_eos_token_id=ple_eos_token_id,
+        _allow_verified_prefilled_swa=(pos_offset > 0),
     )
     return cache, continuation, hydration

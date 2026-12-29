@@ -14,6 +14,7 @@ use crate::{
         split_header_payload, validate_hybrid_kv_bytes, HybridEnvelope, HybridFamily, HybridReader,
         HybridRecurrentQuant, HYBRID_ENVELOPE_BYTES, MAX_HYBRID_PAGE_BYTES, MHSP_MAGIC,
     },
+    security::{constant_time_eq, sha256_bytes},
     Error, Result,
 };
 
@@ -27,6 +28,12 @@ pub const MHSP_FIXED_HEADER_BYTES: usize = 76;
 pub const MHSP_LAYER_ROW_BYTES: usize = 16;
 /// Raw indexer ring entry count.
 pub const MHSP_INDEXER_RING_ENTRIES: usize = 64;
+/// Maximum supported PLE n-gram factor (bounds adapter staging memory).
+pub const MHSP_MAX_PLE_NGRAM: u32 = 64;
+/// Maximum representable decoder layers without MTP (`u16` IDs `0..=65535`).
+pub const MHSP_MAX_LAYERS_NO_MTP: u32 = 65_536;
+/// Maximum representable decoder layers with MTP (`layer_id == n_layers` fits in `u16`).
+pub const MHSP_MAX_LAYERS_WITH_MTP: u32 = 65_535;
 
 pub const MHSP_PRESENCE_KV: u8 = 0b0001;
 pub const MHSP_PRESENCE_INDEXER: u8 = 0b0010;
@@ -176,6 +183,18 @@ impl Qwen4Header {
         )
     }
 
+    pub fn kv_f32_bytes(&self, n_pos: u32) -> Result<usize> {
+        checked_byte_len(
+            &[
+                n_pos as u64,
+                self.n_kv_heads as u64,
+                self.head_dim as u64,
+                4,
+            ],
+            "MHSP materialized FP32 KV tensor bytes",
+        )
+    }
+
     pub fn indexer_ring_elements(&self) -> Result<usize> {
         checked_byte_len(
             &[MHSP_INDEXER_RING_ENTRIES as u64, self.idx_hd as u64],
@@ -200,6 +219,39 @@ impl Qwen4Header {
             return Err(Error::Validation(format!(
                 "MHSP has_mtp must be 0 or 1 (got {})",
                 self.has_mtp
+            )));
+        }
+        let max_layers = if self.has_mtp == 1 {
+            MHSP_MAX_LAYERS_WITH_MTP
+        } else {
+            MHSP_MAX_LAYERS_NO_MTP
+        };
+        if self.n_layers > max_layers {
+            return Err(Error::Validation(format!(
+                "MHSP n_layers {} exceeds maximum representable u16 limit {max_layers} (has_mtp={})",
+                self.n_layers, self.has_mtp
+            )));
+        }
+        let typed_layers = self
+            .n_qsa
+            .checked_add(self.n_gdn)
+            .ok_or_else(|| Error::Validation("MHSP n_qsa + n_gdn overflow".into()))?;
+        if typed_layers != self.n_layers {
+            return Err(Error::Validation(format!(
+                "MHSP n_qsa ({}) + n_gdn ({}) != n_layers ({})",
+                self.n_qsa, self.n_gdn, self.n_layers
+            )));
+        }
+        if self.n_layers > 0 && self.ple_index >= self.n_layers {
+            return Err(Error::Validation(format!(
+                "MHSP ple_index ({}) >= n_layers ({})",
+                self.ple_index, self.n_layers
+            )));
+        }
+        if self.ple_ngram > MHSP_MAX_PLE_NGRAM {
+            return Err(Error::Validation(format!(
+                "MHSP ple_ngram ({}) exceeds maximum {MHSP_MAX_PLE_NGRAM}",
+                self.ple_ngram
             )));
         }
         if self.hidden == 0 || self.head_dim == 0 || self.n_kv_heads == 0 || self.vocab == 0 {
@@ -326,18 +378,30 @@ impl Qwen4LayerRow {
                 self.layer_id, self.presence
             )));
         }
-        if self.presence & MHSP_PRESENCE_KV != 0
-            && !matches!(self.layer_type, MHSP_LAYER_TYPE_QSA | MHSP_LAYER_TYPE_MTP)
-        {
+        let allowed_presence = match self.layer_type {
+            MHSP_LAYER_TYPE_GDN => MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+            MHSP_LAYER_TYPE_QSA => MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+            MHSP_LAYER_TYPE_MTP => MHSP_PRESENCE_KV,
+            _ => 0,
+        };
+        if self.presence & !allowed_presence != 0 {
             return Err(Error::Validation(format!(
-                "MHSP layer {} of type {} cannot carry KV",
-                self.layer_id, self.layer_type
+                "MHSP layer {} of type {} has forbidden presence bits 0x{:02x}",
+                self.layer_id, self.layer_type, self.presence
             )));
         }
         if self.pool_stride == 0 {
             return Err(Error::Validation(format!(
                 "MHSP layer {} pool_stride must be >= 1",
                 self.layer_id
+            )));
+        }
+        if self.presence & MHSP_PRESENCE_INDEXER != 0
+            && self.pool_stride > MHSP_INDEXER_RING_ENTRIES as u32
+        {
+            return Err(Error::Validation(format!(
+                "MHSP layer {} indexer pool_stride {} exceeds ring capacity {}",
+                self.layer_id, self.pool_stride, MHSP_INDEXER_RING_ENTRIES
             )));
         }
         let expected_pool = n_pos / self.pool_stride;
@@ -437,6 +501,20 @@ impl Qwen4StatePage {
         for layer in &self.layers {
             layer.row.validate(n_pos)?;
             let p = layer.row.presence;
+            if p & MHSP_PRESENCE_INDEXER != 0 {
+                if self.header.idx_hd == 0 {
+                    return Err(Error::Validation(format!(
+                        "MHSP layer {} has PRESENCE_INDEXER set but header idx_hd == 0",
+                        layer.row.layer_id
+                    )));
+                }
+                if layer.row.pool_stride != self.header.idx_kpool {
+                    return Err(Error::Validation(format!(
+                        "MHSP layer {} indexer pool_stride {} != header idx_kpool {}",
+                        layer.row.layer_id, layer.row.pool_stride, self.header.idx_kpool
+                    )));
+                }
+            }
             if (p & MHSP_PRESENCE_KV != 0) != layer.k_bytes.is_some()
                 || (p & MHSP_PRESENCE_KV != 0) != layer.v_bytes.is_some()
             {
@@ -604,6 +682,7 @@ impl Qwen4StatePage {
                 self.tok_hist.len()
             )));
         }
+        let mut tok_le = Vec::with_capacity(self.tok_hist.len().saturating_mul(4));
         for (idx, &tok) in self.tok_hist.iter().enumerate() {
             if tok < 0 || (tok as u64) >= self.header.vocab as u64 {
                 return Err(Error::Validation(format!(
@@ -611,6 +690,13 @@ impl Qwen4StatePage {
                     self.header.vocab
                 )));
             }
+            tok_le.extend_from_slice(&(tok as u32).to_le_bytes());
+        }
+        let computed_prefix_sha = sha256_bytes(&tok_le);
+        if !constant_time_eq(&computed_prefix_sha, &self.envelope.prefix_token_sha256) {
+            return Err(Error::Validation(
+                "MHSP envelope prefix_token_sha256 does not match SHA-256(le32(tok_hist))".into(),
+            ));
         }
         if self.last_h_nextn.len() != self.header.nextn_elements()? {
             return Err(Error::Validation(format!(
@@ -631,7 +717,116 @@ impl Qwen4StatePage {
         let mut family_header = Vec::with_capacity(MHSP_FIXED_HEADER_BYTES);
         self.header.encode_into(&mut family_header)?;
 
-        let mut payload = Vec::new();
+        let header_bytes = HYBRID_ENVELOPE_BYTES
+            .checked_add(family_header.len())
+            .ok_or_else(|| Error::Validation("MHSP header size overflow".into()))?;
+
+        // Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating payload buffers.
+        let n_pos = self.envelope.n_pos;
+        let kv_wire_pair = checked_byte_len(
+            &[2, self.header.kv_tensor_bytes(n_pos)? as u64],
+            "MHSP KV wire pair bytes",
+        )?;
+        let kv_f32_pair = checked_byte_len(
+            &[2, self.header.kv_f32_bytes(n_pos)? as u64],
+            "MHSP KV FP32 pair bytes",
+        )?;
+        let ring_bytes = checked_byte_len(
+            &[self.header.indexer_ring_elements()? as u64, 4],
+            "MHSP indexer ring bytes",
+        )?;
+        let conv_bytes = checked_byte_len(
+            &[self.header.gdn_conv_elements()? as u64, 4],
+            "MHSP GDN conv bytes",
+        )?;
+        let state_el = self.header.gdn_state_elements()?;
+        let wire_state_bytes = quant.encoded_byte_len(state_el, "MHSP GDN state bytes")?;
+        let fp32_state_bytes =
+            checked_byte_len(&[state_el as u64, 4], "MHSP expanded FP32 GDN state bytes")?;
+        let ple_bytes = checked_byte_len(
+            &[self.header.ple_conv_elements()? as u64, 4],
+            "MHSP PLE conv bytes",
+        )?;
+        let tok_bytes = checked_byte_len(&[n_pos as u64, 4], "MHSP tok_hist bytes")?;
+        let nextn_bytes = checked_byte_len(
+            &[self.header.nextn_elements()? as u64, 4],
+            "MHSP last_h_nextn bytes",
+        )?;
+        let row_table_bytes = checked_byte_len(
+            &[self.layers.len() as u64, MHSP_LAYER_ROW_BYTES as u64],
+            "MHSP layer row table",
+        )?;
+        let mut wire_body = 0usize;
+        let mut expanded_body = 0usize;
+        for layer in &self.layers {
+            let p = layer.row.presence;
+            if p & MHSP_PRESENCE_KV != 0 {
+                wire_body = wire_body
+                    .checked_add(kv_wire_pair)
+                    .ok_or_else(|| Error::Validation("MHSP wire size overflow".into()))?;
+                expanded_body = expanded_body
+                    .checked_add(kv_f32_pair)
+                    .ok_or_else(|| Error::Validation("MHSP expanded size overflow".into()))?;
+            }
+            if p & MHSP_PRESENCE_INDEXER != 0 {
+                let pool_bytes = checked_byte_len(
+                    &[layer.row.n_pool as u64, self.header.idx_hd as u64, 4],
+                    "MHSP pooled indexer bytes",
+                )?;
+                wire_body = wire_body
+                    .checked_add(ring_bytes)
+                    .and_then(|v| v.checked_add(pool_bytes))
+                    .ok_or_else(|| Error::Validation("MHSP wire size overflow".into()))?;
+                expanded_body = expanded_body
+                    .checked_add(ring_bytes)
+                    .and_then(|v| v.checked_add(pool_bytes))
+                    .ok_or_else(|| Error::Validation("MHSP expanded size overflow".into()))?;
+            }
+            if p & MHSP_PRESENCE_CONV != 0 {
+                wire_body = wire_body
+                    .checked_add(conv_bytes)
+                    .ok_or_else(|| Error::Validation("MHSP wire size overflow".into()))?;
+                expanded_body = expanded_body
+                    .checked_add(conv_bytes)
+                    .ok_or_else(|| Error::Validation("MHSP expanded size overflow".into()))?;
+            }
+            if p & MHSP_PRESENCE_GDN != 0 {
+                wire_body = wire_body
+                    .checked_add(wire_state_bytes)
+                    .ok_or_else(|| Error::Validation("MHSP wire size overflow".into()))?;
+                expanded_body = expanded_body
+                    .checked_add(fp32_state_bytes)
+                    .ok_or_else(|| Error::Validation("MHSP expanded size overflow".into()))?;
+            }
+        }
+        let tail_bytes = ple_bytes
+            .checked_add(tok_bytes)
+            .and_then(|v| v.checked_add(nextn_bytes))
+            .ok_or_else(|| Error::Validation("MHSP tail size overflow".into()))?;
+        let payload_len = row_table_bytes
+            .checked_add(wire_body)
+            .and_then(|v| v.checked_add(tail_bytes))
+            .ok_or_else(|| Error::Validation("MHSP payload size overflow".into()))?;
+        let total = header_bytes
+            .checked_add(payload_len)
+            .ok_or_else(|| Error::Validation("MHSP page size overflow".into()))?;
+        if total > MAX_HYBRID_PAGE_BYTES {
+            return Err(Error::Validation(format!(
+                "MHSP page {total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+            )));
+        }
+        let expanded_total = header_bytes
+            .checked_add(row_table_bytes)
+            .and_then(|v| v.checked_add(expanded_body))
+            .and_then(|v| v.checked_add(tail_bytes))
+            .ok_or_else(|| Error::Validation("MHSP expanded FP32 size overflow".into()))?;
+        if expanded_total > MAX_HYBRID_PAGE_BYTES {
+            return Err(Error::Validation(format!(
+                "MHSP materialized FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+            )));
+        }
+
+        let mut payload = Vec::with_capacity(payload_len);
         for layer in &self.layers {
             layer.row.encode_into(&mut payload);
         }
@@ -662,44 +857,6 @@ impl Qwen4StatePage {
             payload.extend_from_slice(&tok.to_le_bytes());
         }
         push_f32_slice(&mut payload, &self.last_h_nextn, "MHSP last_h_nextn")?;
-
-        let header_bytes = HYBRID_ENVELOPE_BYTES
-            .checked_add(family_header.len())
-            .ok_or_else(|| Error::Validation("MHSP header size overflow".into()))?;
-        let total = header_bytes
-            .checked_add(payload.len())
-            .ok_or_else(|| Error::Validation("MHSP page size overflow".into()))?;
-        if total > MAX_HYBRID_PAGE_BYTES {
-            return Err(Error::Validation(format!(
-                "MHSP page {total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
-            )));
-        }
-
-        let n_gdn_state_rows = self
-            .layers
-            .iter()
-            .filter(|l| l.row.presence & MHSP_PRESENCE_GDN != 0)
-            .count();
-        let extra_fp32 = if n_gdn_state_rows > 0 {
-            let state_el = self.header.gdn_state_elements()?;
-            let fp32_state_bytes =
-                checked_byte_len(&[state_el as u64, 4], "MHSP expanded FP32 GDN state bytes")?;
-            let wire_state_bytes = quant.encoded_byte_len(state_el, "MHSP GDN state bytes")?;
-            fp32_state_bytes
-                .saturating_sub(wire_state_bytes)
-                .checked_mul(n_gdn_state_rows)
-                .ok_or_else(|| Error::Validation("MHSP expanded FP32 size overflow".into()))?
-        } else {
-            0
-        };
-        let expanded_total = total
-            .checked_add(extra_fp32)
-            .ok_or_else(|| Error::Validation("MHSP expanded FP32 size overflow".into()))?;
-        if expanded_total > MAX_HYBRID_PAGE_BYTES {
-            return Err(Error::Validation(format!(
-                "MHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
-            )));
-        }
 
         let mut env = self.envelope;
         env.magic = MHSP_MAGIC;
@@ -753,6 +910,20 @@ impl Qwen4StatePage {
         }
         for row in &rows {
             row.validate(n_pos)?;
+            if row.presence & MHSP_PRESENCE_INDEXER != 0 {
+                if header.idx_hd == 0 {
+                    return Err(Error::Validation(format!(
+                        "MHSP layer {} has PRESENCE_INDEXER set but header idx_hd == 0",
+                        row.layer_id
+                    )));
+                }
+                if row.pool_stride != header.idx_kpool {
+                    return Err(Error::Validation(format!(
+                        "MHSP layer {} indexer pool_stride {} != header idx_kpool {}",
+                        row.layer_id, row.pool_stride, header.idx_kpool
+                    )));
+                }
+            }
         }
 
         let ple_bytes = checked_byte_len(
@@ -764,16 +935,21 @@ impl Qwen4StatePage {
             &[header.nextn_elements()? as u64, 4],
             "MHSP last_h_nextn bytes",
         )?;
+        let kv_f32_tensor_bytes = header.kv_f32_bytes(n_pos)?;
         let mut expected_body_bytes = 0usize;
         let mut expanded_body_bytes = 0usize;
         for row in &rows {
             if row.presence & MHSP_PRESENCE_KV != 0 {
                 let kv_pair_bytes = checked_byte_len(&[2, kv_bytes as u64], "MHSP KV pair bytes")?;
+                let kv_f32_pair_bytes = checked_byte_len(
+                    &[2, kv_f32_tensor_bytes as u64],
+                    "MHSP materialized FP32 KV pair bytes",
+                )?;
                 expected_body_bytes = expected_body_bytes
                     .checked_add(kv_pair_bytes)
                     .ok_or_else(|| Error::Validation("MHSP payload size overflow".into()))?;
                 expanded_body_bytes = expanded_body_bytes
-                    .checked_add(kv_pair_bytes)
+                    .checked_add(kv_f32_pair_bytes)
                     .ok_or_else(|| Error::Validation("MHSP expanded size overflow".into()))?;
             }
             if row.presence & MHSP_PRESENCE_INDEXER != 0 {

@@ -18,56 +18,79 @@ All conformant MongrelKV readers, connectors, and serving adapters **MUST** trea
   ```
   If a manifest declares `content_hash` or `checksum`, the `.raw` sidecar **MUST** be present and verified against `SHA256(raw_bytes)` and `combined_checksum`. Missing `.raw` MUST fail closed.
 
-### 1.2 Manifest HMAC-SHA256 Canonicalization
-- Uses RFC 2104 HMAC-SHA256 over canonical compact UTF-8 JSON bytes (`manifest_hmac_hex` omitted/`None`, no extraneous whitespace, exact Mindfall `MemoryPageManifest` struct field order, `ensure_ascii=false`).
+### 1.2 Manifest Schema & HMAC-SHA256 Canonicalization
+- Manifest files (`<stem>.manifest.json` or `<page_path>.manifest.json`) MUST be valid UTF-8 JSON objects `<= 4 MiB` (`4,194,304` bytes).
+- **Closed Schema & Strict JSON Parsing:** Conformant decoders MUST reject duplicate JSON object keys (including Unicode-escaped equivalent keys), malformed escapes/control characters, trailing non-whitespace bytes, and unknown top-level or nested keys. Unsigned top-level aliases (such as top-level `vo_basis_sha256`, `is_oscar_rv_folded`, `payload_crc32`, `payload_sha256`, or `scope`) MUST fail closed and MUST NEVER be consumed or silently dropped during verification.
+- **Canonical Signing Form:** RFC 2104 HMAC-SHA256 is computed over the canonical compact UTF-8 JSON re-serialization of the parsed `MemoryPageManifest` struct with `manifest_hmac_hex` omitted (`None`), no extraneous whitespace, exact Mindfall `MemoryPageManifest` field order, `ensure_ascii=false`, optional fields `enable_thinking`, `system_prompt_sha256`, `prefix_token_sha256`, `captured_token_origin`, `ordered_revision`, `base_fingerprint` omitted when `null`/absent, `chunk_layout_unknown` omitted when `false`, and `chunk_spans` omitted when empty. Because verification re-serializes the parsed canonical structure, arbitrary valid JSON whitespace and member ordering verify identically across Rust, Python, and C11.
+- **Mandatory Page-Digest Binding:** Whenever HMAC verification (`manifest_hmac_key`) or `require_checksum` is enabled, the authenticated manifest MUST carry non-empty valid 64-hex `content_hash` and `checksum` fields, and the `.raw` sidecar plus page bytes MUST verify against both `SHA256(raw_bytes) == content_hash` and `SHA256(raw_bytes || 0x01 || page_bytes) == checksum`. An HMAC-signed metadata-only manifest with empty `checksum` MUST NOT authenticate an arbitrary page blob.
 - Verification **MUST** use constant-time comparison (`subtle::ConstantTimeEq` / `hmac.compare_digest` / volatile XOR accumulator in C11).
-- Empty HMAC keys **MUST** fail closed.
+- Empty HMAC keys **MUST** fail closed at every public signing and verification entry point. Key material SHOULD be redacted in debug output, wiped from temporary buffers after use, and passed to CLIs via key files or environment variables rather than process-visible command-line arguments.
 - Official golden vector (`conformance/security/golden_manifest.json`, key `"mindfall-hmac-golden-key"`):
   `4490e62d1234e7f69ac29ee90d171dcf352c6a9051b7de3ba25ccf621174f5d2`.
 
 ---
 
-## 2. Mandatory Provenance Verification
+## 2. Mandatory Provenance & Authorization Verification
 
 ### 2.1 `system_prompt_sha256`
-- Captures the SHA-256 of the exact system prompt prefix (or of the empty string) under which the page was generated.
-- Whenever a policy configures `expected_system_prompt_sha256` or `require_system_prompt_sha256 = true`, the value **MUST** come from a verified page manifest (never solely from an untrusted request parameter echoing the server's expected digest). A manifest-less page **MUST** fail closed.
+- Captures the lowercase 64-hex SHA-256 of the exact system prompt prefix (or of the empty string) under which the page was generated.
+- Whenever a policy configures `expected_system_prompt_sha256` or `require_system_prompt_sha256 = true`, the value **MUST** come from a verified page manifest (never solely from an untrusted request parameter echoing the server's expected digest) and **MUST** be a valid 64-hex SHA-256 digest. A manifest-less page **MUST** fail closed.
 
 ### 2.2 `base_fingerprint` / `vo_basis_sha256` & `is_oscar_rv_folded`
 - Protects against silently injecting KV pages captured under a different base-model V/O projection basis (for example, an unfolded base model vs an OSCAR-R_V folded base model).
-- Companion file: `mindfall_base_fingerprint.json` (`schema` in `{"mindfall.base_vo_fingerprint.v1", "mindfall.base_vo_fingerprint.v2"}`) carrying `vo_basis_sha256` and strict boolean `is_oscar_rv_folded` (non-boolean strings such as `"false"` MUST fail closed and never be coerced via truthiness).
-- Whenever a policy configures `expected_base_fingerprint`, `require_base_fingerprint = true`, or `expected_is_oscar_rv_folded`, manifest provenance is mandatory; manifest-less bypass attempts MUST fail closed.
+- Authoritative local companion file: `mindfall_base_fingerprint.json` (`schema` in `{"mindfall.base_vo_fingerprint.v1", "mindfall.base_vo_fingerprint.v2"}`) carrying a valid 64-hex `vo_basis_sha256` and strict JSON boolean `is_oscar_rv_folded` (non-boolean strings such as `"false"` or integers MUST fail closed and never be coerced via truthiness). Heuristic weight-header hashing is non-authoritative and MUST fail closed if shard paths escape the model directory or metadata is malformed.
+- **Strict Identity Separation:** `expected_base_fingerprint` (V/O basis) and `expected_is_oscar_rv_folded` ALWAYS require nested `manifest.base_fingerprint` provenance and MUST NEVER fall back to hybrid envelope `model_fingerprint` or manifest `model_fingerprint`. Full model identity (`expected_model_fingerprint`), V/O basis (`expected_base_fingerprint`), tokenizer (`expected_tokenizer_fingerprint`), adapter (`expected_adapter_fingerprint`), prefix tokens (`expected_prefix_token_sha256`), and fold state (`expected_is_oscar_rv_folded`) are verified independently.
+- **No Request Downgrade:** Untrusted request parameters (such as request-supplied `mongrel_kv_base_fingerprint`) may only tighten a server policy; they MUST NEVER suppress or override automatic verification against the serving model's local `mindfall_base_fingerprint.json`.
 
 ### 2.3 Hybrid Envelope Fingerprints & `enable_thinking`
-- `MHSP` and `CHSP` pages carry four 32-byte raw SHA-256 digests directly in their 152-byte envelope (`model_fingerprint`, `tokenizer_fingerprint`, `adapter_fingerprint`, `prefix_token_sha256`), verified in constant time against the serving contract.
+- `MHSP` and `CHSP` pages carry four 32-byte raw SHA-256 digests directly in their 152-byte envelope (`model_fingerprint`, `tokenizer_fingerprint`, `adapter_fingerprint`, `prefix_token_sha256`).
+- A complete hybrid serving-contract check MUST verify all four digests in constant time, explicitly distinguishing base-only pages (`adapter_fingerprint == [0u8; 32]`) from adapter-bound pages.
+- For `MHSP` pages carrying `tok_hist`, decoders and encoders MUST additionally enforce internal provenance consistency: `SHA256(le32(tok_hist[0..n_pos])) == envelope.prefix_token_sha256`.
 - `enable_thinking` **MUST** be `0` in binary headers/envelopes and `None`/`false` in manifests. Any truthy or non-boolean value MUST fail closed.
+- Hybrid manifests (`MHSP`/`CHSP`) MUST have `captured_token_origin` equal to `None` or `Some(0)`.
+
+### 2.4 Tenant & Policy Authorization
+- Cryptographic manifest authentication establishes integrity and provenance, NOT tenant authorization.
+- Multi-tenant servers sharing an `allowed_page_dirs` root MUST authorize the authenticated manifest's `principal_scope`, `policy_generation`, `transaction_generation`, and `[valid_from_ts, valid_to_ts]` window against the caller's trusted security context (either via the library's policy fields or the engine's outer authorization layer) before hydrating any page.
 
 ---
 
 ## 3. Binary & Numeric Fail-Closed Invariants
 
-1. **Integer Overflow & Allocation Guards:** All element-count and byte-size multiplications/additions MUST use overflow-checked arithmetic. Both wire size and expanded FP32 equivalent size MUST be verified `<= 256 MiB` (`MAX_MKKV_BLOB_BYTES` / `MAX_HYBRID_PAGE_BYTES`) BEFORE allocating large layer buffers.
+1. **Integer Overflow & Unified `256 MiB` Resource Ceilings:** All element-count and byte-size multiplications/additions MUST use overflow-checked arithmetic. Across ALL formats (`MKKV`, `MHSP`, `CHSP`) and ALL languages (Rust, Python, C11), BOTH serialized wire bytes AND expanded FP32 representation bytes MUST be verified `<= 256 MiB` (`268,435,456` bytes) BEFORE allocating large layer buffers:
+   - `MKKV`: wire `<= 256 MiB` AND total expanded FP32 K+V (`sum(2 * n_tokens * n_kv_heads * head_dim * 4)`) `<= 256 MiB`.
+   - `MHSP` / `CHSP`: wire `<= 256 MiB`, v1-equivalent restored FP32-recurrent size `<= 256 MiB`, AND fully materialized FP32 size (including attention KV expanded to FP32) `<= 256 MiB`.
+   - Metadata-driven allocation amplification MUST be bounded (`n_layers <= 65536`, `<= 65535` with MTP; `n_mamba <= 65536`; `n_attn <= 65536`; zero-width Mamba layers forbidden when `n_mamba > 0`; `ple_ngram <= 64`).
 2. **Exact Framing:** Truncated headers, truncated payloads, mismatched length fields, non-zero reserved/flags fields, unknown magic/versions/scope IDs/quant IDs, and trailing bytes MUST fail closed.
-3. **Non-Finite Rejection:** Every FP32, FP16, BF16, Q8_0 FP16 scale, and `Int8Group32` FP16 scale MUST be finite (no NaN, +Inf, or -Inf) at decode and dequantization time.
-4. **Canonical `Int8Group32`:** Negative FP16 scales (`s_bits & 0x8000 != 0`), `q == -128`, and `s_bits == 0 && q != 0` MUST fail closed.
-5. **Two-Phase Atomic Injection:** Serving adapters MUST validate, decode, and stage ALL layers/pages (including worker-side TOCTOU re-verification of scheduler-pinned SHA-256 and CRC32) before mutating any live GPU KV-cache or recurrent-state tensor.
+3. **Non-Finite Rejection:** Every FP32, FP16, BF16, Q8_0 FP16 scale, and `Int8Group32` FP16 scale MUST be finite (no NaN, +Inf, or -Inf) at decode, encode, and dequantization time.
+4. **Canonical `Int8Group32` (Unified Across `MKKV`, `MHSP`, `CHSP`):** Negative or negative-zero FP16 scales (`(s_bits & 0x8000) != 0`), non-finite scales (`(s_bits & 0x7C00) == 0x7C00`), `q == -128` (`0x80`), and `s_bits == 0x0000 && q != 0` MUST fail closed in all formats.
+5. **Two-Phase Atomic Injection:** Serving adapters MUST validate, decode, and fully stage/evaluate ALL layers/pages (including worker-side TOCTOU re-verification of scheduler-pinned SHA-256 and CRC32) before mutating any live cache or recurrent-state tensor, or build a fresh replacement cache and publish atomically.
 
 ---
 
 ## 4. Filesystem Confinement & Resource Bounds
 
-- **Opt-In Disk Loading:** Disk path loading MUST be disabled unless an explicit `allowed_page_dirs` allowlist is configured.
-- **Path Confinement:** Reject empty paths, NUL bytes (`\0`), `..` parent traversal components, symlinks on **any** path component from the allowed root directory to the leaf file (including intermediate directory symlinks and intra-directory symlinks), and any path resolving outside canonicalized `allowed_page_dirs`.
-- **`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + Regular File Enforcement:** On POSIX platforms, open files with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (preventing symlink following and POSIX FIFO `open()` hang DoS before descriptor inspection), verify `S_ISREG` via `fstat` on the open descriptor (never path-based `stat` alone), and cap reads to `max_bytes` (`256 MiB` pages, `4 MiB` manifests) to reject FIFOs, device nodes, and unbounded files.
+- **Opt-In Disk Loading:** Untrusted request-controlled disk loading MUST be disabled unless an explicit `allowed_page_dirs` allowlist is configured. Trusted administrator-configured local file paths MUST be kept strictly separate from untrusted request-supplied paths.
+- **Unified Relative Path Grammar:** Request-supplied paths MUST be non-empty, contain no NUL bytes (`\0`), no backslashes (`\`), no leading `~`, no empty segments (`//`), no trailing `/`, and no `.` or `..` components.
+- **Descriptor-Pinned Component Traversal (TOCTOU-Free):** On POSIX platforms, confined loaders MUST open the trusted allowed root directory descriptor directly (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`) and traverse every intermediate directory component via `openat(dirfd, comp, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` and the leaf file via `openat(dirfd, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`. Sidecars (`.manifest.json`, `.raw`) MUST be opened from the same pinned parent `dirfd` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`. Never check a path and reopen it later by pathname.
+- **Regular File & Streaming Size Bound:** Verify `S_ISREG` via `fstat` on the open descriptor and enforce `max_bytes` (`256 MiB` pages, `4 MiB` manifests) during the read loop to reject FIFOs, device nodes, and racing file growth. Platforms lacking `O_NOFOLLOW` or `O_DIRECTORY` MUST return an explicit unsupported error rather than silently downgrading.
 - **Inline Payloads:** Inline base64/bytes page submission MUST be opt-in (`allow_inline_pages = false` by default) and bounded by `max_inline_bytes`.
 
 ---
 
 ## 5. Multi-Tenant Prefix-Cache Isolation
 
-- Serving engines with shared prefix caches MUST isolate MongrelKV-injected blocks from standard text requests and across tenants/pages/system prompts/base fingerprints using a cryptographic cache salt:
+- Serving engines with shared prefix caches MUST isolate MongrelKV-injected blocks from standard text requests and across tenants/pages/system prompts/base fingerprints using the exact cross-language binary transcript:
   ```text
-  mongrelkv:<SHA256("mongrelkv:salt_v1:" || tenant_id || "\0" || le32(pos_offset) || "\0" || system_prompt_sha256 || "\0" || base_fingerprint || ("\0" || page_sha256)*)>
+  mongrelkv:<lowercase_hex(SHA256(
+      "mongrelkv:salt_v1:"
+      || tenant_id || "\0"
+      || le32(pos_offset) || "\0"
+      || norm_lower(system_prompt_sha256) || "\0"
+      || norm_lower(base_fingerprint)
+      || ("\0" || norm_lower(page_sha256))*
+  ))>
   ```
+  where missing optional strings serialize as `""`, `norm_lower` trims ASCII whitespace and lowercases ASCII hex, `0 <= pos_offset <= 0xFFFF_FFFF`, and embedded NUL (`\0`) bytes in `tenant_id`, `system_prompt_sha256`, `base_fingerprint`, or any `page_sha256` MUST be rejected fail-closed.
 - Any standard (non-MongrelKV) request supplying a caller `cache_salt` beginning with `"mongrelkv:"` **MUST** be escaped to `"standard:" + cache_salt` so untrusted callers cannot probe or poison MongrelKV-isolated prefix blocks.
 - When `pos_offset > 0`, blocks in `[0, pos_offset)` may reuse standard warmed system-prompt hashes, while block hashes starting at `pos_offset` MUST be cryptographically chained with the isolation salt. Compacted sparse-skip SWA blocks MUST NEVER be registered into the shared prefix cache.

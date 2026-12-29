@@ -3,7 +3,7 @@
 **Status:** Normative (v1 / v2)
 **Magic:** `0x4D 0x4B 0x4B 0x56` (`"MKKV"`)
 **Endianness:** Little-endian for all multi-byte integers and IEEE-754 floats.
-**Size Ceiling:** `MAX_MKKV_BLOB_BYTES = 268,435,456` bytes (`256 MiB`).
+**Size Ceiling:** `MAX_MKKV_BLOB_BYTES = 268,435,456` bytes (`256 MiB`, enforced on **BOTH** serialized wire bytes AND total expanded FP32 K+V bytes `sum(2 * n_tokens * n_kv_heads * head_dim * 4)` before allocating payload buffers).
 
 ---
 
@@ -49,9 +49,13 @@ Layer IDs in the file MUST appear in strictly ascending order matching the scope
 | `6` | `fa_plus_top17` | `5, 11, 17, 18, 19, 20, 21, 22, 23` | Global layers + upper local layers |
 | `7` | `top_11_23` | `11..=23` (13 layers) | Mid-to-top owning layers |
 
-Under strict Bolt E4B geometry:
-- Global full-attention layers: `{5, 11, 17, 23, 29, 35, 41}` (`head_dim = 512`, `n_kv_heads = 2`).
-- Local SWA layers: all other indices (`head_dim = 256`, `n_kv_heads = 2`, sliding window `512`).
+Canonical global vs local layer classification (enforced in **BOTH** strict and relaxed geometry modes so `has_local_layers` cannot be spoofed):
+- Global full-attention layers: `{5, 11, 17, 23, 29, 35, 41}`.
+- Local SWA layers: all other indices.
+
+Geometry profiles:
+- **Strict Bolt E4B geometry (`strict_bolt_geometry = true`):** `n_kv_heads == 2`, global `head_dim == 512`, local `head_dim == 256` (sliding window `512`).
+- **Generic / relaxed geometry (`strict_bolt_geometry = false`):** `1 <= n_kv_heads <= 65535`, `1 <= head_dim <= 65535` (for `bf16`, any positive `head_dim` including odd widths is permitted; `int8_g32` and `int4_g32` require `head_dim % 32 == 0`). `is_global` MUST still equal `is_global_layer(layer_id)`.
 
 ---
 
@@ -65,7 +69,7 @@ Immediately following the 20-byte file header, `n_layers` layer records appear s
 |---:|---:|---|---|---|
 | `0` | 2 | `u16` | `layer_id` | MUST equal `scope.layer_ids()[i]`. |
 | `2` | 2 | `u16` | `head_dim` | MUST be `>= 1` (`512` global / `256` local under strict Bolt geometry). |
-| `4` | 1 | `u8` | `is_global` | MUST be `0` or `1` (values `> 1` fail closed). |
+| `4` | 1 | `u8` | `is_global` | MUST be `0` or `1` and MUST equal `is_global_layer(layer_id)` (values `> 1` or mismatches fail closed in both strict and relaxed modes). |
 | `5` | 1 | `u8` | `reserved` | MUST be `0x00`. |
 | `6` | 4 | `u32` | `k_data_len` | Byte length of `k_data`. |
 | `10` | 4 | `u32` | `v_data_len` | Byte length of `v_data` (MUST equal `k_data_len`). |
@@ -99,7 +103,7 @@ Each K and V tensor is stored in row-major `[n_tokens, n_kv_heads, head_dim]` or
 | `int8_g32` | `head_dim % 32 == 0` | `N` | `2 * (N / 32)` |
 | `int4_g32` | `head_dim % 32 == 0` and `N % 2 == 0` | `N / 2` | `2 * (N / 32)` |
 
-No trailing bytes are permitted after the final layer's `v_scales_f16`.
+No trailing bytes are permitted after the final layer's `v_scales_f16`. Both total wire bytes AND total expanded FP32 K+V bytes (`sum_l 2 * N_l * 4`) MUST be `<= 256 MiB` (`268,435,456` bytes).
 
 ---
 
@@ -109,26 +113,30 @@ No trailing bytes are permitted after the final layer's `v_scales_f16`.
 - **Encode:** IEEE-754 FP32 -> BF16 round-to-nearest-even (`rounding_bias = 0x7FFF + ((u >> 16) & 1)`). Non-finite inputs or BF16 overflow MUST fail closed.
 - **Decode:** `f32::from_bits((bits as u32) << 16)`. Any BF16 value with `(bits & 0x7F80) == 0x7F80` (NaN or +/-Inf) MUST fail closed.
 
-### 5.2 `int8_g32` (Symmetric Per-Group-32 INT8)
+### 5.2 `int8_g32` (Canonical Symmetric Per-Group-32 INT8)
 - Partition the flattened `[n_tokens, n_kv_heads, head_dim]` tensor into contiguous groups of `32` elements.
 - **Encode:**
   1. Reject any non-finite input. Let `amax = max(|x_i|)` over the group.
-  2. `raw_scale = (amax / 127.0)` if `amax > 0.0` else `1.0`.
-  3. Round `raw_scale` to IEEE-754 binary16 (`s_bits = f32_to_f16(raw_scale)`), widen back (`s_eff_raw = f16_to_f32(s_bits)`). Fail closed if non-finite.
-  4. `s_eff = s_eff_raw` if `s_eff_raw > 0.0` else `1.0`.
+  2. If `amax == 0.0`, emit `s_bits = 0x3C00` (`1.0`) and 32 zero bytes (`q_i = 0`).
+  3. Otherwise compute `raw_scale = amax / 127.0`, round to IEEE-754 binary16 (`s_bits = f32_to_f16(raw_scale)`), and widen back (`s_eff = f16_to_f32(s_bits)`). Fail closed if non-finite.
+  4. **Subnormal clamp:** If `s_eff == 0.0` (underflow on tiny positive `amax`), clamp `s_bits = 0x0001` (`2^-24`, smallest positive FP16 subnormal) and `s_eff = f16_to_f32(0x0001)` so a valid encoder never emits `(s_bits == 0, q != 0)`.
   5. For each element `x_i`: `q_i = clamp(round_ties_even(x_i / s_eff), -127, 127) as i8`.
   6. Store `q_i` as raw `i8` bytes in `data` and `s_bits` (LE `u16`) in `scales_f16`.
-- **Decode:**
-  1. For each group `g`: read `s_bits` from `scales_f16[2*g..2*g+2]`. Reject if `(s_bits & 0x7C00) == 0x7C00` (FP16 NaN/Inf).
-  2. `scale = f16_to_f32(s_bits)`.
-  3. `x_i = (q_i as i8 as f32) * scale`. Reject non-finite results.
+- **Decode (strict canonical fail-closed — identical to `MHSP`/`CHSP`):**
+  1. For each group `g`: read `s_bits` from `scales_f16[2*g..2*g+2]`.
+  2. Reject negative or negative-zero FP16 scale: `(s_bits & 0x8000) != 0` MUST fail closed.
+  3. Reject non-finite FP16 scale: `(s_bits & 0x7C00) == 0x7C00` MUST fail closed.
+  4. Reject non-canonical `q_i == -128` (`0x80`) MUST fail closed.
+  5. Reject zero scale with non-zero quantized element: `s_bits == 0x0000 && q_i != 0` MUST fail closed.
+  6. `scale = f16_to_f32(s_bits)`, `x_i = (q_i as i8 as f32) * scale`. Reject non-finite results.
 
 ### 5.3 `int4_g32` (Symmetric Per-Group-32 Signed Two's-Complement INT4 `[-8, 7]`)
 - Partition the flattened tensor into contiguous groups of `32` elements (`16` packed bytes + `2` scale bytes per group).
 - **Encode:**
-  1. Reject any non-finite input. Let `amax = max(|x_i|)`; `raw_scale = (amax / 7.0)` if `amax > 0.0` else `1.0`.
-  2. Compute `s_bits = f32_to_f16(raw_scale)`, `s_eff = f16_to_f32(s_bits)` (or `1.0` if `0.0`); reject non-finite scales.
-  3. For each adjacent pair `(x_{2k}, x_{2k+1})`:
+  1. Reject any non-finite input. Let `amax = max(|x_i|)`; if `amax == 0.0`, emit `s_bits = 0x3C00` (`1.0`) and 16 zero bytes.
+  2. Otherwise compute `raw_scale = amax / 7.0`, round to IEEE-754 binary16 (`s_bits = f32_to_f16(raw_scale)`), and widen back (`s_eff = f16_to_f32(s_bits)`). Reject non-finite scales.
+  3. **Subnormal clamp:** If `s_eff == 0.0` (underflow on tiny positive `amax`), clamp `s_bits = 0x0001` (`2^-24`, smallest positive FP16 subnormal) and `s_eff = f16_to_f32(0x0001)` so a valid encoder never emits `(s_bits == 0, q != 0)`.
+  4. For each adjacent pair `(x_{2k}, x_{2k+1})`:
      - `q0 = clamp(round_ties_even(x_{2k} / s_eff), -8, 7) as i8`
      - `q1 = clamp(round_ties_even(x_{2k+1} / s_eff), -8, 7) as i8`
      - `packed = (q0 as u8 & 0x0F) | ((q1 as u8 & 0x0F) << 4)` (low nibble = even element, high nibble = odd element).
@@ -143,26 +151,33 @@ No trailing bytes are permitted after the final layer's `v_scales_f16`.
 
 ## 6. RoPE Position Rebasing
 
-When an `MKKV` page captured at origin `P_orig` (`captured_token_origin`, default `0`) is injected at logical position `pos_offset`, cached Keys are rotated by `delta_pos = pos_offset - P_orig` while Values remain unchanged:
+When an `MKKV` page captured at origin `P_orig` (`manifest.captured_token_origin`, default `0`) is injected at logical position `pos_offset`, cached Keys are rotated by the signed delta `delta_pos = pos_offset - P_orig` (supporting negative, zero, and positive deltas) while Values remain unchanged:
 
+- **Legal Delta Domain & Precision Contract:**
+  - `|delta_pos| <= 2^53 - 1` (`9,007,199,254,740,991`, exact IEEE-754 FP64 integer representability) across Rust, Python, and C11. Values outside this range MUST fail closed.
+  - Angles are computed in IEEE-754 FP64 using the exact operation order:
+    `theta_j = ((delta_pos as f64) * freq_scale) * (rope_base ** (-(2 * j) / denom)) / freq_factor[j]`
+    where `freq_scale` is a finite positive multiplier (`> 0.0`), `rope_base` is finite `> 1.0`, and each optional `freq_factor[j]` is finite `> 0.0`.
+  - Rotated FP64 outputs `y0 = x0 * cos(theta_j) - x1 * sin(theta_j)` and `y1 = x0 * sin(theta_j) + x1 * cos(theta_j)` MUST be validated `isfinite(y) && fabs(y) <= FLT_MAX` BEFORE narrowing to IEEE-754 FP32 so out-of-range narrowing never causes UB or silent `Inf`.
+  - Conformance tolerance for small-delta reference vectors is `<= 1e-6` absolute error; unrotated coordinates MUST be preserved **bit-for-bit** (including `-0.0`).
 - **Proportional Split-Half (`gemma4_proportional` — default for Bolt E4B):**
-  - Pairs `(j, j + head_dim / 2)` for `j in 0..(rope_dim / 2)`.
-  - Angle `theta_j = delta_pos * (rope_base ** (-(2 * j) / head_dim)) * freq_scale / freq_factor[j]` (full `head_dim` denominator; computed in IEEE-754 FP64).
-  - Rotation: `k'[j] = (k[j] * cos(theta_j) - k[j + half] * sin(theta_j)) as f32`, `k'[j + half] = (k[j] * sin(theta_j) + k[j + half] * cos(theta_j)) as f32`.
-  - Unrotated coordinates `[rope_dim/2, head_dim/2)` and `[head_dim/2 + rope_dim/2, head_dim)` **MUST** be preserved bit-for-bit.
-- **Split-Half (`neox`):** pairs `(j, j + rope_dim / 2)` with denominator `rope_dim`.
-- **Interleaved (`norm`):** pairs `(2 * j, 2 * j + 1)` with denominator `rope_dim`.
-- **Fail-Closed Restrictions:** Non-zero `delta_pos` **MUST** fail closed if:
+  - Pairs `(j, j + head_dim / 2)` for `j in 0..(rope_dim / 2)`, denominator `denom = head_dim`.
+  - Unrotated coordinates `[rope_dim/2, head_dim/2)` and `[head_dim/2 + rope_dim/2, head_dim)` MUST be preserved bit-for-bit.
+- **Split-Half (`neox`):** pairs `(j, j + rope_dim / 2)`, denominator `denom = rope_dim`; unrotated `[rope_dim, head_dim)` preserved bit-for-bit.
+- **Interleaved (`norm`):** pairs `(2 * j, 2 * j + 1)`, denominator `denom = rope_dim`; unrotated `[rope_dim, head_dim)` preserved bit-for-bit.
+- **Pure NoPE (`none` / `rope_dim = 0`):** validates parameters and input finiteness and leaves all coordinates bit-identical.
+- **Fail-Closed Restrictions:** All parameter checks (`head_dim`, `rope_dim`, `rope_base`, `freq_scale`, `freq_factors`, `has_k_norm_after_rope`, `ext_factor`) MUST run consistently (never bypassed by an early NoPE return). Non-zero `delta_pos` **MUST** fail closed if:
   1. the page contains local SWA layers,
-  2. K-norm is applied after RoPE (`has_k_norm_after_rope == true`), or
-  3. YaRN `ext_factor != 0.0`.
+  2. K-norm is applied after RoPE (`has_k_norm_after_rope == true`),
+  3. YaRN `ext_factor != 0.0`, or
+  4. the adapter cannot establish the model's supported rotation semantics.
 
 ---
 
 ## 7. Sparse Global-Only SWA Semantics
 
 When a sparse `MKKV` page (e.g., `fa_5_11_17_23`) populates only global full-attention layers and omits SWA layers:
-- Inference engines **MUST NOT** leave recycled prior-tenant data or uninitialized NaN in SWA blocks read by continuation tokens.
+- Inference engines **MUST NOT** leave recycled prior-tenant data, stale reused SWA cache contents, or uninitialized NaN in SWA blocks read by continuation tokens. Untouched SWA slots in caller-supplied caches MUST be verified empty (`offset == 0`) or explicitly proven to hold only the authorized `[0, pos_offset)` prefix for the current tenant/request; unverifiable reused caches MUST fail closed.
 - Inference engines **MUST NOT** dilute SWA attention denominators with phantom zero-key slots for the unpopulated `[pos_offset, pos_offset + n_tokens)` span (either compact/skip the unpopulated prefix span in SWA layers or reject via explicit policy).
 
 ---

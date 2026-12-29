@@ -7,7 +7,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Dict, List, Mapping, Tuple, Union
+from typing import Any, Dict, List, Mapping, Tuple, Union
 
 import numpy as np
 
@@ -132,16 +132,23 @@ def scope_has_local_layers(scope: str) -> bool:
     return any(not is_global_layer(lid) for lid in SCOPE_LAYERS[scope])
 
 
+def _require_kv_quant(quant: Any) -> KvQuantKind:
+    if not isinstance(quant, KvQuantKind):
+        raise MongrelKVValidationError(f"Invalid MKKV quant kind {quant!r}")
+    return quant
+
+
 def _expected_mkkv_layer_lengths(
     quant: KvQuantKind, n_tokens: int, n_kv_heads: int, head_dim: int
 ) -> Tuple[int, int]:
+    quant = _require_kv_quant(quant)
     if n_tokens <= 0 or n_kv_heads <= 0 or head_dim <= 0:
         raise MongrelKVValidationError(
             f"Invalid MKKV geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads} head_dim={head_dim}"
         )
-    if head_dim > MAX_HEAD_DIM or head_dim % 2 != 0:
+    if head_dim > MAX_HEAD_DIM:
         raise MongrelKVValidationError(
-            f"Invalid MKKV head_dim {head_dim} (must be even and <= {MAX_HEAD_DIM})"
+            f"Invalid MKKV head_dim {head_dim} (must be in 1..={MAX_HEAD_DIM})"
         )
     n_el = n_tokens * n_kv_heads * head_dim
     if quant == KvQuantKind.BF16:
@@ -153,13 +160,16 @@ def _expected_mkkv_layer_lengths(
     scales_len = (n_el // 32) * 2
     if quant == KvQuantKind.INT8_G32:
         return n_el, scales_len
-    if n_el % 2 != 0:
-        raise MongrelKVValidationError("MKKV int4_g32 element count must be even")
-    return n_el // 2, scales_len
+    if quant == KvQuantKind.INT4_G32:
+        if n_el % 2 != 0:
+            raise MongrelKVValidationError("MKKV int4_g32 element count must be even")
+        return n_el // 2, scales_len
+    raise MongrelKVValidationError(f"Unsupported MKKV quant kind {quant!r}")
 
 
 def quantize_mkkv_tensor(arr: np.ndarray, quant: KvQuantKind) -> Tuple[bytes, bytes]:
     """Pack a contiguous FP32 tensor into canonical MKKV `(data, scales_f16)` bytes."""
+    quant = _require_kv_quant(quant)
     f32 = np.ascontiguousarray(arr, dtype=np.float32)
     if not np.all(np.isfinite(f32)):
         raise MongrelKVValidationError(
@@ -180,17 +190,24 @@ def quantize_mkkv_tensor(arr: np.ndarray, quant: KvQuantKind) -> Tuple[bytes, by
     scales_u16 = scales_f16.view("<u2")
     if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
         raise MongrelKVValidationError("MKKV quantization scale overflowed FP16")
+    # Clamp underflowing scale on positive amax to smallest positive FP16 subnormal (0x0001)
+    # so valid encoding never emits (s_bits == 0, q != 0).
+    underflow = (amax > 0.0) & ((scales_u16 & np.uint16(0x7FFF)) == 0)
+    scales_u16 = np.where(underflow, np.uint16(0x0001), scales_u16).astype("<u2")
+    scales_f16 = scales_u16.view("<f2")
     eff_scales = scales_f16.astype(np.float32)[:, None]
     eff_scales = np.where(eff_scales > 0.0, eff_scales, np.float32(1.0))
     scaled = np.rint(groups / eff_scales)
     if quant == KvQuantKind.INT8_G32:
         q_i8 = np.clip(scaled, -127.0, 127.0).astype(np.int8)
         return q_i8.tobytes(), scales_f16.tobytes()
-    q_i8 = np.clip(scaled, -8.0, 7.0).astype(np.int8).reshape(-1)
-    even = q_i8[0::2].astype(np.uint8) & np.uint8(0x0F)
-    odd = q_i8[1::2].astype(np.uint8) & np.uint8(0x0F)
-    packed = (even | (odd << np.uint8(4))).astype(np.uint8)
-    return packed.tobytes(), scales_f16.tobytes()
+    if quant == KvQuantKind.INT4_G32:
+        q_i8 = np.clip(scaled, -8.0, 7.0).astype(np.int8).reshape(-1)
+        even = q_i8[0::2].astype(np.uint8) & np.uint8(0x0F)
+        odd = q_i8[1::2].astype(np.uint8) & np.uint8(0x0F)
+        packed = (even | (odd << np.uint8(4))).astype(np.uint8)
+        return packed.tobytes(), scales_f16.tobytes()
+    raise MongrelKVValidationError(f"Unsupported MKKV quant kind {quant!r}")
 
 
 def dequantize_mkkv_tensor(
@@ -200,6 +217,7 @@ def dequantize_mkkv_tensor(
     shape: Tuple[int, int, int],
 ) -> np.ndarray:
     """Dequantize canonical MKKV `(data, scales_f16)` bytes to finite FP32 `[T, H_kv, D]`."""
+    quant = _require_kv_quant(quant)
     if len(shape) != 3:
         raise MongrelKVValidationError(
             f"Expected 3D shape (n_tokens, n_kv_heads, head_dim), got {shape}"
@@ -217,11 +235,23 @@ def dequantize_mkkv_tensor(
     scales_u16 = np.frombuffer(scales_f16, dtype="<u2")
     if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
         raise MongrelKVValidationError("MKKV scales contain non-finite FP16 value")
-    scales = scales_u16.view("<f2").astype(np.float32)
     if quant == KvQuantKind.INT8_G32:
-        q = np.frombuffer(data, dtype=np.int8).astype(np.float32).reshape(-1, 32)
-        out = (q * scales[:, None]).reshape(shape)
-    else:
+        if np.any((scales_u16 & np.uint16(0x8000)) != 0):
+            raise MongrelKVValidationError("MKKV int8_g32 contains negative FP16 scale")
+        q_i8 = np.frombuffer(data, dtype=np.int8).reshape(-1, 32)
+        if np.any(q_i8 == np.int8(-128)):
+            raise MongrelKVValidationError(
+                "MKKV int8_g32 contains non-canonical quantized value -128"
+            )
+        zero_scales = scales_u16 == 0
+        if np.any(zero_scales[:, None] & (q_i8 != 0)):
+            raise MongrelKVValidationError(
+                "MKKV int8_g32 has zero scale with non-zero quantized element"
+            )
+        scales = scales_u16.view("<f2").astype(np.float32)
+        out = (q_i8.astype(np.float32) * scales[:, None]).reshape(shape)
+    elif quant == KvQuantKind.INT4_G32:
+        scales = scales_u16.view("<f2").astype(np.float32)
         packed = np.frombuffer(data, dtype=np.uint8)
         lo = (packed & np.uint8(0x0F)).astype(np.int8)
         hi = ((packed >> np.uint8(4)) & np.uint8(0x0F)).astype(np.int8)
@@ -232,6 +262,8 @@ def dequantize_mkkv_tensor(
         q[0::2] = lo.astype(np.float32)
         q[1::2] = hi.astype(np.float32)
         out = (q.reshape(-1, 32) * scales[:, None]).reshape(shape)
+    else:
+        raise MongrelKVValidationError(f"Unsupported MKKV quant kind {quant!r}")
     if not np.all(np.isfinite(out)):
         raise MongrelKVValidationError(
             f"MKKV {quant.label} dequantization produced non-finite value"
@@ -303,21 +335,10 @@ def encode_mkkv_v1(
             f"MKKV v1 encode received layers outside scope {scope!r}: {extra}"
         )
 
-    out = bytearray()
-    out.extend(
-        struct.pack(
-            MKKV_HEADER_FMT,
-            MKKV_MAGIC,
-            MKKV_VERSION_V1,
-            SCOPE_TO_WIRE_ID[scope],
-            qkind.as_v1_u8(),
-            qkind.group_size,
-            n_kv_heads,
-            n_tokens,
-            len(exp_layers),
-            0,
-        )
-    )
+    # Pass 1: validate ALL layers' geometry and aggregate wire/FP32 budgets BEFORE quantizing or allocating.
+    prepared: List[Tuple[int, int, bool, np.ndarray, np.ndarray]] = []
+    total_decoded_bytes = 0
+    total_wire_bytes = MKKV_HEADER_BYTES
     for lid in exp_layers:
         if lid not in layers_kv:
             raise MongrelKVValidationError(f"Missing layer {lid} for scope {scope!r}")
@@ -340,7 +361,35 @@ def encode_mkkv_v1(
                 raise MongrelKVValidationError(
                     f"Bolt E4B layer {lid} head_dim {hd} != expected {exp_hd}"
                 )
-        _expected_mkkv_layer_lengths(qkind, n_tokens, n_kv_heads, hd)
+        dlen, slen = _expected_mkkv_layer_lengths(qkind, n_tokens, n_kv_heads, hd)
+        total_decoded_bytes += n_tokens * n_kv_heads * hd * 2 * 4
+        if total_decoded_bytes > MAX_DECODED_BYTES:
+            raise MongrelKVValidationError(
+                f"MKKV v1 decoded FP32 size {total_decoded_bytes} exceeds {MAX_DECODED_BYTES} bytes"
+            )
+        total_wire_bytes += MKKV_V1_LAYER_DESC_BYTES + 2 * dlen + 2 * slen
+        if total_wire_bytes > MAX_MONGREL_KV_BLOB_BYTES:
+            raise MongrelKVValidationError(
+                f"MKKV v1 blob size {total_wire_bytes} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
+            )
+        prepared.append((lid, hd, is_glob, k_f32, v_f32))
+
+    out = bytearray()
+    out.extend(
+        struct.pack(
+            MKKV_HEADER_FMT,
+            MKKV_MAGIC,
+            MKKV_VERSION_V1,
+            SCOPE_TO_WIRE_ID[scope],
+            qkind.as_v1_u8(),
+            qkind.group_size,
+            n_kv_heads,
+            n_tokens,
+            len(exp_layers),
+            0,
+        )
+    )
+    for lid, hd, is_glob, k_f32, v_f32 in prepared:
         k_data, k_scales = quantize_mkkv_tensor(k_f32, qkind)
         v_data, v_scales = quantize_mkkv_tensor(v_f32, qkind)
         out.extend(
@@ -360,10 +409,6 @@ def encode_mkkv_v1(
         out.extend(v_data)
         out.extend(k_scales)
         out.extend(v_scales)
-        if len(out) > MAX_MONGREL_KV_BLOB_BYTES:
-            raise MongrelKVValidationError(
-                f"MKKV v1 blob exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
-            )
     return bytes(out)
 
 
@@ -394,21 +439,10 @@ def encode_mkkv_v2(
             f"MKKV v2 layers outside scope {scope!r}: quants={extra_q}, kv={extra_kv}"
         )
 
-    out = bytearray()
-    out.extend(
-        struct.pack(
-            MKKV_HEADER_FMT,
-            MKKV_MAGIC,
-            MKKV_VERSION_V2,
-            SCOPE_TO_WIRE_ID[scope],
-            MKKV_QUANT_MIXED_V2,
-            0,
-            n_kv_heads,
-            n_tokens,
-            len(exp_layers),
-            0,
-        )
-    )
+    # Pass 1: validate ALL layers' geometry and aggregate wire/FP32 budgets BEFORE quantizing or allocating.
+    prepared: List[Tuple[int, int, KvQuantKind, np.ndarray, np.ndarray]] = []
+    total_decoded_bytes = 0
+    total_wire_bytes = MKKV_HEADER_BYTES
     for lid in exp_layers:
         if lid not in layers_kv or lid not in layer_quants:
             raise MongrelKVValidationError(
@@ -435,7 +469,35 @@ def encode_mkkv_v2(
                 raise MongrelKVValidationError(
                     f"Bolt E4B layer {lid} head_dim {hd} != expected {exp_hd}"
                 )
-        _expected_mkkv_layer_lengths(lq, n_tokens, n_kv_heads, hd)
+        dlen, slen = _expected_mkkv_layer_lengths(lq, n_tokens, n_kv_heads, hd)
+        total_decoded_bytes += n_tokens * n_kv_heads * hd * 2 * 4
+        if total_decoded_bytes > MAX_DECODED_BYTES:
+            raise MongrelKVValidationError(
+                f"MKKV v2 decoded FP32 size {total_decoded_bytes} exceeds {MAX_DECODED_BYTES} bytes"
+            )
+        total_wire_bytes += MKKV_V2_LAYER_DESC_BYTES + 2 * dlen + 2 * slen
+        if total_wire_bytes > MAX_MONGREL_KV_BLOB_BYTES:
+            raise MongrelKVValidationError(
+                f"MKKV v2 blob size {total_wire_bytes} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
+            )
+        prepared.append((lid, hd, lq, k_f32, v_f32))
+
+    out = bytearray()
+    out.extend(
+        struct.pack(
+            MKKV_HEADER_FMT,
+            MKKV_MAGIC,
+            MKKV_VERSION_V2,
+            SCOPE_TO_WIRE_ID[scope],
+            MKKV_QUANT_MIXED_V2,
+            0,
+            n_kv_heads,
+            n_tokens,
+            len(exp_layers),
+            0,
+        )
+    )
+    for lid, hd, lq, k_f32, v_f32 in prepared:
         k_data, k_scales = quantize_mkkv_tensor(k_f32, lq)
         v_data, v_scales = quantize_mkkv_tensor(v_f32, lq)
         out.extend(
@@ -457,10 +519,6 @@ def encode_mkkv_v2(
         out.extend(v_data)
         out.extend(k_scales)
         out.extend(v_scales)
-        if len(out) > MAX_MONGREL_KV_BLOB_BYTES:
-            raise MongrelKVValidationError(
-                f"MKKV v2 blob exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
-            )
     return bytes(out)
 
 

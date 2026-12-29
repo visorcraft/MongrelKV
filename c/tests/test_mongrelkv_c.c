@@ -466,7 +466,18 @@ static void test_mhsp_v1_v2_and_subnormal_tail_quant(void) {
         memset(page.envelope.model_fingerprint, 0x11, 32u);
         memset(page.envelope.tokenizer_fingerprint, 0x22, 32u);
         memset(page.envelope.adapter_fingerprint, 0x33, 32u);
-        memset(page.envelope.prefix_token_sha256, 0x44, 32u);
+        {
+            uint8_t tok_le[16];
+            size_t ti;
+            for (ti = 0u; ti < 4u; ++ti) {
+                uint32_t tu = (uint32_t)tok_hist[ti];
+                tok_le[ti * 4u + 0u] = (uint8_t)(tu & 0xFFu);
+                tok_le[ti * 4u + 1u] = (uint8_t)((tu >> 8u) & 0xFFu);
+                tok_le[ti * 4u + 2u] = (uint8_t)((tu >> 16u) & 0xFFu);
+                tok_le[ti * 4u + 3u] = (uint8_t)((tu >> 24u) & 0xFFu);
+            }
+            mk_sha256(tok_le, sizeof(tok_le), page.envelope.prefix_token_sha256);
+        }
 
         page.header.hidden = 16u;
         page.header.n_layers = 2u;
@@ -576,12 +587,30 @@ static void test_mhsp_v1_v2_and_subnormal_tail_quant(void) {
                     float tol = (qs[qi] == MK_RECURRENT_FP32) ? 0.0f : 0.025f;
                     MK_ASSERT(fabsf(dec.layers[1].gdn_state[i] - gdn_state[i]) <= tol);
                 }
-                /* Envelope fingerprint verification */
+                /* Envelope fingerprint & full 4-digest serving-contract verification */
                 MK_ASSERT_STATUS(
                     mk_hybrid_envelope_verify_fingerprints(
                         &dec.envelope, page.envelope.model_fingerprint,
                         page.envelope.tokenizer_fingerprint, page.envelope.adapter_fingerprint),
                     MK_OK);
+                MK_ASSERT_STATUS(
+                    mk_hybrid_envelope_verify_serving_contract(
+                        &dec.envelope, page.envelope.model_fingerprint,
+                        page.envelope.tokenizer_fingerprint, page.envelope.adapter_fingerprint,
+                        page.envelope.prefix_token_sha256),
+                    MK_OK);
+                MK_ASSERT_STATUS(
+                    mk_hybrid_envelope_verify_serving_contract(
+                        &dec.envelope, page.envelope.model_fingerprint,
+                        page.envelope.tokenizer_fingerprint, page.envelope.adapter_fingerprint,
+                        page.envelope.model_fingerprint),
+                    MK_ERR_DIGEST_MISMATCH);
+                MK_ASSERT_STATUS(
+                    mk_hybrid_envelope_verify_serving_contract(
+                        &dec.envelope, page.envelope.model_fingerprint,
+                        page.envelope.tokenizer_fingerprint, NULL,
+                        page.envelope.prefix_token_sha256),
+                    MK_ERR_SECURITY);
                 MK_ASSERT_STATUS(
                     mk_hybrid_envelope_verify_fingerprints(
                         &dec.envelope, page.envelope.tokenizer_fingerprint,
@@ -591,6 +620,54 @@ static void test_mhsp_v1_v2_and_subnormal_tail_quant(void) {
                 mk_free(bytes);
             }
             MK_ASSERT(len_v2 < len_v1);
+
+            /* Encoder fail-closed checks: invalid quant enum & orphan K/V buffer. */
+            {
+                uint8_t *bad_b = NULL;
+                size_t bad_l = 0u;
+                MK_ASSERT_STATUS(
+                    mk_mhsp_encode(&page, (mk_hybrid_recurrent_quant_t)99, &bad_b, &bad_l),
+                    MK_ERR_BAD_QUANT);
+                MK_ASSERT(bad_b == NULL && bad_l == 0u);
+
+                /* Orphan K pointer on a layer whose presence bit is clear MUST fail closed! */
+                layers[1].k_bytes = k_f16;
+                MK_ASSERT_STATUS(
+                    mk_mhsp_encode(&page, MK_RECURRENT_FP32, &bad_b, &bad_l),
+                    MK_ERR_BAD_HEADER);
+                layers[1].k_bytes = NULL;
+
+                /* MTP row with INDEXER presence bit is forbidden (spec/MHSP-v2.md §4.1). */
+                layers[2].row.presence = MK_MHSP_PRESENCE_KV | MK_MHSP_PRESENCE_INDEXER;
+                layers[2].indexer_ring = idx_ring;
+                layers[2].indexer_ring_len = 64u * 8u;
+                layers[2].indexer_pooled_keys = idx_pool;
+                layers[2].indexer_pooled_len = 8u;
+                MK_ASSERT_STATUS(
+                    mk_mhsp_encode(&page, MK_RECURRENT_FP32, &bad_b, &bad_l),
+                    MK_ERR_BAD_HEADER);
+                layers[2].row.presence = MK_MHSP_PRESENCE_KV;
+                layers[2].indexer_ring = NULL;
+                layers[2].indexer_ring_len = 0u;
+                layers[2].indexer_pooled_keys = NULL;
+                layers[2].indexer_pooled_len = 0u;
+
+                /* GDN row with pool_stride > 64 (and INDEXER bit clear) MUST be accepted. */
+                layers[1].row.pool_stride = 128u;
+                layers[1].row.n_pool = 0u;
+                {
+                    uint8_t *ok_b = NULL;
+                    size_t ok_l = 0u;
+                    mk_mhsp_page_t ok_dec;
+                    MK_ASSERT_STATUS(mk_mhsp_encode(&page, MK_RECURRENT_FP32, &ok_b, &ok_l), MK_OK);
+                    MK_ASSERT_STATUS(mk_mhsp_decode(ok_b, ok_l, &ok_dec), MK_OK);
+                    MK_ASSERT(ok_dec.layers[1].row.pool_stride == 128u);
+                    mk_mhsp_page_free(&ok_dec);
+                    mk_free(ok_b);
+                }
+                layers[1].row.pool_stride = 4u;
+                layers[1].row.n_pool = 1u;
+            }
         }
     }
 }
@@ -810,6 +887,47 @@ static void test_rope_rebasing_all_styles_and_guards(void) {
         MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(keys, 2u, 1, &p), MK_ERR_NON_FINITE);
         /* Vector 0 AND Vector 1 must remain 100% untouched! */
         MK_ASSERT(memcmp(keys, orig, sizeof(orig)) == 0);
+
+        /* Checked buffer bounds, YaRN ext_factor, per-pair freq_factors, and 2^53-1 delta ceiling. */
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32_checked(keys, 7u, 2u, 1, &p), MK_ERR_BUFFER_TOO_SMALL);
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32_checked(keys, 8u, 2u, MK_ROPE_MAX_DELTA_POS + 1, &p), MK_ERR_BAD_HEADER);
+        p.ext_factor = 1.0;
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32_checked(keys, 8u, 2u, 1, &p), MK_ERR_UNSUPPORTED);
+        p.ext_factor = 0.0;
+        {
+            double ff[2] = {2.0, 4.0};
+            float v_ff[4] = {1.0f, -0.5f, 0.25f, 0.75f};
+            float v_ff_orig[4];
+            memcpy(v_ff_orig, v_ff, sizeof(v_ff));
+            p.freq_factors = ff;
+            p.freq_factors_len = 2u;
+            MK_ASSERT_STATUS(mk_rope_rebase_keys_f32_checked(v_ff, 4u, 1u, 7, &p), MK_OK);
+            MK_ASSERT_STATUS(mk_rope_rebase_keys_f32_checked(v_ff, 4u, 1u, -7, &p), MK_OK);
+            MK_ASSERT(fabsf(v_ff[0] - v_ff_orig[0]) < 1e-5f);
+            p.freq_factors_len = 1u; /* wrong length fails closed */
+            MK_ASSERT_STATUS(mk_rope_rebase_keys_f32_checked(v_ff, 4u, 1u, 7, &p), MK_ERR_BAD_HEADER);
+        }
+        /* NoPE / rope_dim == 0 MUST still validate rope_base, freq_scale, k_norm, and ext_factor! */
+        memset(&p, 0, sizeof(p));
+        p.style = MK_ROPE_NONE;
+        p.head_dim = 4u;
+        p.rope_dim = 2u;
+        p.rope_base = 10000.0;
+        p.freq_scale = 1.0;
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32_checked(keys, 8u, 2u, 0, &p), MK_ERR_BAD_HEADER);
+
+        p.rope_dim = 0u;
+        p.rope_base = 0.5;
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32_checked(keys, 8u, 2u, 8, &p), MK_ERR_BAD_HEADER);
+        p.rope_base = 10000.0;
+        p.freq_scale = -1.0;
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32_checked(keys, 8u, 2u, 8, &p), MK_ERR_BAD_HEADER);
+        p.freq_scale = 1.0;
+        p.has_k_norm_after_rope = 1;
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32_checked(keys, 8u, 2u, 8, &p), MK_ERR_UNSUPPORTED);
+        p.has_k_norm_after_rope = 0;
+        p.ext_factor = 1.0;
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32_checked(keys, 8u, 2u, 8, &p), MK_ERR_UNSUPPORTED);
     }
 }
 
@@ -818,6 +936,29 @@ static void test_adversarial_negatives_fail_closed(void) {
     mk_mhsp_page_t hpage;
     mk_chsp_page_t cpage;
     uint8_t buf[256];
+
+    /* Error-path output zeroing: stale pointers are reset even on NULL input args. */
+    memset(&mpage, 0xA5, sizeof(mpage));
+    MK_ASSERT_STATUS(mk_mkkv_parse(NULL, 0u, 1, &mpage), MK_ERR_INVALID_ARG);
+    MK_ASSERT(mpage.layers == NULL && mpage.n_layers == 0u);
+    mk_mkkv_page_free(&mpage);
+
+    memset(&hpage, 0xA5, sizeof(hpage));
+    MK_ASSERT_STATUS(mk_mhsp_decode(NULL, 0u, &hpage), MK_ERR_INVALID_ARG);
+    MK_ASSERT(hpage.layers == NULL && hpage.tok_hist == NULL);
+    mk_mhsp_page_free(&hpage);
+
+    memset(&cpage, 0xA5, sizeof(cpage));
+    MK_ASSERT_STATUS(mk_chsp_decode(NULL, 0u, &cpage), MK_ERR_INVALID_ARG);
+    MK_ASSERT(cpage.mamba_layers == NULL && cpage.last_hidden == NULL);
+    mk_chsp_page_free(&cpage);
+
+    {
+        uint8_t *stale_ptr = buf;
+        size_t stale_len = 999u;
+        MK_ASSERT_STATUS(mk_read_file_confined(NULL, "x", 16u, &stale_ptr, &stale_len), MK_ERR_INVALID_ARG);
+        MK_ASSERT(stale_ptr == NULL && stale_len == 0u);
+    }
 
     /* Bad magic, truncated header, bad version, non-zero flags */
     memset(buf, 0, sizeof(buf));
@@ -931,13 +1072,16 @@ static void test_confined_posix_loader(void) {
     /* 2. Ceiling exceeded fails closed */
     MK_ASSERT_STATUS(mk_read_file_confined(allowed, "sub/page.mkkv", 8u, &data, &len), MK_ERR_SIZE_LIMIT);
 
-    /* 3. Traversal, symlink leaf escape, symlink intermediate dir escape, outside abs, tilde, dir, FIFO */
+    /* 3. Traversal, symlink leaf escape, symlink intermediate dir escape, outside abs, tilde, backslash, dir, FIFO */
+    MK_ASSERT(mk_has_confined_posix_loader() == 1);
     MK_ASSERT_STATUS(mk_read_file_confined(allowed, "../outside/secret.mkkv", 1024u, &data, &len), MK_ERR_SECURITY);
     MK_ASSERT_STATUS(mk_read_file_confined(allowed, "sub/../../outside/secret.mkkv", 1024u, &data, &len), MK_ERR_SECURITY);
     MK_ASSERT_STATUS(mk_read_file_confined(allowed, "escape.mkkv", 1024u, &data, &len), MK_ERR_SECURITY);
     MK_ASSERT_STATUS(mk_read_file_confined(allowed, "dirlink/secret.mkkv", 1024u, &data, &len), MK_ERR_SECURITY);
     MK_ASSERT_STATUS(mk_read_file_confined(allowed, out_file, 1024u, &data, &len), MK_ERR_SECURITY);
     MK_ASSERT_STATUS(mk_read_file_confined(allowed, "~/secret.mkkv", 1024u, &data, &len), MK_ERR_SECURITY);
+    MK_ASSERT_STATUS(mk_read_file_confined(allowed, "sub\\page.mkkv", 1024u, &data, &len), MK_ERR_SECURITY);
+    MK_ASSERT_STATUS(mk_read_file_confined(allowed, "sub/", 1024u, &data, &len), MK_ERR_SECURITY);
     MK_ASSERT_STATUS(mk_read_file_confined(allowed, "sub", 1024u, &data, &len), MK_ERR_SECURITY);
     MK_ASSERT_STATUS(mk_read_file_confined(allowed, "pipe.mkkv", 1024u, &data, &len), MK_ERR_SECURITY);
 
@@ -1018,9 +1162,14 @@ static int json_get_i64(
     size_t vs = 0u;
     char *endp = NULL;
     long long v;
-    if (!json_find_key_in_span(s, start, end, key, &vs)) { return 0; }
+    if (!json_find_key_in_span(s, start, end, key, &vs) || vs >= end) { return 0; }
+    errno = 0;
     v = strtoll(s + vs, &endp, 10);
-    if (endp == s + vs) { return 0; }
+    if (errno != 0 || endp == s + vs || (size_t)(endp - s) > end) { return 0; }
+    if (endp < s + end && *endp != ',' && *endp != '}' && *endp != ']' &&
+        *endp != ' ' && *endp != '\t' && *endp != '\r' && *endp != '\n') {
+        return 0;
+    }
     *out = (int64_t)v;
     return 1;
 }
@@ -1030,9 +1179,10 @@ static int json_get_f64(
     size_t vs = 0u;
     char *endp = NULL;
     double v;
-    if (!json_find_key_in_span(s, start, end, key, &vs)) { return 0; }
+    if (!json_find_key_in_span(s, start, end, key, &vs) || vs >= end) { return 0; }
+    errno = 0;
     v = strtod(s + vs, &endp);
-    if (endp == s + vs) { return 0; }
+    if (errno != 0 || !isfinite(v) || endp == s + vs || (size_t)(endp - s) > end) { return 0; }
     *out = v;
     return 1;
 }
@@ -1333,7 +1483,7 @@ static void test_official_conformance_suite(void) {
     }
     MK_ASSERT(n_pos == 11);
 
-    /* 2. ALL 24 adversarial negative binary fixtures must fail closed with EXACT status! */
+    /* 2. ALL 33 adversarial negative binary fixtures must fail closed with EXACT status! */
     MK_ASSERT(json_find_container_span(vj, 0u, vjson_len, "negative", '[', ']', &arr_s, &arr_e));
     cur = arr_s + 1u;
     while (json_next_array_obj(vj, arr_e, &cur, &os, &oe)) {
@@ -1351,6 +1501,7 @@ static void test_official_conformance_suite(void) {
         MK_ASSERT(json_get_string(vj, os, oe, "path", rel, sizeof(rel)));
         MK_ASSERT(json_get_string(vj, os, oe, "expected_error", exp_err, sizeof(exp_err)));
         MK_ASSERT(json_get_i64(vj, os, oe, "byte_len", &exp_len));
+        MK_ASSERT(exp_len >= 0 && (uint64_t)exp_len <= (uint64_t)MK_MAX_PAGE_BYTES);
         MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, rel, MK_MAX_PAGE_BYTES, &raw, &raw_len), MK_OK);
         MK_ASSERT(raw_len == (size_t)exp_len);
 
@@ -1366,8 +1517,10 @@ static void test_official_conformance_suite(void) {
                  strcmp(exp_err, "negative_scale") == 0 ||
                  strcmp(exp_err, "non_canonical_zero_scale") == 0) want = MK_ERR_BAD_QUANT;
         else if (strcmp(exp_err, "non_finite") == 0) want = MK_ERR_NON_FINITE;
+        else if (strcmp(exp_err, "prefix_sha_mismatch") == 0) want = MK_ERR_DIGEST_MISMATCH;
         else if (strcmp(exp_err, "invalid_layer_id") == 0 ||
-                 strcmp(exp_err, "n_pos_exceeds_tmax") == 0) want = MK_ERR_BAD_HEADER;
+                 strcmp(exp_err, "n_pos_exceeds_tmax") == 0 ||
+                 strcmp(exp_err, "invalid_header") == 0) want = MK_ERR_BAD_HEADER;
         else MK_ASSERT(0);
 
         if (strcmp(fmt, "MKKV") == 0) {
@@ -1388,9 +1541,9 @@ static void test_official_conformance_suite(void) {
         mk_free(raw);
         n_neg++;
     }
-    MK_ASSERT(n_neg == 24);
+    MK_ASSERT(n_neg == 33);
 
-    /* 3. ALL 3 RoPE reference vectors */
+    /* 3. ALL 3 RoPE reference vectors (with checked dimension & allocation arithmetic) */
     MK_ASSERT(json_find_container_span(vj, 0u, vjson_len, "rope", '[', ']', &arr_s, &arr_e));
     cur = arr_s + 1u;
     while (json_next_array_obj(vj, arr_e, &cur, &os, &oe)) {
@@ -1401,7 +1554,8 @@ static void test_official_conformance_suite(void) {
         size_t in_len = 0u, out_len = 0u;
         uint8_t dig[32];
         char got_sha[65];
-        size_t n_el, idx;
+        size_t n_el = 0u, n_bytes = 0u, idx;
+        uint64_t f2[2];
         float *work, *orig, *exp_f;
         mk_rope_params_t rp;
 
@@ -1418,6 +1572,15 @@ static void test_official_conformance_suite(void) {
         MK_ASSERT(json_get_f64(vj, os, oe, "freq_scale", &fscale));
         MK_ASSERT(json_get_f64(vj, os, oe, "max_abs_tol", &tol));
 
+        /* Untrusted manifest geometry validation BEFORE any multiplication or allocation. */
+        MK_ASSERT(n_vecs > 0 && hd > 0 && hd <= (int64_t)MK_ROPE_MAX_HEAD_DIM && rd >= 0 && rd <= hd);
+        f2[0] = (uint64_t)n_vecs;
+        f2[1] = (uint64_t)hd;
+        MK_ASSERT_STATUS(mk_checked_byte_len(f2, 2u, MK_MAX_PAGE_BYTES / sizeof(float), &n_el), MK_OK);
+        f2[0] = (uint64_t)n_el;
+        f2[1] = 4u;
+        MK_ASSERT_STATUS(mk_checked_byte_len(f2, 2u, MK_MAX_PAGE_BYTES, &n_bytes), MK_OK);
+
         MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, in_rel, MK_MAX_PAGE_BYTES, &in_b, &in_len), MK_OK);
         MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, out_rel, MK_MAX_PAGE_BYTES, &out_b, &out_len), MK_OK);
         mk_sha256(in_b, in_len, dig); mk_hex_encode(dig, 32u, got_sha);
@@ -1425,8 +1588,7 @@ static void test_official_conformance_suite(void) {
         mk_sha256(out_b, out_len, dig); mk_hex_encode(dig, 32u, got_sha);
         MK_ASSERT(strcmp(got_sha, out_sha) == 0);
 
-        n_el = (size_t)n_vecs * (size_t)hd;
-        MK_ASSERT(in_len == n_el * 4u && out_len == n_el * 4u);
+        MK_ASSERT(in_len == n_bytes && out_len == n_bytes);
         work = (float *)malloc(n_el * sizeof(float));
         orig = (float *)malloc(n_el * sizeof(float));
         exp_f = (float *)malloc(n_el * sizeof(float));
@@ -1447,7 +1609,7 @@ static void test_official_conformance_suite(void) {
         rp.rope_base = base;
         rp.freq_scale = fscale;
 
-        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32(work, (size_t)n_vecs, delta_pos, &rp), MK_OK);
+        MK_ASSERT_STATUS(mk_rope_rebase_keys_f32_checked(work, n_el, (size_t)n_vecs, delta_pos, &rp), MK_OK);
         for (idx = 0u; idx < n_el; ++idx) {
             MK_ASSERT(fabs((double)work[idx] - (double)exp_f[idx]) <= tol);
         }
@@ -1477,25 +1639,58 @@ static void test_official_conformance_suite(void) {
     }
     MK_ASSERT(n_rope == 3);
 
-    /* 4. Security / HMAC golden + bound bundle + negative_security */
+    /* 4. Numeric parity: Q8_0 direct FP32 division boundary vector */
     {
-        size_t sec_s = 0u, sec_e = 0u, hg_s = 0u, hg_e = 0u, bb_s = 0u, bb_e = 0u;
-        char mpath[256], key_s[128], ppath[256], rpath[256], fppath[256];
+        size_t np_s = 0u, np_e = 0u, qb_s = 0u, qb_e = 0u;
+        char exp_q8_hex[80];
+        float vals[32];
+        uint8_t *q8_out = NULL;
+        size_t q8_len = 0u;
+        char got_q8_hex[69];
+        memset(vals, 0, sizeof(vals));
+        vals[0] = 173990.0f / 1024.0f; /* 169.912109375 */
+        vals[1] = 2055.0f / 1024.0f;   /* 2.0068359375 */
+        vals[2] = -2055.0f / 1024.0f;  /* -2.0068359375 */
+
+        MK_ASSERT(json_find_container_span(vj, 0u, vjson_len, "numeric_parity", '{', '}', &np_s, &np_e));
+        MK_ASSERT(json_find_container_span(vj, np_s, np_e, "q8_0_direct_division_boundary", '{', '}', &qb_s, &qb_e));
+        MK_ASSERT(json_get_string(vj, qb_s, qb_e, "expected_q8_0_hex", exp_q8_hex, sizeof(exp_q8_hex)));
+
+        MK_ASSERT_STATUS(mk_hybrid_kv_quantize_q8_0(vals, 32u, &q8_out, &q8_len), MK_OK);
+        MK_ASSERT(q8_len == 34u);
+        mk_hex_encode(q8_out, 34u, got_q8_hex);
+        MK_ASSERT(strcmp(got_q8_hex, exp_q8_hex) == 0);
+        mk_free(q8_out);
+    }
+
+    /* 5. Security / HMAC golden (compact + pretty) + cache_salt_golden + bound bundle + ALL 8 negative_security */
+    {
+        size_t sec_s = 0u, sec_e = 0u, hg_s = 0u, hg_e = 0u, bb_s = 0u, bb_e = 0u, cs_s = 0u, cs_e = 0u;
+        char mpath[256], pmpath[256], key_s[128], ppath[256], rpath[256], fppath[256];
         char exp_comb[80], exp_psha[80], exp_rsha[80], exp_sys[80], exp_vob[80];
         int64_t exp_crc = 0;
-        uint8_t *mb = NULL, *pb = NULL, *rb = NULL, *fpb = NULL;
-        size_t ml = 0u, pl = 0u, rl = 0u, fpl = 0u;
+        uint8_t *mb = NULL, *pmb = NULL, *pb = NULL, *rb = NULL, *fpb = NULL;
+        size_t ml = 0u, pml = 0u, pl = 0u, rl = 0u, fpl = 0u;
         uint8_t dig[32];
-        char got_hex[65], obs_vob[80];
-        mk_security_expectations_t exp;
+        char got_hex[65];
+        mk_base_fingerprint_t parsed_bfp;
+        mk_manifest_t verified_manifest;
+        mk_bundle_policy_t pol;
 
         MK_ASSERT(json_find_container_span(vj, 0u, vjson_len, "security", '{', '}', &sec_s, &sec_e));
         MK_ASSERT(json_find_container_span(vj, sec_s, sec_e, "hmac_golden", '{', '}', &hg_s, &hg_e));
         MK_ASSERT(json_get_string(vj, hg_s, hg_e, "manifest_path", mpath, sizeof(mpath)));
+        MK_ASSERT(json_get_string(vj, hg_s, hg_e, "pretty_manifest_path", pmpath, sizeof(pmpath)));
         MK_ASSERT(json_get_string(vj, hg_s, hg_e, "hmac_key_utf8", key_s, sizeof(key_s)));
-        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, mpath, 1024u * 1024u, &mb, &ml), MK_OK);
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, mpath, MK_MAX_MANIFEST_BYTES, &mb, &ml), MK_OK);
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, pmpath, MK_MAX_MANIFEST_BYTES, &pmb, &pml), MK_OK);
+
+        /* Both compact AND pretty-printed manifests verify identically via canonicalization! */
         MK_ASSERT_STATUS(mk_verify_manifest_json_hmac(mb, ml, (const uint8_t *)key_s, strlen(key_s)), MK_OK);
-        /* Also verify compact JSON manifest with trailing newline passes (whitespace sliced cleanly) */
+        MK_ASSERT_STATUS(mk_verify_manifest_json_hmac(pmb, pml, (const uint8_t *)key_s, strlen(key_s)), MK_OK);
+        mk_free(pmb);
+
+        /* Compact JSON manifest with trailing newline passes; trailing garbage fails closed */
         {
             uint8_t *mb_nl = (uint8_t *)malloc(ml + 2u);
             MK_ASSERT(mb_nl != NULL);
@@ -1505,7 +1700,6 @@ static void test_official_conformance_suite(void) {
             MK_ASSERT_STATUS(
                 mk_verify_manifest_json_hmac(mb_nl, ml + 1u, (const uint8_t *)key_s, strlen(key_s)),
                 MK_OK);
-            /* Trailing non-whitespace garbage still fails closed */
             mb_nl[ml] = 'X';
             MK_ASSERT_STATUS(
                 mk_verify_manifest_json_hmac(mb_nl, ml + 1u, (const uint8_t *)key_s, strlen(key_s)),
@@ -1517,6 +1711,36 @@ static void test_official_conformance_suite(void) {
         mk_free(mb);
         n_sec++;
 
+        /* Cross-language prefix-cache isolation salt golden vector + spoofing escape */
+        {
+            char tenant_s[128], cs_sys[80], cs_bfp[80], exp_salt[96];
+            int64_t pos_off = 0;
+            const char *pages[2] = {
+                "99fa206f7fbf42d3295463ea38b1cf5718bf473bd01eb88b2a16c18ae519b746",
+                "0101010101010101010101010101010101010101010101010101010101010101"
+            };
+            char got_salt[MK_CACHE_SALT_BUF_LEN];
+            char escaped[128];
+            size_t esc_len = 0u;
+            MK_ASSERT(json_find_container_span(vj, sec_s, sec_e, "cache_salt_golden", '{', '}', &cs_s, &cs_e));
+            MK_ASSERT(json_get_string(vj, cs_s, cs_e, "tenant_id", tenant_s, sizeof(tenant_s)));
+            MK_ASSERT(json_get_i64(vj, cs_s, cs_e, "pos_offset", &pos_off));
+            MK_ASSERT(json_get_string(vj, cs_s, cs_e, "system_prompt_sha256", cs_sys, sizeof(cs_sys)));
+            MK_ASSERT(json_get_string(vj, cs_s, cs_e, "base_fingerprint", cs_bfp, sizeof(cs_bfp)));
+            MK_ASSERT(json_get_string(vj, cs_s, cs_e, "expected_salt", exp_salt, sizeof(exp_salt)));
+            MK_ASSERT(pos_off >= 0 && pos_off <= UINT32_MAX);
+            MK_ASSERT_STATUS(
+                mk_derive_cache_salt(tenant_s, (uint32_t)pos_off, cs_sys, cs_bfp, pages, 2u, got_salt),
+                MK_OK);
+            MK_ASSERT(strcmp(got_salt, exp_salt) == 0);
+            MK_ASSERT_STATUS(mk_escape_standard_cache_salt("mongrelkv:spoof", escaped, sizeof(escaped), &esc_len), MK_OK);
+            MK_ASSERT(strcmp(escaped, "standard:mongrelkv:spoof") == 0 && esc_len == 24u);
+            MK_ASSERT_STATUS(mk_escape_standard_cache_salt("normal-salt", escaped, sizeof(escaped), &esc_len), MK_OK);
+            MK_ASSERT(strcmp(escaped, "normal-salt") == 0 && esc_len == 11u);
+        }
+        n_sec++;
+
+        /* Complete authenticated bound bundle verification (NON-tautological: parsed from manifest!) */
         MK_ASSERT(json_find_container_span(vj, sec_s, sec_e, "bound_bundle", '{', '}', &bb_s, &bb_e));
         MK_ASSERT(json_get_string(vj, bb_s, bb_e, "manifest_path", mpath, sizeof(mpath)));
         MK_ASSERT(json_get_string(vj, bb_s, bb_e, "page_path", ppath, sizeof(ppath)));
@@ -1530,56 +1754,219 @@ static void test_official_conformance_suite(void) {
         MK_ASSERT(json_get_string(vj, bb_s, bb_e, "expected_vo_basis_sha256", exp_vob, sizeof(exp_vob)));
         MK_ASSERT(json_get_i64(vj, bb_s, bb_e, "expected_crc32", &exp_crc));
 
-        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, mpath, 1024u * 1024u, &mb, &ml), MK_OK);
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, mpath, MK_MAX_MANIFEST_BYTES, &mb, &ml), MK_OK);
         MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, ppath, MK_MAX_PAGE_BYTES, &pb, &pl), MK_OK);
-        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, rpath, 1024u * 1024u, &rb, &rl), MK_OK);
-        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, fppath, 1024u * 1024u, &fpb, &fpl), MK_OK);
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, rpath, MK_MAX_MANIFEST_BYTES, &rb, &rl), MK_OK);
+        MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, fppath, MK_MAX_MANIFEST_BYTES, &fpb, &fpl), MK_OK);
 
-        /* Verify manifest HMAC-SHA256 */
-        MK_ASSERT_STATUS(mk_verify_manifest_json_hmac(mb, ml, (const uint8_t *)key_s, strlen(key_s)), MK_OK);
+        /* Parse companion mindfall_base_fingerprint.json with strict schema validation */
+        MK_ASSERT_STATUS(mk_base_fingerprint_parse(fpb, fpl, 1, &parsed_bfp), MK_OK);
+        MK_ASSERT(parsed_bfp.has_vo_basis_sha256 && parsed_bfp.has_is_oscar_rv_folded &&
+                  parsed_bfp.is_oscar_rv_folded == 1u);
+        MK_ASSERT(strcmp(parsed_bfp.vo_basis_sha256.ptr, exp_vob) == 0);
+
         /* Verify raw SHA-256 & combined checksum sha256(raw || 0x01 || page) */
         mk_sha256(rb, rl, dig); mk_hex_encode(dig, 32u, got_hex);
         MK_ASSERT(strcmp(got_hex, exp_rsha) == 0);
         MK_ASSERT_STATUS(mk_combined_page_checksum(rb, rl, pb, pl, dig), MK_OK);
         mk_hex_encode(dig, 32u, got_hex);
         MK_ASSERT(strcmp(got_hex, exp_comb) == 0);
-        /* Verify mindfall_base_fingerprint.json vo_basis_sha256 + full page security */
-        MK_ASSERT(json_get_string((const char *)fpb, 0u, fpl, "vo_basis_sha256", obs_vob, sizeof(obs_vob)));
-        memset(&exp, 0, sizeof(exp));
-        exp.check_crc32 = 1;
-        exp.expected_crc32 = (uint32_t)exp_crc;
-        exp.expected_sha256_hex = exp_psha;
-        exp.expected_system_prompt_sha256 = exp_sys;
-        exp.observed_system_prompt_sha256 = exp_sys;
-        exp.expected_base_fingerprint_hex = exp_vob;
-        exp.observed_base_fingerprint_hex = obs_vob;
-        MK_ASSERT_STATUS(mk_verify_page_security(pb, pl, &exp), MK_OK);
 
-        /* Negative security: system_prompt_sha256 mismatch, base_fingerprint mismatch, missing provenance */
-        exp.observed_system_prompt_sha256 = "0000000000000000000000000000000000000000000000000000000000000000";
-        MK_ASSERT_STATUS(mk_verify_page_security(pb, pl, &exp), MK_ERR_SECURITY);
-        exp.observed_system_prompt_sha256 = exp_sys;
-        exp.observed_base_fingerprint_hex = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-        MK_ASSERT_STATUS(mk_verify_page_security(pb, pl, &exp), MK_ERR_SECURITY);
-        exp.observed_base_fingerprint_hex = NULL;
-        MK_ASSERT_STATUS(mk_verify_page_security(pb, pl, &exp), MK_ERR_SECURITY);
+        /* Verify full authenticated bundle via mk_verify_manifest_bundle (extracting ALL fields from manifest!). */
+        memset(&pol, 0, sizeof(pol));
+        pol.check_crc32 = 1;
+        pol.expected_crc32 = (uint32_t)exp_crc;
+        pol.expected_page_sha256 = exp_psha;
+        pol.hmac_key = (const uint8_t *)key_s;
+        pol.hmac_key_len = strlen(key_s);
+        pol.require_manifest = 1;
+        pol.require_checksum = 1;
+        pol.require_system_prompt_sha256 = 1;
+        pol.expected_system_prompt_sha256 = exp_sys;
+        pol.require_base_fingerprint = 1;
+        pol.expected_vo_basis_sha256 = parsed_bfp.vo_basis_sha256.ptr;
+        pol.check_is_oscar_rv_folded = 1;
+        pol.expected_is_oscar_rv_folded = 1;
+        pol.check_principal_scope = 1;
+        pol.expected_principal_scope[0] = 1;
+        pol.expected_principal_scope[1] = 1;
+        pol.check_valid_ts = 1;
+        pol.current_unix_ts = 1750000000;
 
-        /* Negative security: corrupt_crc32 fixture */
+        MK_ASSERT_STATUS(
+            mk_verify_manifest_bundle(pb, pl, mb, ml, rb, rl, 1, &pol, &verified_manifest),
+            MK_OK);
+        MK_ASSERT(verified_manifest.has_system_prompt_sha256 &&
+                  strcmp(verified_manifest.system_prompt_sha256.ptr, exp_sys) == 0);
+        MK_ASSERT(verified_manifest.has_base_fingerprint &&
+                  verified_manifest.base_fingerprint.has_vo_basis_sha256 &&
+                  strcmp(verified_manifest.base_fingerprint.vo_basis_sha256.ptr, exp_vob) == 0);
+        mk_manifest_free(&verified_manifest);
+
+        /* Negative security #1: corrupt_crc32 */
         {
             uint8_t *cb = NULL;
             size_t cl = 0u;
             MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, "negative/mkkv_corrupt_crc32.mkkv",
                                                    MK_MAX_PAGE_BYTES, &cb, &cl), MK_OK);
-            exp.expected_sha256_hex = NULL;
-            exp.observed_base_fingerprint_hex = obs_vob;
-            MK_ASSERT_STATUS(mk_verify_page_security(cb, cl, &exp), MK_ERR_CRC_MISMATCH);
+            MK_ASSERT_STATUS(mk_verify_manifest_bundle(cb, cl, mb, ml, rb, rl, 1, &pol, NULL), MK_ERR_CRC_MISMATCH);
             mk_free(cb);
         }
+        /* Negative security #2: system_prompt_sha256_mismatch */
+        pol.expected_system_prompt_sha256 = "0000000000000000000000000000000000000000000000000000000000000000";
+        MK_ASSERT_STATUS(mk_verify_manifest_bundle(pb, pl, mb, ml, rb, rl, 1, &pol, NULL), MK_ERR_SECURITY);
+        pol.expected_system_prompt_sha256 = exp_sys;
 
+        /* Negative security #3: base_fingerprint_mismatch & fold mismatch */
+        pol.expected_vo_basis_sha256 = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        MK_ASSERT_STATUS(mk_verify_manifest_bundle(pb, pl, mb, ml, rb, rl, 1, &pol, NULL), MK_ERR_SECURITY);
+        pol.expected_vo_basis_sha256 = exp_vob;
+        pol.expected_is_oscar_rv_folded = 0;
+        MK_ASSERT_STATUS(mk_verify_manifest_bundle(pb, pl, mb, ml, rb, rl, 1, &pol, NULL), MK_ERR_SECURITY);
+        pol.expected_is_oscar_rv_folded = 1;
+
+        /* Negative security #4: manifest_less_provenance_bypass */
+        MK_ASSERT_STATUS(mk_verify_manifest_bundle(pb, pl, NULL, 0u, NULL, 0u, 0, &pol, NULL), MK_ERR_SECURITY);
+
+        /* Negative security #4b: missing .raw sidecar when manifest declares content_hash/checksum
+         * MUST fail closed even when hmac_key == NULL && require_checksum == 0 (spec/SECURITY.md §1.1). */
+        {
+            mk_bundle_policy_t bare_pol;
+            memset(&bare_pol, 0, sizeof(bare_pol));
+            MK_ASSERT_STATUS(mk_verify_manifest_bundle(pb, pl, mb, ml, NULL, 0u, 0, &bare_pol, NULL), MK_ERR_SECURITY);
+        }
+
+        /* Positive parity: valid_to_ts == 0 denotes an unbounded validity window (matches Rust & Python). */
+        {
+            const char *needle = "\"valid_to_ts\":1900000000";
+            size_t needle_len = strlen(needle);
+            size_t pos_off = 0u;
+            int found_needle = 0;
+            for (size_t idx = 0u; idx + needle_len <= ml; ++idx) {
+                if (memcmp(mb + idx, needle, needle_len) == 0) {
+                    pos_off = idx;
+                    found_needle = 1;
+                    break;
+                }
+            }
+            MK_ASSERT(found_needle);
+            {
+                size_t pref = pos_off;
+                const char *repl = "\"valid_to_ts\":0";
+                size_t repl_len = strlen(repl);
+                size_t suf = ml - pref - needle_len;
+                uint8_t *ub_mb = (uint8_t *)malloc(pref + repl_len + suf);
+                mk_bundle_policy_t ub_pol;
+                MK_ASSERT(ub_mb != NULL);
+                memcpy(ub_mb, mb, pref);
+                memcpy(ub_mb + pref, repl, repl_len);
+                memcpy(ub_mb + pref + repl_len, mb + pref + needle_len, suf);
+                memset(&ub_pol, 0, sizeof(ub_pol));
+                ub_pol.check_valid_ts = 1;
+                ub_pol.current_unix_ts = 1750000000;
+                MK_ASSERT_STATUS(
+                    mk_verify_manifest_bundle(pb, pl, ub_mb, pref + repl_len + suf, rb, rl, 1, &ub_pol, NULL),
+                    MK_OK);
+                free(ub_mb);
+            }
+        }
+
+        /* Negative security #5: tenant principal_scope mismatch & expired validity window */
+        pol.expected_principal_scope[0] = 999;
+        MK_ASSERT_STATUS(mk_verify_manifest_bundle(pb, pl, mb, ml, rb, rl, 1, &pol, NULL), MK_ERR_SECURITY);
+        pol.expected_principal_scope[0] = 1;
+        pol.current_unix_ts = 2000000000;
+        MK_ASSERT_STATUS(mk_verify_manifest_bundle(pb, pl, mb, ml, rb, rl, 1, &pol, NULL), MK_ERR_SECURITY);
+        pol.current_unix_ts = 1750000000;
+
+        /* Negative security #6: unbound_hmac_manifest (valid HMAC, empty content_hash/checksum) */
+        {
+            uint8_t *umb = NULL;
+            size_t uml = 0u;
+            mk_bundle_policy_t upol;
+            memset(&upol, 0, sizeof(upol));
+            upol.hmac_key = (const uint8_t *)key_s;
+            upol.hmac_key_len = strlen(key_s);
+            upol.require_checksum = 1;
+            MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, "security/unbound_hmac_manifest.json",
+                                                   MK_MAX_MANIFEST_BYTES, &umb, &uml), MK_OK);
+            MK_ASSERT_STATUS(mk_verify_manifest_bundle(pb, pl, umb, uml, rb, rl, 1, &upol, NULL), MK_ERR_SECURITY);
+            mk_free(umb);
+        }
+
+        /* Negative security #7 & #8: unknown_field_manifest & duplicate_key_manifest */
+        {
+            uint8_t *badm = NULL;
+            size_t badl = 0u;
+            const char *gkey = "mindfall-hmac-golden-key";
+            MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, "security/unknown_field_manifest.json",
+                                                   MK_MAX_MANIFEST_BYTES, &badm, &badl), MK_OK);
+            MK_ASSERT_STATUS(mk_verify_manifest_json_hmac(badm, badl, (const uint8_t *)gkey, strlen(gkey)), MK_ERR_SECURITY);
+            mk_free(badm);
+
+            MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, "security/duplicate_key_manifest.json",
+                                                   MK_MAX_MANIFEST_BYTES, &badm, &badl), MK_OK);
+            MK_ASSERT_STATUS(mk_verify_manifest_json_hmac(badm, badl, (const uint8_t *)gkey, strlen(gkey)), MK_ERR_SECURITY);
+            mk_free(badm);
+        }
+
+        /* P1.6: Single-pinned-parent-dirfd confined bundle loader parity! */
+        {
+            mk_confined_bundle_t cb;
+            MK_ASSERT_STATUS(
+                mk_read_confined_bundle(g_conformance_dir, ppath, MK_MAX_PAGE_BYTES, &cb),
+                MK_OK);
+            MK_ASSERT(cb.page_bytes != NULL && cb.page_len == pl);
+            MK_ASSERT(memcmp(cb.page_bytes, pb, pl) == 0);
+            MK_ASSERT(cb.has_manifest && cb.manifest_len == ml);
+            MK_ASSERT(cb.has_raw && cb.raw_len == rl);
+            MK_ASSERT_STATUS(
+                mk_verify_manifest_bundle(cb.page_bytes, cb.page_len, cb.manifest_json,
+                                          cb.manifest_len, cb.raw_bytes, cb.raw_len,
+                                          cb.has_raw, &pol, NULL),
+                MK_OK);
+            mk_confined_bundle_free(&cb);
+        }
+
+        /* P1.2: Binary hybrid envelope agreement inside mk_verify_manifest_bundle! */
+        {
+            uint8_t *hpb = NULL;
+            size_t hpl = 0u;
+            mk_hybrid_envelope_t henv;
+            char hex_mf[65], hex_tf[65], hex_af[65], hex_ps[65];
+            mk_bundle_policy_t hpol;
+            MK_ASSERT_STATUS(
+                mk_read_file_confined(g_conformance_dir, "positive/mhsp_v1.mhsp",
+                                      MK_MAX_PAGE_BYTES, &hpb, &hpl),
+                MK_OK);
+            MK_ASSERT_STATUS(mk_hybrid_envelope_decode(hpb, hpl, &henv), MK_OK);
+            mk_hex_encode(henv.model_fingerprint, 32u, hex_mf);
+            mk_hex_encode(henv.tokenizer_fingerprint, 32u, hex_tf);
+            mk_hex_encode(henv.adapter_fingerprint, 32u, hex_af);
+            mk_hex_encode(henv.prefix_token_sha256, 32u, hex_ps);
+            memset(&hpol, 0, sizeof(hpol));
+            hpol.is_hybrid_page = 1;
+            hpol.expected_model_fingerprint = hex_mf;
+            hpol.expected_tokenizer_fingerprint = hex_tf;
+            hpol.expected_adapter_fingerprint = hex_af;
+            hpol.expected_prefix_token_sha256 = hex_ps;
+            /* Matching policy passes on manifest-less hybrid page */
+            MK_ASSERT_STATUS(
+                mk_verify_manifest_bundle(hpb, hpl, NULL, 0u, NULL, 0u, 0, &hpol, NULL),
+                MK_OK);
+            /* Flipping a byte inside binary envelope model_fingerprint (offset 24) MUST fail closed! */
+            hpb[24] ^= 0xFFu;
+            MK_ASSERT_STATUS(
+                mk_verify_manifest_bundle(hpb, hpl, NULL, 0u, NULL, 0u, 0, &hpol, NULL),
+                MK_ERR_SECURITY);
+            mk_free(hpb);
+        }
+
+        mk_base_fingerprint_free(&parsed_bfp);
         mk_free(mb); mk_free(pb); mk_free(rb); mk_free(fpb);
         n_sec++;
     }
-    MK_ASSERT(n_sec == 2);
+    MK_ASSERT(n_sec == 3);
 
     mk_free(vjson_bytes);
     printf("    conformance parity verified: %d positive, %d negative, %d RoPE, %d security bundles\n",

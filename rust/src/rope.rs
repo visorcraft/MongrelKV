@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
+/// Maximum exact IEEE-754 FP64 integer position delta (`2^53 - 1`).
+pub const MAX_ROPE_DELTA_POS: i128 = (1i128 << 53) - 1;
+
 /// Supported RoPE pairing and frequency-denominator layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RopeStyle {
@@ -71,6 +74,11 @@ impl PartialRopeDeltaTable {
         freq_scale: f64,
         freq_factors: Option<&[f64]>,
     ) -> Result<Self> {
+        if delta_pos.abs() > MAX_ROPE_DELTA_POS {
+            return Err(Error::Validation(format!(
+                "delta_pos={delta_pos} exceeds exact FP64 integer bound +/-{MAX_ROPE_DELTA_POS}"
+            )));
+        }
         if head_dim == 0 || !head_dim.is_multiple_of(2) {
             return Err(Error::Validation(format!(
                 "invalid head_dim={head_dim}: must be non-zero and even"
@@ -119,17 +127,35 @@ impl PartialRopeDeltaTable {
             }
         };
 
-        let mut cos = Vec::with_capacity(pairs);
-        let mut sin = Vec::with_capacity(pairs);
-        let dp = delta_pos as f64;
+        let mut cos = Vec::new();
+        let mut sin = Vec::new();
+        cos.try_reserve_exact(pairs)
+            .map_err(|e| Error::Validation(format!("RoPE cos table alloc failed: {e}")))?;
+        sin.try_reserve_exact(pairs)
+            .map_err(|e| Error::Validation(format!("RoPE sin table alloc failed: {e}")))?;
+        let dp_scaled = (delta_pos as f64) * freq_scale;
+        if !dp_scaled.is_finite() {
+            return Err(Error::Validation(
+                "RoPE delta_pos * freq_scale overflowed FP64".into(),
+            ));
+        }
         for j in 0..pairs {
             let exponent = -(2.0 * (j as f64)) / denom;
-            let mut inv_freq = rope_base.powf(exponent) * freq_scale;
+            let mut theta = dp_scaled * rope_base.powf(exponent);
             if let Some(factors) = freq_factors {
-                inv_freq /= factors[j];
+                theta /= factors[j];
             }
-            let theta = dp * inv_freq;
+            if !theta.is_finite() {
+                return Err(Error::Validation(format!(
+                    "RoPE angle theta[{j}] is non-finite"
+                )));
+            }
             let (sin_t, cos_t) = theta.sin_cos();
+            if !cos_t.is_finite() || !sin_t.is_finite() {
+                return Err(Error::Validation(format!(
+                    "RoPE trig output at pair {j} is non-finite"
+                )));
+            }
             cos.push(cos_t);
             sin.push(sin_t);
         }
@@ -144,10 +170,51 @@ impl PartialRopeDeltaTable {
         })
     }
 
-    /// Apply rotation in-place to one `head_dim`-wide key vector.
-    ///
-    /// Preserves all unrotated dimensions bit-for-bit. Fails closed on non-finite values.
-    pub fn apply_in_place(&self, key: &mut [f32]) -> Result<()> {
+    fn validate_internal(&self) -> Result<()> {
+        if self.delta_pos.abs() > MAX_ROPE_DELTA_POS {
+            return Err(Error::Validation(format!(
+                "RoPE table delta_pos {} exceeds exact FP64 bound",
+                self.delta_pos
+            )));
+        }
+        if self.head_dim == 0 || !self.head_dim.is_multiple_of(2) {
+            return Err(Error::Validation(format!(
+                "RoPE table head_dim={} must be non-zero and even",
+                self.head_dim
+            )));
+        }
+        if !self.rope_dim.is_multiple_of(2) || self.rope_dim > self.head_dim {
+            return Err(Error::Validation(format!(
+                "RoPE table rope_dim={} invalid for head_dim={}",
+                self.rope_dim, self.head_dim
+            )));
+        }
+        let pairs = self.rope_dim / 2;
+        if self.cos.len() != pairs || self.sin.len() != pairs {
+            return Err(Error::Validation(format!(
+                "RoPE table cos/sin lengths ({}/{}) != rope_dim/2 ({pairs})",
+                self.cos.len(),
+                self.sin.len()
+            )));
+        }
+        if self.cos.iter().any(|v| !v.is_finite()) || self.sin.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Validation(
+                "RoPE table contains non-finite cos/sin entry".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn pair_indices(&self, j: usize) -> (usize, usize) {
+        match self.style {
+            RopeStyle::Gemma4Proportional => (j, j + self.head_dim / 2),
+            RopeStyle::NeoX => (j, j + self.rope_dim / 2),
+            RopeStyle::Norm => (2 * j, 2 * j + 1),
+        }
+    }
+
+    fn prevalidate_key(&self, key: &[f32]) -> Result<()> {
         if key.len() != self.head_dim {
             return Err(Error::Validation(format!(
                 "key len {} does not match table head_dim {}",
@@ -163,70 +230,53 @@ impl PartialRopeDeltaTable {
         if self.delta_pos == 0 || self.rope_dim == 0 {
             return Ok(());
         }
-        let pairs = self.cos.len();
-        match self.style {
-            RopeStyle::Gemma4Proportional => {
-                let half = self.head_dim / 2;
-                for j in 0..pairs {
-                    let x0 = key[j] as f64;
-                    let x1 = key[j + half] as f64;
-                    let c = self.cos[j];
-                    let s = self.sin[j];
-                    let y0 = (x0 * c - x1 * s) as f32;
-                    let y1 = (x0 * s + x1 * c) as f32;
-                    if !y0.is_finite() || !y1.is_finite() {
-                        return Err(Error::Validation(
-                            "RoPE rebase produced non-finite value".into(),
-                        ));
-                    }
-                    key[j] = y0;
-                    key[j + half] = y1;
-                }
-            }
-            RopeStyle::NeoX => {
-                let half = self.rope_dim / 2;
-                for j in 0..pairs {
-                    let x0 = key[j] as f64;
-                    let x1 = key[j + half] as f64;
-                    let c = self.cos[j];
-                    let s = self.sin[j];
-                    let y0 = (x0 * c - x1 * s) as f32;
-                    let y1 = (x0 * s + x1 * c) as f32;
-                    if !y0.is_finite() || !y1.is_finite() {
-                        return Err(Error::Validation(
-                            "RoPE rebase produced non-finite value".into(),
-                        ));
-                    }
-                    key[j] = y0;
-                    key[j + half] = y1;
-                }
-            }
-            RopeStyle::Norm => {
-                for j in 0..pairs {
-                    let i0 = 2 * j;
-                    let i1 = i0 + 1;
-                    let x0 = key[i0] as f64;
-                    let x1 = key[i1] as f64;
-                    let c = self.cos[j];
-                    let s = self.sin[j];
-                    let y0 = (x0 * c - x1 * s) as f32;
-                    let y1 = (x0 * s + x1 * c) as f32;
-                    if !y0.is_finite() || !y1.is_finite() {
-                        return Err(Error::Validation(
-                            "RoPE rebase produced non-finite value".into(),
-                        ));
-                    }
-                    key[i0] = y0;
-                    key[i1] = y1;
-                }
+        let f32_max = f32::MAX as f64;
+        for j in 0..self.cos.len() {
+            let (i0, i1) = self.pair_indices(j);
+            let x0 = key[i0] as f64;
+            let x1 = key[i1] as f64;
+            let c = self.cos[j];
+            let s = self.sin[j];
+            let y0 = x0 * c - x1 * s;
+            let y1 = x0 * s + x1 * c;
+            if !y0.is_finite() || y0.abs() > f32_max || !y1.is_finite() || y1.abs() > f32_max {
+                return Err(Error::Validation(
+                    "RoPE rebase produced out-of-range or non-finite FP32 value".into(),
+                ));
             }
         }
         Ok(())
     }
 
-    /// Apply rotation in-place across a contiguous `[n_tokens, n_kv_heads, head_dim]`
-    /// key buffer.
+    fn commit_key(&self, key: &mut [f32]) {
+        if self.delta_pos == 0 || self.rope_dim == 0 {
+            return;
+        }
+        for j in 0..self.cos.len() {
+            let (i0, i1) = self.pair_indices(j);
+            let x0 = key[i0] as f64;
+            let x1 = key[i1] as f64;
+            let c = self.cos[j];
+            let s = self.sin[j];
+            key[i0] = (x0 * c - x1 * s) as f32;
+            key[i1] = (x0 * s + x1 * c) as f32;
+        }
+    }
+
+    /// Apply rotation in-place atomically to one `head_dim`-wide key vector.
+    ///
+    /// Preserves all unrotated dimensions bit-for-bit. Fails closed with zero mutation on error.
+    pub fn apply_in_place(&self, key: &mut [f32]) -> Result<()> {
+        self.validate_internal()?;
+        self.prevalidate_key(key)?;
+        self.commit_key(key);
+        Ok(())
+    }
+
+    /// Apply rotation in-place atomically across a contiguous `[n_tokens, n_kv_heads, head_dim]`
+    /// key buffer. Fails closed with zero mutation if any element fails validation.
     pub fn apply_batch_in_place(&self, keys: &mut [f32]) -> Result<()> {
+        self.validate_internal()?;
         if !keys.len().is_multiple_of(self.head_dim) {
             return Err(Error::Validation(format!(
                 "keys len {} not divisible by head_dim {}",
@@ -234,8 +284,11 @@ impl PartialRopeDeltaTable {
                 self.head_dim
             )));
         }
+        for chunk in keys.chunks_exact(self.head_dim) {
+            self.prevalidate_key(chunk)?;
+        }
         for chunk in keys.chunks_exact_mut(self.head_dim) {
-            self.apply_in_place(chunk)?;
+            self.commit_key(chunk);
         }
         Ok(())
     }
@@ -292,6 +345,12 @@ pub fn rebase_rope_keys_f32(
         return Err(Error::Validation(
             "non-zero RoPE delta is unsupported when YaRN ext_factor != 0".into(),
         ));
+    }
+    if head_dim == 0 || !keys.len().is_multiple_of(head_dim) {
+        return Err(Error::Validation(format!(
+            "keys len {} not divisible by non-zero head_dim {head_dim}",
+            keys.len()
+        )));
     }
     let table = PartialRopeDeltaTable::new_with_options(
         delta_pos,
