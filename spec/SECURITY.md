@@ -57,13 +57,13 @@ All conformant MongrelKV readers, connectors, and serving adapters **MUST** trea
 
 ## 3. Binary & Numeric Fail-Closed Invariants
 
-1. **Integer Overflow & Unified `256 MiB` Resource Ceilings:** All element-count and byte-size multiplications/additions MUST use overflow-checked arithmetic. Across ALL formats (`MKKV`, `MHSP`, `CHSP`) and ALL languages (Rust, Python, C11), BOTH serialized wire bytes AND expanded FP32 representation bytes MUST be verified `<= 256 MiB` (`268,435,456` bytes) BEFORE allocating large layer buffers:
-   - `MKKV`: wire `<= 256 MiB` AND total expanded FP32 K+V (`sum(2 * n_tokens * n_kv_heads * head_dim * 4)`) `<= 256 MiB`.
+1. **Integer Overflow & Unified `256 MiB` Resource Ceilings:** All element-count and byte-size multiplications/additions MUST use overflow-checked arithmetic. Across ALL formats (MongrelKV, `MHSP`, `CHSP`) and ALL languages (Rust, Python, C11), BOTH serialized wire bytes AND expanded FP32 representation bytes MUST be verified `<= 256 MiB` (`268,435,456` bytes) BEFORE allocating large layer buffers:
+   - MongrelKV: wire `<= 256 MiB` AND total expanded FP32 K+V (`sum(2 * n_tokens * n_kv_heads * head_dim * 4)`) `<= 256 MiB`.
    - `MHSP` / `CHSP`: wire `<= 256 MiB`, v1-equivalent restored FP32-recurrent size `<= 256 MiB`, AND fully materialized FP32 size (including attention KV expanded to FP32) `<= 256 MiB`.
    - Metadata-driven allocation amplification MUST be bounded (`n_layers <= 65536`, `<= 65535` with MTP; `n_mamba <= 65536`; `n_attn <= 65536`; zero-width Mamba layers forbidden when `n_mamba > 0`; `ple_ngram <= 64`).
 2. **Exact Framing:** Truncated headers, truncated payloads, mismatched length fields, non-zero reserved/flags fields, unknown magic/versions/scope IDs/quant IDs, and trailing bytes MUST fail closed.
 3. **Non-Finite Rejection:** Every FP32, FP16, BF16, Q8_0 FP16 scale, and `Int8Group32` FP16 scale MUST be finite (no NaN, +Inf, or -Inf) at decode, encode, and dequantization time.
-4. **Canonical `Int8Group32` (Unified Across `MKKV`, `MHSP`, `CHSP`):** Negative or negative-zero FP16 scales (`(s_bits & 0x8000) != 0`), non-finite scales (`(s_bits & 0x7C00) == 0x7C00`), `q == -128` (`0x80`), and `s_bits == 0x0000 && q != 0` MUST fail closed in all formats.
+4. **Canonical `Int8Group32` (Unified Across MongrelKV, `MHSP`, `CHSP`):** Negative or negative-zero FP16 scales (`(s_bits & 0x8000) != 0`), non-finite scales (`(s_bits & 0x7C00) == 0x7C00`), `q == -128` (`0x80`), and `s_bits == 0x0000 && q != 0` MUST fail closed in all formats.
 5. **Two-Phase Atomic Injection:** Serving adapters MUST validate, decode, and fully stage/evaluate ALL layers/pages (including worker-side TOCTOU re-verification of scheduler-pinned SHA-256 and CRC32) before mutating any live cache or recurrent-state tensor, or build a fresh replacement cache and publish atomically.
 
 ---

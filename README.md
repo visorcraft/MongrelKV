@@ -10,7 +10,7 @@ Repository: [`https://github.com/VisorCraft/MongrelKV`](https://github.com/Visor
 
 Modern LLM inference engines repeatedly re-prefill identical documents, system prompts, and episodic memory packs across queries and runtimes. **MongrelKV** defines compact, self-describing, cryptographically bound binary page formats that serialize precomputed attention KV caches and hybrid recurrent states once, store them cleanly on disk/RAM/SSD, and inject them directly into any conformant inference engine without re-prefilling raw tokens:
 
-- **Sparse Global-Only KV Pages (`MKKV` v1/v2):** For hybrid Global + Sliding-Window Attention (SWA) models (such as Gemma 4 / Bolt E4B), stores only the sparse global full-attention layers (`fa_5_11_17_23`, layers `{5, 11, 17, 23}`) in mixed per-layer precision (`l23q8_restq4`: INT8-G32 on layer 23, signed two's-complement INT4-G32 `[-8, 7]` on layers `{5, 11, 17}`), with FP64-accumulated RoPE position rebasing and safe empty-SWA compaction.
+- **Sparse Global-Only KV Pages (MongrelKV v1/v2, magic `"MKKV"`):** For hybrid Global + Sliding-Window Attention (SWA) models (such as Gemma 4 / Bolt E4B), stores only the sparse global full-attention layers (`fa_5_11_17_23`, layers `{5, 11, 17, 23}`) in mixed per-layer precision (`l23q8_restq4`: INT8-G32 on layer 23, signed two's-complement INT4-G32 `[-8, 7]` on layers `{5, 11, 17}`), with FP64-accumulated RoPE position rebasing and safe empty-SWA compaction.
 - **Hybrid Recurrent-State Pages (`MHSP` v1/v2 & `CHSP` v1/v2):** Serializes full prefill state for hybrid linear-attention and Mamba-2 architectures with **disk-only recurrent quantization** (`Int8Group32` or `Bf16` restored once to FP32 on load so live recurrence executes in full precision):
   - **Qwen4 GDN + QSA + PLE (`MHSP` v2):** `3.22x` page compression on Qwen4-27B geometry, canonical `[NV, DV, DK]` GDN layout, per-component TP conv sharding.
   - **Cascade 3 Mamba-2 + Attention (`CHSP` v2):** `3.42x` page compression on Cascade 3 30B-A3B geometry, preserving pure-NoPE (`rope_dim = 0`) attention layers.
@@ -40,7 +40,7 @@ Modern LLM inference engines repeatedly re-prefill identical documents, system p
 │   └── SECURITY.md
 ├── conformance/           # Official cross-language golden & negative fixtures
 │   ├── vectors.json       # Machine-readable digests, CRC32, HMAC, RoPE, numeric & negative index
-│   ├── positive/          # 11 positive binary pages (MKKV/MHSP/CHSP v1 & v2)
+│   ├── positive/          # 11 positive binary pages (MongrelKV/MHSP/CHSP v1 & v2)
 │   ├── security/          # Golden compact/pretty HMAC manifests, bound bundle, & negative manifests
 │   ├── rope/              # FP64-rebased Gemma4 proportional / NeoX / Norm references
 │   └── negative/          # 34 adversarial / malformed / CRC-corrupt test fixtures
@@ -133,10 +133,10 @@ make test
 
 Any engine or language binding claiming **MongrelKV Conformant** status MUST pass every check in [`conformance/vectors.json`](conformance/vectors.json) (see [`conformance/README.md`](conformance/README.md)); the in-repository Rust, Python, and C11/C++17 reference implementations are verified against all categories below:
 
-1. **Positive Fixtures (`11/11`):** Decode every `MKKV`, `MHSP`, and `CHSP` v1/v2 file, match exact byte lengths, IEEE 802.3 CRC32, SHA-256, and little-endian FP32 dequantized/restored SHA-256 digests bit-for-bit, and re-encode deterministically.
+1. **Positive Fixtures (`11/11`):** Decode every MongrelKV, `MHSP`, and `CHSP` v1/v2 file, match exact byte lengths, IEEE 802.3 CRC32, SHA-256, and little-endian FP32 dequantized/restored SHA-256 digests bit-for-bit, and re-encode deterministically.
 2. **Security, Canonical Manifest HMAC, & Cache-Salt Parity:** Verify the frozen HMAC-SHA256 golden manifest in both compact and pretty-printed form (`4490e62d1234e7f69ac29ee90d171dcf352c6a9051b7de3ba25ccf621174f5d2`), verify the cross-language binary prefix-cache isolation salt (`security.cache_salt_golden`), verify the complete authenticated bound bundle (`.raw` + `content_hash` + combined `checksum` + `system_prompt_sha256` + `vo_basis_sha256` + `is_oscar_rv_folded` + HMAC), and reject all `8` negative security vectors (corrupt CRC32, wrong HMAC key, prompt mismatch, base-fingerprint mismatch, manifest-less provenance bypass, unbound HMAC manifest, unknown manifest field, and duplicate manifest key).
 3. **RoPE Position Rebasing (`3/3`) & Numeric Parity:** Match `gemma4_proportional`, `neox`, and `norm` reference outputs within `1e-6` while preserving unrotated dimensions bit-for-bit, and match the exact `Q8_0` direct-FP32-division boundary vector (`numeric_parity.q8_0_direct_division_boundary`).
-4. **Adversarial Negative Fixtures (`33/33`):** Reject every corrupted, truncated, trailing-byte, bad-magic, bad-version, `enable_thinking=1`, `kv_type=F32`, non-canonical `Int8Group32` (both MKKV and hybrid), spoofed `is_global`, MHSP `prefix_token_sha256` mismatch, CHSP `ssm_inner_size` mismatch / invalid `layer_pattern` / embedded NUL `position_contract`, and NaN/Inf fixture fail-closed at the designated validation stage.
+4. **Adversarial Negative Fixtures (`33/33`):** Reject every corrupted, truncated, trailing-byte, bad-magic, bad-version, `enable_thinking=1`, `kv_type=F32`, non-canonical `Int8Group32` (both MongrelKV and hybrid), spoofed `is_global`, MHSP `prefix_token_sha256` mismatch, CHSP `ssm_inner_size` mismatch / invalid `layer_pattern` / embedded NUL `position_contract`, and NaN/Inf fixture fail-closed at the designated validation stage.
 
 ---
 
@@ -146,14 +146,14 @@ In-repository certification covers the Rust (`rust/`), Python (`python/`), and s
 
 | Engine / Runtime | Language | Integration Path | Supported Formats | Scope |
 |---|---|---|---|---|
-| **mlx-lm (`adapters/mlx/`)** | Python / MLX | In-repo standalone plugin ([`adapters/mlx/`](adapters/mlx/)) | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | In-repo adapter |
-| **llama.cpp** | C++ / C | External engine integration (`c/mongrelkv.h` compatible) | `MKKV` v1/v2 | External ecosystem |
-| **vLLM (V1)** | Python / Triton | External engine integration (`MongrelKVConnector`) | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | External ecosystem |
-| **SGLang** | Python / CUDA | External engine integration (`SWAKVPool` & `HybridLinearKVPool`) | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | External ecosystem |
-| **TriPi** | C / Metal / CUDA | External engine integration (`c/mongrelkv.h` compatible) | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | External ecosystem |
-| **oMLX** | Python / MLX | External Apple Silicon server integration | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | External ecosystem |
-| **Tessera / mistral.rs / Magnitude** | Rust | External Rust consumers of the `mongrelkv` crate | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Target ecosystem |
-| **Project Maya** | C++ / CUDA | External single-header [`c/mongrelkv.h`](c/mongrelkv.h) consumer | `MKKV` v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Target ecosystem |
+| **mlx-lm (`adapters/mlx/`)** | Python / MLX | In-repo standalone plugin ([`adapters/mlx/`](adapters/mlx/)) | MongrelKV v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | In-repo adapter |
+| **llama.cpp** | C++ / C | External engine integration (`c/mongrelkv.h` compatible) | MongrelKV v1/v2 | External ecosystem |
+| **vLLM (V1)** | Python / Triton | External engine integration (`MongrelKVConnector`) | MongrelKV v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | External ecosystem |
+| **SGLang** | Python / CUDA | External engine integration (`SWAKVPool` & `HybridLinearKVPool`) | MongrelKV v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | External ecosystem |
+| **TriPi** | C / Metal / CUDA | External engine integration (`c/mongrelkv.h` compatible) | MongrelKV v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | External ecosystem |
+| **oMLX** | Python / MLX | External Apple Silicon server integration | MongrelKV v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | External ecosystem |
+| **Tessera / mistral.rs / Magnitude** | Rust | External Rust consumers of the `mongrelkv` crate | MongrelKV v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Target ecosystem |
+| **Project Maya** | C++ / CUDA | External single-header [`c/mongrelkv.h`](c/mongrelkv.h) consumer | MongrelKV v1/v2, `MHSP` v1/v2, `CHSP` v1/v2 | Target ecosystem |
 
 See [`adapters/README.md`](adapters/README.md) for integration guidelines across runtimes.
 

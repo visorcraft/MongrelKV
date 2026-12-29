@@ -1,4 +1,4 @@
-# MKKV v1 / v2 — Sparse Attention KV-Cache Binary Page Specification
+# MongrelKV v1 / v2 — Sparse Attention KV-Cache Binary Page Specification
 
 **Status:** Normative (v1 / v2)
 **Magic:** `0x4D 0x4B 0x4B 0x56` (`"MKKV"`)
@@ -9,10 +9,10 @@
 
 ## 1. Overview
 
-`MKKV` is a compact, self-describing binary page format for storing precomputed transformer attention Key/Value (`K`, `V`) tensors across a declared subset of decoder layers ("layer scope").
+MongrelKV is a compact, self-describing binary page format for storing precomputed transformer attention Key/Value (`K`, `V`) tensors across a declared subset of decoder layers ("layer scope").
 
-- **`MKKV` v1 (`version = 1`)** stores all layers in the page using a single uniform quantization format (`bf16`, `int8_g32`, or `int4_g32`).
-- **`MKKV` v2 (`version = 2`)** stores mixed per-layer quantization formats (for example, Bolt E4B `l23q8_restq4`: global layers `{5, 11, 17}` in `int4_g32` and layer `23` in `int8_g32`), enabling sparse global-only memory pages where local sliding-window attention (SWA) layers are omitted from disk and left unpopulated/compacted at injection time.
+- **MongrelKV v1 (`version = 1`)** stores all layers in the page using a single uniform quantization format (`bf16`, `int8_g32`, or `int4_g32`).
+- **MongrelKV v2 (`version = 2`)** stores mixed per-layer quantization formats (for example, Bolt E4B `l23q8_restq4`: global layers `{5, 11, 17}` in `int4_g32` and layer `23` in `int8_g32`), enabling sparse global-only memory pages where local sliding-window attention (SWA) layers are omitted from disk and left unpopulated/compacted at injection time.
 
 All readers **MUST** validate every header field, descriptor, length, numeric scale/payload, and trailing-byte boundary before mutating any live inference cache.
 
@@ -23,7 +23,7 @@ All readers **MUST** validate every header field, descriptor, length, numeric sc
 | Offset | Size | Type | Field | Normative Requirement |
 |---:|---:|---|---|---|
 | `0` | 4 | `[u8; 4]` | `magic` | MUST equal ASCII `"MKKV"` (`4D 4B 4B 56`). |
-| `4` | 2 | `u16` | `version` | MUST be `1` (`MKKV` v1) or `2` (`MKKV` v2). |
+| `4` | 2 | `u16` | `version` | MUST be `1` (MongrelKV v1) or `2` (MongrelKV v2). |
 | `6` | 1 | `u8` | `scope_id` | Canonical layer scope ID in `0..=7` (Section 3). |
 | `7` | 1 | `u8` | `quant_id` | v1: `0=bf16`, `1=int8_g32`, `2=int4_g32`. v2: MUST be `0xFF` (`MKKV_QUANT_MIXED_V2`). |
 | `8` | 2 | `u16` | `group_size` | v1: `0` for `bf16`, `32` for `int8_g32`/`int4_g32`. v2: MUST be `0`. |
@@ -63,7 +63,7 @@ Geometry profiles:
 
 Immediately following the 20-byte file header, `n_layers` layer records appear sequentially. Each layer record consists of its descriptor followed immediately by four contiguous byte slices: `k_data`, `v_data`, `k_scales_f16`, `v_scales_f16`.
 
-### 4.1 `MKKV` v1 Layer Descriptor (22 Bytes, `<HHBBIIII`)
+### 4.1 MongrelKV v1 Layer Descriptor (22 Bytes, `<HHBBIIII`)
 
 | Offset | Size | Type | Field | Normative Requirement |
 |---:|---:|---|---|---|
@@ -76,7 +76,7 @@ Immediately following the 20-byte file header, `n_layers` layer records appear s
 | `14` | 4 | `u32` | `k_scales_len` | Byte length of `k_scales_f16`. |
 | `18` | 4 | `u32` | `v_scales_len` | Byte length of `v_scales_f16` (MUST equal `k_scales_len`). |
 
-### 4.2 `MKKV` v2 Layer Descriptor (24 Bytes, `<HHBBBBIIII`)
+### 4.2 MongrelKV v2 Layer Descriptor (24 Bytes, `<HHBBBBIIII`)
 
 | Offset | Size | Type | Field | Normative Requirement |
 |---:|---:|---|---|---|
@@ -91,7 +91,7 @@ Immediately following the 20-byte file header, `n_layers` layer records appear s
 | `16` | 4 | `u32` | `k_scales_len` | Byte length of `k_scales_f16`. |
 | `20` | 4 | `u32` | `v_scales_len` | Byte length of `v_scales_f16` (MUST equal `k_scales_len`). |
 
-> **Important Wire-ID Distinction:** `MKKV` v1 header `quant_id` uses `{0, 1, 2}` while `MKKV` v2 per-layer `layer_quant_id` intentionally shifts to `{1, 2, 3}` so an uninitialized `0` byte in a v2 descriptor always fails closed.
+> **Important Wire-ID Distinction:** MongrelKV v1 header `quant_id` uses `{0, 1, 2}` while MongrelKV v2 per-layer `layer_quant_id` intentionally shifts to `{1, 2, 3}` so an uninitialized `0` byte in a v2 descriptor always fails closed.
 
 ### 4.3 Exact Payload Byte Lengths & Tensor Shape
 
@@ -151,7 +151,7 @@ No trailing bytes are permitted after the final layer's `v_scales_f16`. Both tot
 
 ## 6. RoPE Position Rebasing
 
-When an `MKKV` page captured at origin `P_orig` (`manifest.captured_token_origin`, default `0`) is injected at logical position `pos_offset`, cached Keys are rotated by the signed delta `delta_pos = pos_offset - P_orig` (supporting negative, zero, and positive deltas) while Values remain unchanged:
+When a MongrelKV page captured at origin `P_orig` (`manifest.captured_token_origin`, default `0`) is injected at logical position `pos_offset`, cached Keys are rotated by the signed delta `delta_pos = pos_offset - P_orig` (supporting negative, zero, and positive deltas) while Values remain unchanged:
 
 - **Legal Delta Domain & Precision Contract:**
   - `|delta_pos| <= 2^53 - 1` (`9,007,199,254,740,991`, exact IEEE-754 FP64 integer representability) across Rust, Python, and C11. Values outside this range MUST fail closed.
@@ -176,7 +176,7 @@ When an `MKKV` page captured at origin `P_orig` (`manifest.captured_token_origin
 
 ## 7. Sparse Global-Only SWA Semantics
 
-When a sparse `MKKV` page (e.g., `fa_5_11_17_23`) populates only global full-attention layers and omits SWA layers:
+When a sparse MongrelKV page (e.g., `fa_5_11_17_23`) populates only global full-attention layers and omits SWA layers:
 - Inference engines **MUST NOT** leave recycled prior-tenant data, stale reused SWA cache contents, or uninitialized NaN in SWA blocks read by continuation tokens. Untouched SWA slots in caller-supplied caches MUST be verified empty (`offset == 0`) or explicitly proven to hold only the authorized `[0, pos_offset)` prefix for the current tenant/request; unverifiable reused caches MUST fail closed.
 - Inference engines **MUST NOT** dilute SWA attention denominators with phantom zero-key slots for the unpopulated `[pos_offset, pos_offset + n_tokens)` span (either compact/skip the unpopulated prefix span in SWA layers or reject via explicit policy).
 
