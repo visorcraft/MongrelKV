@@ -1,4 +1,4 @@
-# MongrelKV Security & Isolation Specification
+# MongrelKV™ Security & Isolation Specification
 
 **Status:** Normative
 

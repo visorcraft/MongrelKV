@@ -1,4 +1,4 @@
-# MongrelKV v1 / v2 — Sparse Attention KV-Cache Binary Page Specification
+# MongrelKV™ v1 / v2 — Sparse Attention KV-Cache Binary Page Specification
 
 **Status:** Normative (v1 / v2)
 **Magic:** `0x4D 0x4B 0x4B 0x56` (`"MKKV"`)

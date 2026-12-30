@@ -1,4 +1,4 @@
-# MHSP v1 / v2 — Qwen4 Hybrid Recurrent-State Binary Page Specification
+# MHSP v1 / v2 — MongrelKV™ Qwen4 Hybrid Recurrent-State Binary Page Specification
 
 **Status:** Normative (v1 / v2)
 **Magic:** `0x4D 0x48 0x53 0x50` (`"MHSP"`)
@@ -16,7 +16,7 @@
 4. **Token history** (`tok_hist`) and **Next-N / MTP hidden state** (`last_h_nextn`, plus optional MTP attention layer row).
 
 - **`MHSP` v1 (`version = 1`, `flags = 0x0000`)** stores `gdn.state` in exact FP32.
-- **`MHSP` v2 (`version = 2`)** applies **disk-only quantization** (`Int8Group32` or `Bf16`) strictly to the large `gdn.state` matrices while keeping QSA/MTP KV, indexer rings/pools, `conv_state`, `ple_conv`, `tok_hist`, and `last_h_nextn` exact. On full Qwen4-27B production geometry (64 layers, Q8_0 KV, `n_pos=512`), `Int8Group32` achieves ~`3.22x` page compression and restores `gdn.state` once back to FP32 on load so live recurrence executes in full precision. (Small conformance fixtures verify exact codec parity and record their own explicit `fixture_q8_0_v1_bytes` vs `fixture_q8_0_v2_int8_g32_bytes`.)
+- **`MHSP` v2 (`version = 2`)** applies **disk-only quantization** (`Int8Group32` or `Bf16`) strictly to the large `gdn.state` matrices while keeping QSA/MTP KV, indexer rings/pools, `conv_state`, `ple_conv`, `tok_hist`, and `last_h_nextn` exact. On Qwen4-35B-A3B production geometry (`Q8_0` KV, `Int8Group32` GDN recurrent states), `Int8Group32` achieves ~`3.22x`–`3.76x` recurrent/page compression and restores `gdn.state` once back to FP32 on load so live recurrence executes in full precision. (Small conformance fixtures verify exact codec parity and record their own explicit `fixture_q8_0_v1_bytes` vs `fixture_q8_0_v2_int8_g32_bytes`.)
 
 `MHSP` pages are full-prefix state snapshots (`pos_offset = 0`, `captured_token_origin = 0`).
 

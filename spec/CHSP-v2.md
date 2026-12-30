@@ -1,4 +1,4 @@
-# CHSP v1 / v2 — Cascade 3 Hybrid Recurrent-State Binary Page Specification
+# CHSP v1 / v2 — MongrelKV™ Cascade 3 Hybrid Recurrent-State Binary Page Specification
 
 **Status:** Normative (v1 / v2)
 **Magic:** `0x43 0x48 0x53 0x50` (`"CHSP"`)

@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        working-directory: rust
+        run: cargo fmt --check
+      - name: Run clippy
+        working-directory: rust
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run Rust unit & conformance tests
+        working-directory: rust
+        run: cargo test
+
+  c_cpp:
+    name: C11 / C++17 (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run C11 & C++17 conformance suite
+        working-directory: c
+        run: make test
+
+  python:
+    name: Python (pytest & 59-vector conformance)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install reference package
+        run: pip install -e "./python[dev]"
+      - name: Run pytest
+        run: pytest -q python/tests
+      - name: Run 59-vector conformance CLI
+        run: mongrelkv-verify --conformance conformance/
