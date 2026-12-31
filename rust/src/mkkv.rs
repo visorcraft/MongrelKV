@@ -136,13 +136,15 @@ pub enum MongrelKvScope {
     Top11To23,
     #[serde(rename = "generic_global")]
     GenericGlobal,
+    #[serde(rename = "generic_mla")]
+    GenericMla,
 }
 
 impl MongrelKvScope {
     /// Owning decoder layer indices included in this scope, sorted ascending.
     ///
-    /// Returns `&[]` for [`Self::GenericGlobal`] because its `1..=64` strictly ascending
-    /// global layer IDs are carried dynamically in the page descriptors.
+    /// Returns `&[]` for [`Self::GenericGlobal`] and [`Self::GenericMla`] because their
+    /// `1..=64` strictly ascending global layer IDs are carried dynamically in the page descriptors.
     pub const fn layer_ids(self) -> &'static [u16] {
         match self {
             Self::Full0To23 => &[
@@ -156,19 +158,27 @@ impl MongrelKvScope {
             Self::FaPlus22 => &[5, 11, 17, 22, 23],
             Self::FaPlusTop17 => &[5, 11, 17, 18, 19, 20, 21, 22, 23],
             Self::Top11To23 => &[11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
-            Self::GenericGlobal => &[],
+            Self::GenericGlobal | Self::GenericMla => &[],
         }
     }
 
-    /// Returns `true` for dynamic global scopes (`generic_global`, `scope_id = 8`).
+    /// Returns `true` for dynamic global scopes (`generic_global` `scope_id = 8`, `generic_mla` `scope_id = 9`).
     pub const fn is_dynamic_layer_set(self) -> bool {
-        matches!(self, Self::GenericGlobal)
+        matches!(self, Self::GenericGlobal | Self::GenericMla)
+    }
+
+    /// Returns `true` for K-only 1-plane MLA scopes (`generic_mla`, `scope_id = 9`).
+    pub const fn is_k_only_mla(self) -> bool {
+        matches!(self, Self::GenericMla)
     }
 
     /// Returns `true` if this scope includes any local SWA layer.
     pub const fn has_local_layers(self) -> bool {
         match self {
-            Self::Donor23Only | Self::Fa5To23GlobalOnly | Self::GenericGlobal => false,
+            Self::Donor23Only
+            | Self::Fa5To23GlobalOnly
+            | Self::GenericGlobal
+            | Self::GenericMla => false,
             Self::Full0To23
             | Self::Top17To23
             | Self::Donor22To23
@@ -195,6 +205,7 @@ impl MongrelKvScope {
             Self::FaPlusTop17 => 6,
             Self::Top11To23 => 7,
             Self::GenericGlobal => 8,
+            Self::GenericMla => 9,
         }
     }
 
@@ -210,6 +221,7 @@ impl MongrelKvScope {
             6 => Ok(Self::FaPlusTop17),
             7 => Ok(Self::Top11To23),
             8 => Ok(Self::GenericGlobal),
+            9 => Ok(Self::GenericMla),
             other => Err(Error::Validation(format!("unknown MKKV scope_id {other}"))),
         }
     }
@@ -226,6 +238,7 @@ impl MongrelKvScope {
             Self::FaPlusTop17 => "fa_plus_top17",
             Self::Top11To23 => "top_11_23",
             Self::GenericGlobal => "generic_global",
+            Self::GenericMla => "generic_mla",
         }
     }
 }
@@ -307,8 +320,13 @@ impl MkkvPage {
         self.layers.iter().any(|l| !l.is_global)
     }
 
-    /// Total byte size if all K and V tensors are materialized in FP32.
+    /// Total byte size if all K (and V for non-MLA) tensors are materialized in FP32.
     pub fn decoded_f32_bytes(&self) -> Result<usize> {
+        let plane_bytes = if self.scope.is_k_only_mla() {
+            4usize
+        } else {
+            8usize
+        };
         let mut total = 0usize;
         for l in &self.layers {
             let n_el = (self.n_tokens as usize)
@@ -316,7 +334,7 @@ impl MkkvPage {
                 .and_then(|v| v.checked_mul(l.head_dim as usize))
                 .ok_or_else(|| Error::Validation("MKKV element count overflow".into()))?;
             let layer_bytes = n_el
-                .checked_mul(8) // K (4 B) + V (4 B)
+                .checked_mul(plane_bytes)
                 .ok_or_else(|| Error::Validation("MKKV FP32 byte size overflow".into()))?;
             total = total
                 .checked_add(layer_bytes)
@@ -446,12 +464,14 @@ fn validate_tensor_numeric(
 
 fn validate_mkkv_page(page: &MkkvPage, strict_bolt_geometry: bool) -> Result<()> {
     let geom = BoltKvGeometry::bolt_e4b();
+    let is_mla = page.scope.is_k_only_mla();
     let is_generic_global = page.scope.is_dynamic_layer_set();
     if is_generic_global && strict_bolt_geometry {
-        return Err(Error::Validation(
-            "MKKV scope 'generic_global' (scope_id=8) is rejected under strict_bolt_geometry=true"
-                .into(),
-        ));
+        return Err(Error::Validation(format!(
+            "MKKV scope '{}' (scope_id={}) is rejected under strict_bolt_geometry=true",
+            page.scope.as_str(),
+            page.scope.to_wire_id()
+        )));
     }
     if page.n_tokens == 0 {
         return Err(Error::Validation("MKKV n_tokens must be >= 1".into()));
@@ -581,17 +601,20 @@ fn validate_mkkv_page(page: &MkkvPage, strict_bolt_geometry: bool) -> Result<()>
 
         let (exp_data_len, exp_scales_len) =
             expected_layer_lengths(eff_quant, page.n_tokens, page.n_kv_heads, layer.head_dim)?;
-        if layer.k_data.len() != exp_data_len || layer.v_data.len() != exp_data_len {
+        let exp_v_data_len = if is_mla { 0 } else { exp_data_len };
+        let exp_v_scales_len = if is_mla { 0 } else { exp_scales_len };
+        if layer.k_data.len() != exp_data_len || layer.v_data.len() != exp_v_data_len {
             return Err(Error::Validation(format!(
-                "MKKV layer {lid} k/v byte length ({}/{}) != expected {exp_data_len}",
+                "MKKV layer {lid} k/v byte length ({}/{}) != expected {exp_data_len}/{exp_v_data_len}",
                 layer.k_data.len(),
                 layer.v_data.len()
             )));
         }
-        if layer.k_scales_f16.len() != exp_scales_len || layer.v_scales_f16.len() != exp_scales_len
+        if layer.k_scales_f16.len() != exp_scales_len
+            || layer.v_scales_f16.len() != exp_v_scales_len
         {
             return Err(Error::Validation(format!(
-                "MKKV layer {lid} k/v scale byte length ({}/{}) != expected {exp_scales_len}",
+                "MKKV layer {lid} k/v scale byte length ({}/{}) != expected {exp_scales_len}/{exp_v_scales_len}",
                 layer.k_scales_f16.len(),
                 layer.v_scales_f16.len()
             )));
@@ -602,12 +625,14 @@ fn validate_mkkv_page(page: &MkkvPage, strict_bolt_geometry: bool) -> Result<()>
             eff_quant,
             &format!("MKKV layer {lid} K"),
         )?;
-        validate_tensor_numeric(
-            &layer.v_data,
-            &layer.v_scales_f16,
-            eff_quant,
-            &format!("MKKV layer {lid} V"),
-        )?;
+        if !is_mla {
+            validate_tensor_numeric(
+                &layer.v_data,
+                &layer.v_scales_f16,
+                eff_quant,
+                &format!("MKKV layer {lid} V"),
+            )?;
+        }
     }
     Ok(())
 }
@@ -1006,12 +1031,14 @@ pub fn decode_mkkv_with_options(bytes: &[u8], strict_bolt_geometry: bool) -> Res
             "unsupported non-zero MKKV flags 0x{flags:04x}"
         )));
     }
+    let is_mla = scope.is_k_only_mla();
     let is_generic_global = scope.is_dynamic_layer_set();
     if is_generic_global && strict_bolt_geometry {
-        return Err(Error::Validation(
-            "MKKV scope 'generic_global' (scope_id=8) is rejected under strict_bolt_geometry=true"
-                .into(),
-        ));
+        return Err(Error::Validation(format!(
+            "MKKV scope '{}' (scope_id={}) is rejected under strict_bolt_geometry=true",
+            scope.as_str(),
+            scope.to_wire_id()
+        )));
     }
     let expected_layers = scope.layer_ids();
     if n_tokens == 0 || n_kv_heads == 0 {
@@ -1054,13 +1081,14 @@ pub fn decode_mkkv_with_options(bytes: &[u8], strict_bolt_geometry: bool) -> Res
         Ok((start, end))
     };
 
+    let plane_bytes = if is_mla { 4usize } else { 8usize };
     let check_expanded_budget = |expanded_fp32_bytes: &mut usize, head_dim: u16| -> Result<()> {
         let n_el = (n_tokens as usize)
             .checked_mul(n_kv_heads as usize)
             .and_then(|v| v.checked_mul(head_dim as usize))
             .ok_or_else(|| Error::Validation("MKKV element count overflow".into()))?;
         let layer_fp32 = n_el
-            .checked_mul(8)
+            .checked_mul(plane_bytes)
             .ok_or_else(|| Error::Validation("MKKV expanded FP32 byte size overflow".into()))?;
         *expanded_fp32_bytes = expanded_fp32_bytes
             .checked_add(layer_fp32)
@@ -1178,13 +1206,15 @@ pub fn decode_mkkv_with_options(bytes: &[u8], strict_bolt_geometry: bool) -> Res
                 let vs_len = u32::from_le_bytes([d[18], d[19], d[20], d[21]]) as usize;
                 let (exp_dlen, exp_slen) =
                     expected_layer_lengths(quant, n_tokens, n_kv_heads, head_dim)?;
+                let exp_v_dlen = if is_mla { 0 } else { exp_dlen };
+                let exp_v_slen = if is_mla { 0 } else { exp_slen };
                 if k_len != exp_dlen
-                    || v_len != exp_dlen
+                    || v_len != exp_v_dlen
                     || ks_len != exp_slen
-                    || vs_len != exp_slen
+                    || vs_len != exp_v_slen
                 {
                     return Err(Error::Validation(format!(
-                        "MKKV layer {layer_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_dlen}/{exp_slen}/{exp_slen})"
+                        "MKKV layer {layer_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_v_dlen}/{exp_slen}/{exp_v_slen})"
                     )));
                 }
                 check_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
@@ -1331,13 +1361,15 @@ pub fn decode_mkkv_with_options(bytes: &[u8], strict_bolt_geometry: bool) -> Res
                 let vs_len = u32::from_le_bytes([d[20], d[21], d[22], d[23]]) as usize;
                 let (exp_dlen, exp_slen) =
                     expected_layer_lengths(lq, n_tokens, n_kv_heads, head_dim)?;
+                let exp_v_dlen = if is_mla { 0 } else { exp_dlen };
+                let exp_v_slen = if is_mla { 0 } else { exp_slen };
                 if k_len != exp_dlen
-                    || v_len != exp_dlen
+                    || v_len != exp_v_dlen
                     || ks_len != exp_slen
-                    || vs_len != exp_slen
+                    || vs_len != exp_v_slen
                 {
                     return Err(Error::Validation(format!(
-                        "MKKV v2 layer {layer_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_dlen}/{exp_slen}/{exp_slen})"
+                        "MKKV v2 layer {layer_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_v_dlen}/{exp_slen}/{exp_v_slen})"
                     )));
                 }
                 check_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
@@ -1396,7 +1428,7 @@ pub fn decode_mkkv_with_options(bytes: &[u8], strict_bolt_geometry: bool) -> Res
     }
 }
 
-/// Dequantize a single `MkkvLayer` into finite FP32 `(K, V)` vectors.
+/// Dequantize a single `MkkvLayer` into finite FP32 `(K, V)` vectors (`V` is empty for K-only MLA layers).
 pub fn dequantize_mkkv_layer_to_f32(
     layer: &MkkvLayer,
     page_quant: KvQuantKind,
@@ -1409,7 +1441,11 @@ pub fn dequantize_mkkv_layer_to_f32(
         .and_then(|v| v.checked_mul(layer.head_dim as usize))
         .ok_or_else(|| Error::Validation("MKKV layer element count overflow".into()))?;
     let k = dequantize_mkkv_tensor_to_f32(&layer.k_data, &layer.k_scales_f16, eff_quant, n_el)?;
-    let v = dequantize_mkkv_tensor_to_f32(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?;
+    let v = if layer.v_data.is_empty() && layer.v_scales_f16.is_empty() {
+        Vec::new()
+    } else {
+        dequantize_mkkv_tensor_to_f32(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?
+    };
     Ok((k, v))
 }
 
@@ -1709,7 +1745,7 @@ pub fn dequantize_mkkv_tensor_to_f16(
     }
 }
 
-/// Dequantize a single `MkkvLayer` directly into finite BF16 `(K, V)` `u16` bit vectors.
+/// Dequantize a single `MkkvLayer` directly into finite BF16 `(K, V)` `u16` bit vectors (`V` is empty for K-only MLA layers).
 pub fn dequantize_mkkv_layer_to_bf16(
     layer: &MkkvLayer,
     page_quant: KvQuantKind,
@@ -1722,11 +1758,15 @@ pub fn dequantize_mkkv_layer_to_bf16(
         .and_then(|v| v.checked_mul(layer.head_dim as usize))
         .ok_or_else(|| Error::Validation("MKKV layer element count overflow".into()))?;
     let k = dequantize_mkkv_tensor_to_bf16(&layer.k_data, &layer.k_scales_f16, eff_quant, n_el)?;
-    let v = dequantize_mkkv_tensor_to_bf16(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?;
+    let v = if layer.v_data.is_empty() && layer.v_scales_f16.is_empty() {
+        Vec::new()
+    } else {
+        dequantize_mkkv_tensor_to_bf16(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?
+    };
     Ok((k, v))
 }
 
-/// Dequantize a single `MkkvLayer` directly into finite FP16 `(K, V)` `u16` bit vectors.
+/// Dequantize a single `MkkvLayer` directly into finite FP16 `(K, V)` `u16` bit vectors (`V` is empty for K-only MLA layers).
 pub fn dequantize_mkkv_layer_to_f16(
     layer: &MkkvLayer,
     page_quant: KvQuantKind,
@@ -1739,7 +1779,11 @@ pub fn dequantize_mkkv_layer_to_f16(
         .and_then(|v| v.checked_mul(layer.head_dim as usize))
         .ok_or_else(|| Error::Validation("MKKV layer element count overflow".into()))?;
     let k = dequantize_mkkv_tensor_to_f16(&layer.k_data, &layer.k_scales_f16, eff_quant, n_el)?;
-    let v = dequantize_mkkv_tensor_to_f16(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?;
+    let v = if layer.v_data.is_empty() && layer.v_scales_f16.is_empty() {
+        Vec::new()
+    } else {
+        dequantize_mkkv_tensor_to_f16(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?
+    };
     Ok((k, v))
 }
 

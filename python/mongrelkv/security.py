@@ -2498,6 +2498,7 @@ def verify_page_security(
     min_policy_generation: Optional[int] = None,
     min_transaction_generation: Optional[int] = None,
     current_unix_ts: Optional[int] = None,
+    allow_mla_int4: bool = True,
 ) -> Tuple[str, int]:
     """Enforce fail-closed CRC32, SHA-256, HMAC, manifest, system_prompt, and provenance checks."""
     from .chsp import CascadeStatePage
@@ -2511,6 +2512,14 @@ def verify_page_security(
         precomputed_sha256=precomputed_sha256,
         precomputed_crc32=precomputed_crc32,
     )
+
+    if isinstance(page, MongrelKVPage) and page.is_mla and not allow_mla_int4:
+        for lv in page.layers:
+            if lv.quant == KvQuantKind.INT4_G32:
+                raise MongrelKVSecurityError(
+                    f"MongrelKV generic_mla layer {lv.layer_id} uses int4_g32, "
+                    "which is rejected by production MLA policy (allow_mla_int4=False)"
+                )
 
     need_manifest_auth = (
         require_manifest
@@ -3034,6 +3043,7 @@ def load_mongrelkv_page(
     decode_tensors: bool = True,
     decode_recurrent_states: bool = True,
     validate_numeric: bool = True,
+    allow_mla_int4: bool = True,
 ) -> LoadedMongrelKVPage:
     """Load, parse, and verify a MongrelKV (`.mkkv`, `MHSP`, or `CHSP`) page from disk.
 
@@ -3165,6 +3175,7 @@ def load_mongrelkv_page(
         min_policy_generation=min_policy_generation,
         min_transaction_generation=min_transaction_generation,
         current_unix_ts=current_unix_ts,
+        allow_mla_int4=allow_mla_int4,
     )
     return LoadedMongrelKVPage(
         page=page,

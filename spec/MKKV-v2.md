@@ -24,12 +24,12 @@ All readers **MUST** validate every header field, descriptor, length, numeric sc
 |---:|---:|---|---|---|
 | `0` | 4 | `[u8; 4]` | `magic` | MUST equal ASCII `"MKKV"` (`4D 4B 4B 56`). |
 | `4` | 2 | `u16` | `version` | MUST be `1` (MongrelKV v1) or `2` (MongrelKV v2). |
-| `6` | 1 | `u8` | `scope_id` | Canonical layer scope ID in `0..=8` (Section 3). |
+| `6` | 1 | `u8` | `scope_id` | Canonical layer scope ID in `0..=9` (Section 3). |
 | `7` | 1 | `u8` | `quant_id` | v1: `0=bf16`, `1=int8_g32`, `2=int4_g32`. v2: MUST be `0xFF` (`MKKV_QUANT_MIXED_V2`). |
 | `8` | 2 | `u16` | `group_size` | v1: `0` for `bf16`, `32` for `int8_g32`/`int4_g32`. v2: MUST be `0`. |
 | `10` | 2 | `u16` | `n_kv_heads` | MUST be `>= 1` (`2` under strict Bolt E4B geometry). |
 | `12` | 4 | `u32` | `n_tokens` | MUST be `>= 1`. |
-| `16` | 2 | `u16` | `n_layers` | For legacy Bolt scopes `0..=7`: MUST equal `len(scope.layer_ids())`. For `scope_id = 8` (`generic_global`): MUST be in `1..=64`. |
+| `16` | 2 | `u16` | `n_layers` | For legacy Bolt scopes `0..=7`: MUST equal `len(scope.layer_ids())`. For `scope_id = 8` (`generic_global`) and `scope_id = 9` (`generic_mla`): MUST be in `1..=64`. |
 | `18` | 2 | `u16` | `flags` | Reserved; MUST be `0x0000`. Non-zero fails closed. |
 
 ---
@@ -49,19 +49,21 @@ Layer IDs in the file MUST appear in strictly ascending order matching the scope
 | `6` | `fa_plus_top17` | `5, 11, 17, 18, 19, 20, 21, 22, 23` | Global layers + upper local layers |
 | `7` | `top_11_23` | `11..=23` (13 layers) | Mid-to-top owning layers |
 | `8` | `generic_global` | Dynamic `1..=64` strictly ascending `u16` layer IDs (`layer_id[i] > layer_id[i-1]`) | Arbitrary global full-attention layer set (Gemma 4 30L `[5,11,17,23,29]`, Gemma 4 60L `[5,11,17,23,29,35,41,47,53,59]`, Gemma 4 E2B `[4,9,14]`, pure-GQA models). Every layer is unconditionally global (`is_global = true`, `has_local_layers = false`, RoPE rebasing allowed). |
+| `9` | `generic_mla` | Dynamic `1..=64` strictly ascending `u16` layer IDs (`layer_id[i] > layer_id[i-1]`) | Generic K-only 1-plane compressed MLA latent (e.g. DeepSeek-V2-Lite 27L, `n_kv_heads = 1`, `head_dim = 576 = 512 c_KV + 64 k_pe`). Every layer is global (`is_global = true`, `has_local_layers = false`) and stores K only (`v_data_len == 0`, `v_scales_len == 0`; expanded FP32 budget accounts for 1 plane `N * 4` bytes). Canonical production precision is uniform `int8_g32` (explicit `bf16` allowed for reference). |
 
 Canonical global vs local layer classification:
 - **Legacy Bolt E4B scopes (`scope_id` in `0..=7`):** Enforced in **BOTH** strict and relaxed geometry modes so `has_local_layers` cannot be spoofed:
   - Global full-attention layers: `{5, 11, 17, 23, 29, 35, 41}`.
   - Local SWA layers: all other indices.
-- **Generic global scope (`scope_id = 8`, `generic_global`):**
+- **Generic global & MLA scopes (`scope_id = 8` `generic_global`, `scope_id = 9` `generic_mla`):**
   - Header `n_layers` MUST be in `1..=64` (`0` or `> 64` MUST fail closed).
   - Layer IDs MUST be strictly ascending (`layer_id[i] > layer_id[i-1]` for all `i >= 1`); duplicate or unsorted layer IDs MUST fail closed.
-  - Every layer in `scope_id = 8` is unconditionally a global full-attention layer (`is_global = true`, `has_local_layers = false`, RoPE position rebasing allowed).
+  - Every layer in `scope_id = 8` or `scope_id = 9` is unconditionally a global full-attention layer (`is_global = true`, `has_local_layers = false`).
+  - For `scope_id = 9` (`generic_mla`), layers are K-only 1-plane MLA latents: `v_data_len` and `v_scales_len` MUST both be `0` (non-zero fails closed), V payloads are omitted, and expanded FP32 memory accounting uses 1 plane (`sum_l N_l * 4` bytes).
 
 Geometry profiles:
-- **Strict Bolt E4B geometry (`strict_bolt_geometry = true`):** Exclusively for 24-owning-layer Bolt E4B scopes `0..=7`: `n_kv_heads == 2`, global `head_dim == 512`, local `head_dim == 256` (sliding window `512`). **MUST reject `scope_id = 8` (`generic_global`).**
-- **Generic / relaxed geometry (`strict_bolt_geometry = false`):** Supports scopes `0..=8`, `1 <= n_kv_heads <= 65535`, `1 <= head_dim <= 65535` (for `bf16`, any positive `head_dim` including odd widths is permitted; `int8_g32` and `int4_g32` require `head_dim % 32 == 0`). For legacy scopes `0..=7`, `is_global` MUST still equal `is_global_layer(layer_id)`; for `scope_id = 8`, `is_global` MUST be `true` (`1` in v1 descriptors).
+- **Strict Bolt E4B geometry (`strict_bolt_geometry = true`):** Exclusively for 24-owning-layer Bolt E4B scopes `0..=7`: `n_kv_heads == 2`, global `head_dim == 512`, local `head_dim == 256` (sliding window `512`). **MUST reject `scope_id = 8` (`generic_global`) and `scope_id = 9` (`generic_mla`).**
+- **Generic / relaxed geometry (`strict_bolt_geometry = false`):** Supports scopes `0..=9`, `1 <= n_kv_heads <= 65535`, `1 <= head_dim <= 65535` (for `bf16`, any positive `head_dim` including odd widths is permitted; `int8_g32` and `int4_g32` require `head_dim % 32 == 0`). For legacy scopes `0..=7`, `is_global` MUST still equal `is_global_layer(layer_id)`; for `scope_id = 8` and `scope_id = 9`, `is_global` MUST be `true` (`1` in v1 descriptors).
 
 ---
 
@@ -78,9 +80,9 @@ Immediately following the 20-byte file header, `n_layers` layer records appear s
 | `4` | 1 | `u8` | `is_global` | For `scope_id` in `0..=7`: MUST be `0` or `1` and MUST equal `is_global_layer(layer_id)`. For `scope_id = 8` (`generic_global`): MUST equal `1` (`0` or `> 1` fails closed). |
 | `5` | 1 | `u8` | `reserved` | MUST be `0x00`. |
 | `6` | 4 | `u32` | `k_data_len` | Byte length of `k_data`. |
-| `10` | 4 | `u32` | `v_data_len` | Byte length of `v_data` (MUST equal `k_data_len`). |
+| `10` | 4 | `u32` | `v_data_len` | Byte length of `v_data` (MUST equal `k_data_len` for scopes `0..=8`; MUST be `0` for `scope_id = 9` `generic_mla`). |
 | `14` | 4 | `u32` | `k_scales_len` | Byte length of `k_scales_f16`. |
-| `18` | 4 | `u32` | `v_scales_len` | Byte length of `v_scales_f16` (MUST equal `k_scales_len`). |
+| `18` | 4 | `u32` | `v_scales_len` | Byte length of `v_scales_f16` (MUST equal `k_scales_len` for scopes `0..=8`; MUST be `0` for `scope_id = 9` `generic_mla`). |
 
 ### 4.2 MongrelKV v2 Layer Descriptor (24 Bytes, `<HHBBBBIIII`)
 
@@ -93,9 +95,9 @@ Immediately following the 20-byte file header, `n_layers` layer records appear s
 | `6` | 1 | `u8` | `reserved0` | MUST be `0x00`. |
 | `7` | 1 | `u8` | `reserved1` | MUST be `0x00`. |
 | `8` | 4 | `u32` | `k_data_len` | Byte length of `k_data`. |
-| `12` | 4 | `u32` | `v_data_len` | Byte length of `v_data` (MUST equal `k_data_len`). |
+| `12` | 4 | `u32` | `v_data_len` | Byte length of `v_data` (MUST equal `k_data_len` for scopes `0..=8`; MUST be `0` for `scope_id = 9` `generic_mla`). |
 | `16` | 4 | `u32` | `k_scales_len` | Byte length of `k_scales_f16`. |
-| `20` | 4 | `u32` | `v_scales_len` | Byte length of `v_scales_f16` (MUST equal `k_scales_len`). |
+| `20` | 4 | `u32` | `v_scales_len` | Byte length of `v_scales_f16` (MUST equal `k_scales_len` for scopes `0..=8`; MUST be `0` for `scope_id = 9` `generic_mla`). |
 
 > **Important Wire-ID Distinction:** MongrelKV v1 header `quant_id` uses `{0, 1, 2}` while MongrelKV v2 per-layer `layer_quant_id` intentionally shifts to `{1, 2, 3}` so an uninitialized `0` byte in a v2 descriptor always fails closed.
 

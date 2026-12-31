@@ -190,7 +190,8 @@ typedef enum mk_mkkv_scope {
     MK_SCOPE_FA_PLUS_22        = 5,
     MK_SCOPE_FA_PLUS_TOP17     = 6,
     MK_SCOPE_TOP_11_23         = 7,
-    MK_SCOPE_GENERIC_GLOBAL    = 8
+    MK_SCOPE_GENERIC_GLOBAL    = 8,
+    MK_SCOPE_GENERIC_MLA       = 9
 } mk_mkkv_scope_t;
 
 typedef enum mk_mkkv_quant {
@@ -4605,7 +4606,8 @@ MK_API mk_status_t mk_mkkv_scope_layers(
             *out_count = 13u;
             return MK_OK;
         case MK_SCOPE_GENERIC_GLOBAL:
-            /* Dynamic 1..=64 strictly ascending global layers carried in page descriptors. */
+        case MK_SCOPE_GENERIC_MLA:
+            /* Dynamic 1..=64 strictly ascending global/MLA layers carried in page descriptors. */
             *out_layers = NULL;
             *out_count = 0u;
             return MK_OK;
@@ -4766,6 +4768,7 @@ MK_API mk_status_t mk_mkkv_parse(
     mk_mkkv_scope_t scope;
     const uint16_t *exp_layers = NULL;
     size_t exp_count = 0u;
+    int is_mla = 0;
     int is_generic_global = 0;
     uint16_t prev_lid = 0u;
     mk_mkkv_quant_t page_quant = MK_MKKV_QUANT_BF16;
@@ -4803,11 +4806,12 @@ MK_API mk_status_t mk_mkkv_parse(
     if (flags != 0u) {
         return MK_ERR_BAD_FLAGS;
     }
-    if (scope_byte > (uint8_t)MK_SCOPE_GENERIC_GLOBAL) {
+    if (scope_byte > (uint8_t)MK_SCOPE_GENERIC_MLA) {
         return MK_ERR_BAD_HEADER;
     }
     scope = (mk_mkkv_scope_t)scope_byte;
-    is_generic_global = (scope == MK_SCOPE_GENERIC_GLOBAL) ? 1 : 0;
+    is_mla = (scope == MK_SCOPE_GENERIC_MLA) ? 1 : 0;
+    is_generic_global = (scope == MK_SCOPE_GENERIC_GLOBAL || is_mla) ? 1 : 0;
     if (is_generic_global) {
         /* strict_bolt_geometry stays exclusively for 24-owning-layer Bolt E4B scopes 0..=7. */
         if (strict_bolt_geometry) {
@@ -4950,68 +4954,75 @@ MK_API mk_status_t mk_mkkv_parse(
             free(layers);
             return st;
         }
-        if ((size_t)k_len != exp_dlen || (size_t)v_len != exp_dlen ||
-            (size_t)ks_len != exp_slen || (size_t)vs_len != exp_slen) {
-            free(layers);
-            return MK_ERR_BAD_HEADER;
-        }
+        {
+            size_t exp_v_dlen = is_mla ? 0u : exp_dlen;
+            size_t exp_v_slen = is_mla ? 0u : exp_slen;
+            uint64_t plane_bytes = is_mla ? 4u : 8u;
+            if ((size_t)k_len != exp_dlen || (size_t)v_len != exp_v_dlen ||
+                (size_t)ks_len != exp_slen || (size_t)vs_len != exp_v_slen) {
+                free(layers);
+                return MK_ERR_BAD_HEADER;
+            }
 
-        /* Decompression-bomb guard: unified 256 MiB ceiling across wire and expanded FP32 K+V. */
-        if (!mk_mul_u64((uint64_t)n_el, 8u, &layer_fp32) ||
-            !mk_add_u64(expanded_fp32_bytes, layer_fp32, &expanded_fp32_bytes) ||
-            expanded_fp32_bytes > (uint64_t)MK_MAX_PAGE_BYTES) {
-            free(layers);
-            return MK_ERR_SIZE_LIMIT;
-        }
+            /* Decompression-bomb guard: unified 256 MiB ceiling across wire and expanded FP32 KV (or K-only MLA). */
+            if (!mk_mul_u64((uint64_t)n_el, plane_bytes, &layer_fp32) ||
+                !mk_add_u64(expanded_fp32_bytes, layer_fp32, &expanded_fp32_bytes) ||
+                expanded_fp32_bytes > (uint64_t)MK_MAX_PAGE_BYTES) {
+                free(layers);
+                return MK_ERR_SIZE_LIMIT;
+            }
 
-        layers[i].layer_id = lid;
-        layers[i].head_dim = head_dim;
-        layers[i].is_global = is_global;
-        layers[i].quant = lq;
+            layers[i].layer_id = lid;
+            layers[i].head_dim = head_dim;
+            layers[i].is_global = is_global;
+            layers[i].quant = lq;
 
-        if (!mk_add_size(pos, exp_dlen, &end_off) || end_off > len) {
-            free(layers);
-            return MK_ERR_TRUNCATED;
-        }
-        layers[i].k_data = data + pos;
-        layers[i].k_data_len = exp_dlen;
-        pos = end_off;
+            if (!mk_add_size(pos, exp_dlen, &end_off) || end_off > len) {
+                free(layers);
+                return MK_ERR_TRUNCATED;
+            }
+            layers[i].k_data = data + pos;
+            layers[i].k_data_len = exp_dlen;
+            pos = end_off;
 
-        if (!mk_add_size(pos, exp_dlen, &end_off) || end_off > len) {
-            free(layers);
-            return MK_ERR_TRUNCATED;
-        }
-        layers[i].v_data = data + pos;
-        layers[i].v_data_len = exp_dlen;
-        pos = end_off;
+            if (!mk_add_size(pos, exp_v_dlen, &end_off) || end_off > len) {
+                free(layers);
+                return MK_ERR_TRUNCATED;
+            }
+            layers[i].v_data = (exp_v_dlen > 0u) ? (data + pos) : NULL;
+            layers[i].v_data_len = exp_v_dlen;
+            pos = end_off;
 
-        if (!mk_add_size(pos, exp_slen, &end_off) || end_off > len) {
-            free(layers);
-            return MK_ERR_TRUNCATED;
-        }
-        layers[i].k_scales_f16 = (exp_slen > 0u) ? (data + pos) : NULL;
-        layers[i].k_scales_len = exp_slen;
-        pos = end_off;
+            if (!mk_add_size(pos, exp_slen, &end_off) || end_off > len) {
+                free(layers);
+                return MK_ERR_TRUNCATED;
+            }
+            layers[i].k_scales_f16 = (exp_slen > 0u) ? (data + pos) : NULL;
+            layers[i].k_scales_len = exp_slen;
+            pos = end_off;
 
-        if (!mk_add_size(pos, exp_slen, &end_off) || end_off > len) {
-            free(layers);
-            return MK_ERR_TRUNCATED;
-        }
-        layers[i].v_scales_f16 = (exp_slen > 0u) ? (data + pos) : NULL;
-        layers[i].v_scales_len = exp_slen;
-        pos = end_off;
+            if (!mk_add_size(pos, exp_v_slen, &end_off) || end_off > len) {
+                free(layers);
+                return MK_ERR_TRUNCATED;
+            }
+            layers[i].v_scales_f16 = (exp_v_slen > 0u) ? (data + pos) : NULL;
+            layers[i].v_scales_len = exp_v_slen;
+            pos = end_off;
 
-        st = mk_mkkv_validate_finite_tensor(layers[i].k_data, layers[i].k_data_len,
-                                            layers[i].k_scales_f16, layers[i].k_scales_len, lq);
-        if (st != MK_OK) {
-            free(layers);
-            return st;
-        }
-        st = mk_mkkv_validate_finite_tensor(layers[i].v_data, layers[i].v_data_len,
-                                            layers[i].v_scales_f16, layers[i].v_scales_len, lq);
-        if (st != MK_OK) {
-            free(layers);
-            return st;
+            st = mk_mkkv_validate_finite_tensor(layers[i].k_data, layers[i].k_data_len,
+                                                layers[i].k_scales_f16, layers[i].k_scales_len, lq);
+            if (st != MK_OK) {
+                free(layers);
+                return st;
+            }
+            if (!is_mla) {
+                st = mk_mkkv_validate_finite_tensor(layers[i].v_data, layers[i].v_data_len,
+                                                    layers[i].v_scales_f16, layers[i].v_scales_len, lq);
+                if (st != MK_OK) {
+                    free(layers);
+                    return st;
+                }
+            }
         }
     }
 
@@ -5145,13 +5156,21 @@ MK_API mk_status_t mk_mkkv_dequantize_layer(
     float *out_k, float *out_v, size_t out_elems) {
     const mk_mkkv_layer_view_t *lv;
     uint64_t n_el = 0u, tmp = 0u;
+    int is_mla;
     mk_status_t st;
 
     if (page == NULL || page->layers == NULL || layer_idx >= (size_t)page->n_layers ||
-        out_k == NULL || out_v == NULL) {
+        out_k == NULL) {
+        return MK_ERR_INVALID_ARG;
+    }
+    is_mla = (page->scope == MK_SCOPE_GENERIC_MLA) ? 1 : 0;
+    if (is_mla ? (out_v != NULL) : (out_v == NULL)) {
         return MK_ERR_INVALID_ARG;
     }
     lv = &page->layers[layer_idx];
+    if (is_mla && (lv->v_data_len != 0u || lv->v_scales_len != 0u)) {
+        return MK_ERR_BAD_HEADER;
+    }
     if (!mk_mul_u64((uint64_t)page->n_tokens, (uint64_t)page->n_kv_heads, &tmp) ||
         !mk_mul_u64(tmp, (uint64_t)lv->head_dim, &n_el) ||
         n_el > (uint64_t)SIZE_MAX) {
@@ -5163,7 +5182,7 @@ MK_API mk_status_t mk_mkkv_dequantize_layer(
     st = mk_mkkv_dequantize_tensor(lv->k_data, lv->k_data_len,
                                    lv->k_scales_f16, lv->k_scales_len,
                                    lv->quant, (size_t)n_el, out_k);
-    if (st != MK_OK) {
+    if (st != MK_OK || is_mla) {
         return st;
     }
     return mk_mkkv_dequantize_tensor(lv->v_data, lv->v_data_len,
@@ -5397,13 +5416,21 @@ MK_API mk_status_t mk_mkkv_dequantize_layer_to_bf16(
     uint16_t *out_k_bf16, uint16_t *out_v_bf16, size_t out_elems) {
     const mk_mkkv_layer_view_t *lv;
     uint64_t n_el = 0u, tmp = 0u;
+    int is_mla;
     mk_status_t st;
 
     if (page == NULL || page->layers == NULL || layer_idx >= (size_t)page->n_layers ||
-        out_k_bf16 == NULL || out_v_bf16 == NULL) {
+        out_k_bf16 == NULL) {
+        return MK_ERR_INVALID_ARG;
+    }
+    is_mla = (page->scope == MK_SCOPE_GENERIC_MLA) ? 1 : 0;
+    if (is_mla ? (out_v_bf16 != NULL) : (out_v_bf16 == NULL)) {
         return MK_ERR_INVALID_ARG;
     }
     lv = &page->layers[layer_idx];
+    if (is_mla && (lv->v_data_len != 0u || lv->v_scales_len != 0u)) {
+        return MK_ERR_BAD_HEADER;
+    }
     if (!mk_mul_u64((uint64_t)page->n_tokens, (uint64_t)page->n_kv_heads, &tmp) ||
         !mk_mul_u64(tmp, (uint64_t)lv->head_dim, &n_el) ||
         n_el > (uint64_t)SIZE_MAX) {
@@ -5415,7 +5442,7 @@ MK_API mk_status_t mk_mkkv_dequantize_layer_to_bf16(
     st = mk_mkkv_dequantize_tensor_to_bf16(lv->k_data, lv->k_data_len,
                                            lv->k_scales_f16, lv->k_scales_len,
                                            lv->quant, (size_t)n_el, out_k_bf16);
-    if (st != MK_OK) {
+    if (st != MK_OK || is_mla) {
         return st;
     }
     return mk_mkkv_dequantize_tensor_to_bf16(lv->v_data, lv->v_data_len,
@@ -5428,13 +5455,21 @@ MK_API mk_status_t mk_mkkv_dequantize_layer_to_f16(
     uint16_t *out_k_f16, uint16_t *out_v_f16, size_t out_elems) {
     const mk_mkkv_layer_view_t *lv;
     uint64_t n_el = 0u, tmp = 0u;
+    int is_mla;
     mk_status_t st;
 
     if (page == NULL || page->layers == NULL || layer_idx >= (size_t)page->n_layers ||
-        out_k_f16 == NULL || out_v_f16 == NULL) {
+        out_k_f16 == NULL) {
+        return MK_ERR_INVALID_ARG;
+    }
+    is_mla = (page->scope == MK_SCOPE_GENERIC_MLA) ? 1 : 0;
+    if (is_mla ? (out_v_f16 != NULL) : (out_v_f16 == NULL)) {
         return MK_ERR_INVALID_ARG;
     }
     lv = &page->layers[layer_idx];
+    if (is_mla && (lv->v_data_len != 0u || lv->v_scales_len != 0u)) {
+        return MK_ERR_BAD_HEADER;
+    }
     if (!mk_mul_u64((uint64_t)page->n_tokens, (uint64_t)page->n_kv_heads, &tmp) ||
         !mk_mul_u64(tmp, (uint64_t)lv->head_dim, &n_el) ||
         n_el > (uint64_t)SIZE_MAX) {
@@ -5446,7 +5481,7 @@ MK_API mk_status_t mk_mkkv_dequantize_layer_to_f16(
     st = mk_mkkv_dequantize_tensor_to_f16(lv->k_data, lv->k_data_len,
                                           lv->k_scales_f16, lv->k_scales_len,
                                           lv->quant, (size_t)n_el, out_k_f16);
-    if (st != MK_OK) {
+    if (st != MK_OK || is_mla) {
         return st;
     }
     return mk_mkkv_dequantize_tensor_to_f16(lv->v_data, lv->v_data_len,
@@ -5600,6 +5635,7 @@ static mk_status_t mk_mkkv_encode_impl(
     int strict_bolt_geometry, uint8_t **out_bytes, size_t *out_len) {
     const uint16_t *exp_layers = NULL;
     size_t exp_count = 0u;
+    int is_mla = 0;
     int is_generic_global = 0;
     mk_buf_t out;
     uint64_t expanded_fp32_bytes = 0u;
@@ -5612,7 +5648,8 @@ static mk_status_t mk_mkkv_encode_impl(
         return MK_ERR_INVALID_ARG;
     }
 
-    is_generic_global = (scope == MK_SCOPE_GENERIC_GLOBAL) ? 1 : 0;
+    is_mla = (scope == MK_SCOPE_GENERIC_MLA) ? 1 : 0;
+    is_generic_global = (scope == MK_SCOPE_GENERIC_GLOBAL || is_mla) ? 1 : 0;
     if (is_generic_global) {
         /* strict_bolt_geometry stays exclusively for 24-owning-layer Bolt E4B scopes 0..=7. */
         if (strict_bolt_geometry) {
@@ -5641,23 +5678,24 @@ static mk_status_t mk_mkkv_encode_impl(
         uint64_t desc_bytes = (version == MK_MKKV_VERSION_V1)
                                   ? (uint64_t)MK_MKKV_V1_LAYER_DESC_BYTES
                                   : (uint64_t)MK_MKKV_V2_LAYER_DESC_BYTES;
+        uint64_t plane_bytes = is_mla ? 4u : 8u;
         uint16_t prev_lid = 0u;
         for (i = 0u; i < n_layers; ++i) {
             const mk_mkkv_layer_input_t *li = &layers[i];
             mk_mkkv_quant_t lq = (version == MK_MKKV_VERSION_V1) ? page_quant : li->quant;
             size_t n_el = 0u, exp_dlen = 0u, exp_slen = 0u;
             uint64_t layer_fp32 = 0u, layer_wire = 0u;
+            if (li->k_f32 == NULL || (is_mla ? (li->v_f32 != NULL) : (li->v_f32 == NULL))) {
+                return MK_ERR_BAD_HEADER;
+            }
             if (is_generic_global) {
-                if ((i > 0u && li->layer_id <= prev_lid) ||
-                    li->is_global != 1u ||
-                    li->k_f32 == NULL || li->v_f32 == NULL) {
+                if ((i > 0u && li->layer_id <= prev_lid) || li->is_global != 1u) {
                     return MK_ERR_BAD_HEADER;
                 }
                 prev_lid = li->layer_id;
             } else {
                 if (li->layer_id != exp_layers[i] ||
-                    (int)li->is_global != mk_mkkv_is_global_layer(li->layer_id) ||
-                    li->k_f32 == NULL || li->v_f32 == NULL) {
+                    (int)li->is_global != mk_mkkv_is_global_layer(li->layer_id)) {
                     return MK_ERR_BAD_HEADER;
                 }
             }
@@ -5675,15 +5713,15 @@ static mk_status_t mk_mkkv_encode_impl(
             if (st != MK_OK) {
                 return st;
             }
-            if (!mk_mul_u64((uint64_t)n_el, 8u, &layer_fp32) ||
+            if (!mk_mul_u64((uint64_t)n_el, plane_bytes, &layer_fp32) ||
                 !mk_add_u64(expanded_fp32_bytes, layer_fp32, &expanded_fp32_bytes) ||
                 expanded_fp32_bytes > (uint64_t)MK_MAX_PAGE_BYTES) {
                 return MK_ERR_SIZE_LIMIT;
             }
             if (!mk_add_u64(desc_bytes, (uint64_t)exp_dlen, &layer_wire) ||
-                !mk_add_u64(layer_wire, (uint64_t)exp_dlen, &layer_wire) ||
+                (!is_mla && !mk_add_u64(layer_wire, (uint64_t)exp_dlen, &layer_wire)) ||
                 !mk_add_u64(layer_wire, (uint64_t)exp_slen, &layer_wire) ||
-                !mk_add_u64(layer_wire, (uint64_t)exp_slen, &layer_wire) ||
+                (!is_mla && !mk_add_u64(layer_wire, (uint64_t)exp_slen, &layer_wire)) ||
                 !mk_add_u64(total_wire_bytes, layer_wire, &total_wire_bytes) ||
                 total_wire_bytes > (uint64_t)MK_MAX_PAGE_BYTES) {
                 return MK_ERR_SIZE_LIMIT;
@@ -5724,7 +5762,7 @@ static mk_status_t mk_mkkv_encode_impl(
             return st;
         }
         st = mk_mkkv_quantize_tensor(li->k_f32, n_el, lq, &kd, &kd_len, &ks, &ks_len);
-        if (st == MK_OK) {
+        if (st == MK_OK && !is_mla) {
             st = mk_mkkv_quantize_tensor(li->v_f32, n_el, lq, &vd, &vd_len, &vs, &vs_len);
         }
         if (st == MK_OK) {
@@ -5744,10 +5782,10 @@ static mk_status_t mk_mkkv_encode_impl(
         if (st == MK_OK) st = mk_buf_push_u32(&out, (uint32_t)vd_len);
         if (st == MK_OK) st = mk_buf_push_u32(&out, (uint32_t)ks_len);
         if (st == MK_OK) st = mk_buf_push_u32(&out, (uint32_t)vs_len);
-        if (st == MK_OK) st = mk_buf_push_bytes(&out, kd, kd_len);
-        if (st == MK_OK) st = mk_buf_push_bytes(&out, vd, vd_len);
-        if (st == MK_OK) st = mk_buf_push_bytes(&out, ks, ks_len);
-        if (st == MK_OK) st = mk_buf_push_bytes(&out, vs, vs_len);
+        if (st == MK_OK && kd_len > 0u) st = mk_buf_push_bytes(&out, kd, kd_len);
+        if (st == MK_OK && vd_len > 0u) st = mk_buf_push_bytes(&out, vd, vd_len);
+        if (st == MK_OK && ks_len > 0u) st = mk_buf_push_bytes(&out, ks, ks_len);
+        if (st == MK_OK && vs_len > 0u) st = mk_buf_push_bytes(&out, vs, vs_len);
 
         free(kd);
         free(vd);

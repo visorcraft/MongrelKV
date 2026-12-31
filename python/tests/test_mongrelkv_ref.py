@@ -2053,6 +2053,125 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
             with self.assertRaises(MongrelKVValidationError):
                 pack_tok_hist_le32(bad_tok)  # type: ignore[arg-type]
 
+    def test_generic_mla_scope9_roundtrip_security_and_negatives(self):
+        from mongrelkv import (
+            SCOPE_TO_WIRE_ID,
+            WIRE_ID_TO_SCOPE,
+            estimate_parsed_page_expanded_bytes,
+            is_mla_scope,
+            parse_mongrelkv_page_metadata,
+            scope_has_local_layers,
+        )
+
+        self.assertEqual(SCOPE_TO_WIRE_ID["generic_mla"], 9)
+        self.assertEqual(WIRE_ID_TO_SCOPE[9], "generic_mla")
+        self.assertTrue(is_mla_scope("generic_mla"))
+        self.assertFalse(is_mla_scope("generic_global"))
+        self.assertFalse(scope_has_local_layers("generic_mla"))
+
+        # DeepSeek-V2-Lite geometry: 27 layers, 1 compressed KV head, head_dim=576 (K-only 1-plane)
+        n_tokens, n_kv_heads, head_dim = 2, 1, 576
+        layers_k = {}
+        for lid in range(27):
+            idx = np.arange(n_tokens * n_kv_heads * head_dim, dtype=np.int64)
+            arr = ((((idx * 7 + lid * 11) % 23) - 11).astype(np.float32)) * np.float32(0.0625)
+            layers_k[lid] = (arr.reshape(n_tokens, n_kv_heads, head_dim), None)
+
+        # 1. v2 canonical INT8_G32, BF16, and historical INT4_G32
+        for q, tol in (
+            (KvQuantKind.INT8_G32, 0.02),
+            (KvQuantKind.BF16, 0.02),
+            (KvQuantKind.INT4_G32, 0.25),
+        ):
+            blob = encode_mkkv_v2(
+                scope="generic_mla",
+                n_tokens=n_tokens,
+                layers_kv=layers_k,
+                layer_quants={lid: q for lid in range(27)},
+                n_kv_heads=n_kv_heads,
+            )
+            self.assertEqual(blob[6], 9)
+            with self.assertRaises(MongrelKVValidationError):
+                parse_mkkv(blob, strict_bolt_geometry=True)
+            parsed = parse_mkkv(blob, decode_tensors=True)
+            self.assertTrue(parsed.is_mla)
+            self.assertEqual(parsed.scope, "generic_mla")
+            self.assertEqual(parsed.n_kv_heads, 1)
+            self.assertEqual(parsed.layer_ids, tuple(range(27)))
+            self.assertTrue(parsed.has_decoded_tensors)
+            # 1-plane expanded byte accounting: 27 * 2 * 1 * 576 * 4
+            self.assertEqual(
+                estimate_parsed_page_expanded_bytes(parsed),
+                27 * n_tokens * n_kv_heads * head_dim * 4,
+            )
+            for lv in parsed.layers:
+                self.assertIsNotNone(lv.k)
+                self.assertIsNone(lv.v)
+                dk, dv = lv.dequantize(n_tokens, n_kv_heads)
+                self.assertIsNone(dv)
+                self.assertLess(
+                    float(np.max(np.abs(dk - layers_k[lv.layer_id][0]))), tol
+                )
+
+            meta = parse_mongrelkv_page_metadata(blob, validate_numeric=True)
+            self.assertTrue(meta.is_mla)
+            self.assertFalse(meta.has_decoded_tensors)
+            self.assertEqual(estimate_parsed_page_expanded_bytes(meta), 0)
+            self.assertEqual(len(meta.layers[0].v_data), 0)
+            self.assertEqual(len(meta.layers[0].v_scales_f16), 0)
+            dk_lazy, dv_lazy = meta.layers[0].dequantize(n_tokens, n_kv_heads)
+            self.assertIsNone(dv_lazy)
+            np.testing.assert_array_equal(dk_lazy, parsed.layers[0].k)
+            meta.validate_numeric()
+
+            # Security policy check: production allow_mla_int4=False rejects INT4_G32, allows INT8/BF16!
+            if q == KvQuantKind.INT4_G32:
+                verify_page_security(blob, parsed, allow_mla_int4=True)
+                with self.assertRaises(MongrelKVSecurityError):
+                    verify_page_security(blob, parsed, allow_mla_int4=False)
+            else:
+                verify_page_security(blob, parsed, allow_mla_int4=False)
+
+        # 2. v1 INT8_G32 roundtrip + exact 1-plane wire length + non-zero v_bytes rejection
+        blob_v1 = encode_mkkv_v1(
+            scope="generic_mla",
+            quant=KvQuantKind.INT8_G32,
+            n_tokens=n_tokens,
+            layers_kv=layers_k,
+            n_kv_heads=n_kv_heads,
+        )
+        n_el = n_tokens * n_kv_heads * head_dim
+        self.assertEqual(len(blob_v1), MKKV_HEADER_BYTES + 27 * (22 + n_el + (n_el // 32) * 2))
+        p_v1 = parse_mkkv(blob_v1, decode_tensors=True)
+        self.assertTrue(p_v1.is_mla)
+        self.assertIsNone(p_v1.layers[0].v)
+
+        bad_vlen = bytearray(blob_v1)
+        struct.pack_into("<I", bad_vlen, MKKV_HEADER_BYTES + 10, 4)
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(bad_vlen))
+
+        # 3. Encode negatives: non-None V tensor on generic_mla fails closed; strict_bolt_geometry fails closed
+        bad_layers = dict(layers_k)
+        bad_layers[0] = (layers_k[0][0], layers_k[0][0])
+        with self.assertRaises(MongrelKVValidationError):
+            encode_mkkv_v2(
+                scope="generic_mla",
+                n_tokens=n_tokens,
+                layers_kv=bad_layers,
+                layer_quants={lid: KvQuantKind.INT8_G32 for lid in range(27)},
+                n_kv_heads=n_kv_heads,
+            )
+        with self.assertRaises(MongrelKVValidationError):
+            encode_mkkv_v1(
+                scope="generic_mla",
+                quant=KvQuantKind.INT8_G32,
+                n_tokens=n_tokens,
+                layers_kv=layers_k,
+                n_kv_heads=n_kv_heads,
+                strict_bolt_geometry=True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

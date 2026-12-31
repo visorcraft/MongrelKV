@@ -218,6 +218,47 @@ void test_cpp_generic_global_scope8() {
     mk_free(blob);
 }
 
+void test_cpp_generic_mla_scope9() {
+    constexpr uint32_t n_tokens = 2u;
+    constexpr uint16_t n_kv_heads = 1u;
+    constexpr uint16_t head_dim = 576u;
+    constexpr size_t n_layers = 4u;
+    constexpr size_t n_el = static_cast<size_t>(n_tokens) * n_kv_heads * head_dim;
+
+    std::vector<float> kbuf(n_el);
+    for (size_t i = 0; i < n_el; ++i) {
+        kbuf[i] = std::sin(static_cast<float>(i) * 0.02f);
+    }
+    mk_mkkv_layer_input_t inputs[n_layers];
+    for (size_t i = 0; i < n_layers; ++i) {
+        inputs[i].layer_id = static_cast<uint16_t>(i);
+        inputs[i].head_dim = head_dim;
+        inputs[i].is_global = 1u;
+        inputs[i].quant = (i == 0) ? MK_MKKV_QUANT_BF16 : MK_MKKV_QUANT_INT8_G32;
+        inputs[i].k_f32 = kbuf.data();
+        inputs[i].v_f32 = nullptr;
+    }
+    uint8_t *blob = nullptr;
+    size_t blen = 0;
+    CPP_ASSERT(mk_mkkv_encode_v2(MK_SCOPE_GENERIC_MLA, n_tokens, n_kv_heads,
+                                 inputs, n_layers, 1, &blob, &blen) == MK_ERR_BAD_HEADER);
+    CPP_ASSERT(mk_mkkv_encode_v2(MK_SCOPE_GENERIC_MLA, n_tokens, n_kv_heads,
+                                 inputs, n_layers, 0, &blob, &blen) == MK_OK);
+    mk_mkkv_page_t parsed{};
+    CPP_ASSERT(mk_mkkv_parse(blob, blen, 1, &parsed) == MK_ERR_BAD_HEADER);
+    CPP_ASSERT(mk_mkkv_parse(blob, blen, 0, &parsed) == MK_OK);
+    CPP_ASSERT(parsed.scope == MK_SCOPE_GENERIC_MLA && parsed.n_layers == n_layers &&
+               parsed.n_kv_heads == 1u && parsed.layers[0].v_data_len == 0u);
+    std::vector<float> dk(n_el);
+    CPP_ASSERT(mk_mkkv_dequantize_layer(&parsed, 1, dk.data(), dk.data(), n_el) == MK_ERR_INVALID_ARG);
+    CPP_ASSERT(mk_mkkv_dequantize_layer(&parsed, 1, dk.data(), nullptr, n_el) == MK_OK);
+    for (size_t i = 0; i < n_el; ++i) {
+        CPP_ASSERT(std::fabs(dk[i] - kbuf[i]) < 0.02f);
+    }
+    mk_mkkv_page_free(&parsed);
+    mk_free(blob);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -234,6 +275,7 @@ int main(int argc, char **argv) {
     std::printf("Running mongrelkv.h C++17 tests...\n");
     test_cpp_mkkv_v2_and_rope_and_hmac();
     test_cpp_generic_global_scope8();
+    test_cpp_generic_mla_scope9();
     test_cpp_conformance_fixtures(conf_dir);
     std::printf("C++17 tests: %s (%d failed)\n", (g_failed == 0) ? "PASS" : "FAIL", g_failed);
     return (g_failed == 0) ? 0 : 1;

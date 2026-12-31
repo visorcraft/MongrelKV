@@ -1604,3 +1604,126 @@ fn mkkv_generic_global_scope8_gemma4_30l_60l_and_negatives() {
         assert!(decode_mkkv_with_options(&mut_s, false).is_err());
     }
 }
+
+#[test]
+fn mkkv_generic_mla_scope9_roundtrip_and_negatives() {
+    assert_eq!(MongrelKvScope::GenericMla.to_wire_id(), 9);
+    assert_eq!(
+        MongrelKvScope::from_wire_id(9).unwrap(),
+        MongrelKvScope::GenericMla
+    );
+    assert_eq!(MongrelKvScope::GenericMla.as_str(), "generic_mla");
+    assert!(MongrelKvScope::GenericMla.is_dynamic_layer_set());
+    assert!(MongrelKvScope::GenericMla.is_k_only_mla());
+    assert!(!MongrelKvScope::GenericMla.has_local_layers());
+    assert!(MongrelKvScope::from_wire_id(10).is_err());
+
+    let n_tokens = 2u32;
+    let n_kv_heads = 1u16;
+    let head_dim = 576u16;
+    let n_layers = 27u16;
+    let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (head_dim as usize);
+
+    let make_mla_layer = |lid: u16, quant: KvQuantKind, v2: bool| -> MkkvLayer {
+        let k_vals: Vec<f32> = (0..n_el)
+            .map(|i| (((i + lid as usize * 13) % 23) as f32 - 11.0) * 0.125)
+            .collect();
+        let (k_data, k_scales_f16) = quantize_mkkv_tensor(&k_vals, quant).unwrap();
+        MkkvLayer {
+            layer_id: lid,
+            head_dim,
+            is_global: true,
+            quant: if v2 { Some(quant) } else { None },
+            k_data,
+            v_data: Vec::new(),
+            k_scales_f16,
+            v_scales_f16: Vec::new(),
+        }
+    };
+
+    // 1. Canonical INT8_G32 v2 roundtrip (27L DeepSeek-V2-Lite geometry, 1-plane K-only)
+    let page_v2_i8 = MkkvPage {
+        scope: MongrelKvScope::GenericMla,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads,
+        is_mixed_v2: true,
+        layers: (0..n_layers)
+            .map(|lid| make_mla_layer(lid, KvQuantKind::Int8Group32, true))
+            .collect(),
+    };
+    assert_eq!(
+        page_v2_i8.decoded_f32_bytes().unwrap(),
+        (n_layers as usize) * n_el * 4
+    );
+    // strict_bolt_geometry=true MUST reject scope_id=9
+    assert!(encode_mkkv_v2(&page_v2_i8).is_err());
+    let wire_v2_i8 = encode_mkkv_v2_with_options(&page_v2_i8, false).unwrap();
+    assert_eq!(wire_v2_i8[6], 9);
+    assert!(decode_mkkv(&wire_v2_i8).is_err());
+    let dec_v2_i8 = decode_mkkv_with_options(&wire_v2_i8, false).unwrap();
+    assert_eq!(dec_v2_i8, page_v2_i8);
+
+    let (ks, vs) = dequantize_mkkv_page_to_f32(&dec_v2_i8).unwrap();
+    assert_eq!(ks.len(), n_layers as usize);
+    assert_eq!(vs.len(), n_layers as usize);
+    for (k, v) in ks.iter().zip(vs.iter()) {
+        assert_eq!(k.len(), n_el);
+        assert!(v.is_empty());
+    }
+    let (k_bf16, v_bf16) =
+        dequantize_mkkv_layer_to_bf16(&dec_v2_i8.layers[0], dec_v2_i8.quant, n_tokens, n_kv_heads)
+            .unwrap();
+    assert_eq!(k_bf16.len(), n_el);
+    assert!(v_bf16.is_empty());
+    let (k_f16, v_f16) =
+        dequantize_mkkv_layer_to_f16(&dec_v2_i8.layers[0], dec_v2_i8.quant, n_tokens, n_kv_heads)
+            .unwrap();
+    assert_eq!(k_f16.len(), n_el);
+    assert!(v_f16.is_empty());
+
+    // 2. BF16 and historical INT4_G32 v1 roundtrips
+    for (q, gs) in [
+        (KvQuantKind::Bf16, 0u16),
+        (KvQuantKind::Int8Group32, 32u16),
+        (KvQuantKind::Int4Group32, 32u16),
+    ] {
+        let page_v1 = MkkvPage {
+            scope: MongrelKvScope::GenericMla,
+            quant: q,
+            group_size: gs,
+            n_tokens,
+            n_kv_heads,
+            is_mixed_v2: false,
+            layers: (0..4u16).map(|lid| make_mla_layer(lid, q, false)).collect(),
+        };
+        assert!(encode_mkkv_v1(&page_v1).is_err());
+        let wire_v1 = encode_mkkv_v1_with_options(&page_v1, false).unwrap();
+        assert_eq!(wire_v1[6], 9);
+        let dec_v1 = decode_mkkv_with_options(&wire_v1, false).unwrap();
+        assert_eq!(dec_v1, page_v1);
+        let (dk, dv) =
+            dequantize_mkkv_layer_to_f32(&dec_v1.layers[0], q, n_tokens, n_kv_heads).unwrap();
+        assert_eq!(dk.len(), n_el);
+        assert!(dv.is_empty());
+    }
+
+    // 3. Fail-closed negatives: non-empty v_data / v_scales_f16 on encode, non-zero v_bytes on wire, is_global=false
+    let mut bad_v = page_v2_i8.clone();
+    bad_v.layers[0].v_data = bad_v.layers[0].k_data.clone();
+    assert!(encode_mkkv_v2_with_options(&bad_v, false).is_err());
+
+    let mut bad_vs = page_v2_i8.clone();
+    bad_vs.layers[0].v_scales_f16 = bad_vs.layers[0].k_scales_f16.clone();
+    assert!(encode_mkkv_v2_with_options(&bad_vs, false).is_err());
+
+    let mut bad_local = page_v2_i8.clone();
+    bad_local.layers[0].is_global = false;
+    assert!(encode_mkkv_v2_with_options(&bad_local, false).is_err());
+
+    // Wire corruption: set v_bytes (offset +12 in v2 desc) to non-zero
+    let mut mut_vlen = wire_v2_i8.clone();
+    mut_vlen[MKKV_HEADER_BYTES + 12..MKKV_HEADER_BYTES + 16].copy_from_slice(&4u32.to_le_bytes());
+    assert!(decode_mkkv_with_options(&mut_vlen, false).is_err());
+}

@@ -2546,6 +2546,153 @@ static void test_mkkv_generic_global_scope8(void) {
     }
 }
 
+static void test_mkkv_generic_mla_scope9(void) {
+    /* DeepSeek-V2-Lite / MLA geometry: 27 layers [0..26], 1 compressed KV head, 576 head_dim (K-only 1-plane). */
+    const uint16_t n_layers = 27u;
+    const uint32_t n_tokens = 2u;
+    const uint16_t n_kv_heads = 1u;
+    const uint16_t head_dim = 576u;
+    const size_t n_el = (size_t)n_tokens * (size_t)n_kv_heads * (size_t)head_dim;
+    const uint16_t *sl = NULL;
+    size_t sc = 123u;
+    float *ks[27];
+    float *dk = NULL;
+    uint16_t *dk_bf16 = NULL;
+    uint16_t *dk_f16 = NULL;
+    mk_mkkv_layer_input_t inputs[27];
+    uint32_t rng = 54321u;
+    size_t i, j;
+
+    MK_ASSERT_STATUS(mk_mkkv_scope_layers(MK_SCOPE_GENERIC_MLA, &sl, &sc), MK_OK);
+    MK_ASSERT(sl == NULL && sc == 0u);
+    MK_ASSERT_STATUS(mk_mkkv_scope_layers((mk_mkkv_scope_t)10, &sl, &sc), MK_ERR_BAD_HEADER);
+
+    dk = (float *)malloc(n_el * sizeof(float));
+    dk_bf16 = (uint16_t *)malloc(n_el * sizeof(uint16_t));
+    dk_f16 = (uint16_t *)malloc(n_el * sizeof(uint16_t));
+    MK_ASSERT(dk != NULL && dk_bf16 != NULL && dk_f16 != NULL);
+
+    for (i = 0u; i < n_layers; ++i) {
+        ks[i] = (float *)malloc(n_el * sizeof(float));
+        MK_ASSERT(ks[i] != NULL);
+        for (j = 0u; j < n_el; ++j) {
+            ks[i][j] = mk_det_val(&rng, 1.5f);
+        }
+        inputs[i].layer_id = (uint16_t)i;
+        inputs[i].head_dim = head_dim;
+        inputs[i].is_global = 1u;
+        inputs[i].quant = MK_MKKV_QUANT_INT8_G32;
+        inputs[i].k_f32 = ks[i];
+        inputs[i].v_f32 = NULL; /* K-only MLA MUST have v_f32 == NULL */
+    }
+
+    /* 1. v2 canonical INT8_G32, BF16, and historical INT4_G32 roundtrip + direct BF16/F16 dequant */
+    {
+        const mk_mkkv_quant_t quants[3] = {
+            MK_MKKV_QUANT_INT8_G32, MK_MKKV_QUANT_BF16, MK_MKKV_QUANT_INT4_G32
+        };
+        const float tols[3] = { 0.025f, 0.02f, 0.30f };
+        size_t qi;
+        for (qi = 0u; qi < 3u; ++qi) {
+            uint8_t *blob = NULL;
+            size_t blen = 0u;
+            mk_mkkv_page_t parsed;
+            for (i = 0u; i < n_layers; ++i) {
+                inputs[i].quant = quants[qi];
+            }
+            /* strict_bolt_geometry=1 MUST reject scope_id=9 */
+            MK_ASSERT_STATUS(
+                mk_mkkv_encode_v2(MK_SCOPE_GENERIC_MLA, n_tokens, n_kv_heads,
+                                  inputs, n_layers, 1, &blob, &blen),
+                MK_ERR_BAD_HEADER);
+            MK_ASSERT_STATUS(
+                mk_mkkv_encode_v2(MK_SCOPE_GENERIC_MLA, n_tokens, n_kv_heads,
+                                  inputs, n_layers, 0, &blob, &blen),
+                MK_OK);
+            MK_ASSERT(blob[6] == (uint8_t)MK_SCOPE_GENERIC_MLA);
+            MK_ASSERT_STATUS(mk_mkkv_parse(blob, blen, 1, &parsed), MK_ERR_BAD_HEADER);
+            MK_ASSERT_STATUS(mk_mkkv_parse(blob, blen, 0, &parsed), MK_OK);
+            MK_ASSERT(parsed.version == MK_MKKV_VERSION_V2);
+            MK_ASSERT(parsed.scope == MK_SCOPE_GENERIC_MLA);
+            MK_ASSERT(parsed.n_layers == n_layers && parsed.n_kv_heads == 1u && parsed.n_tokens == n_tokens);
+            for (i = 0u; i < n_layers; ++i) {
+                MK_ASSERT(parsed.layers[i].layer_id == (uint16_t)i);
+                MK_ASSERT(parsed.layers[i].head_dim == head_dim);
+                MK_ASSERT(parsed.layers[i].is_global == 1u);
+                MK_ASSERT(parsed.layers[i].quant == quants[qi]);
+                MK_ASSERT(parsed.layers[i].v_data_len == 0u && parsed.layers[i].v_scales_len == 0u);
+                MK_ASSERT(parsed.layers[i].v_data == NULL && parsed.layers[i].v_scales_f16 == NULL);
+            }
+            /* Passing non-NULL out_v MUST fail closed for MLA */
+            MK_ASSERT_STATUS(mk_mkkv_dequantize_layer(&parsed, 0u, dk, dk, n_el), MK_ERR_INVALID_ARG);
+            MK_ASSERT_STATUS(mk_mkkv_dequantize_layer_to_bf16(&parsed, 0u, dk_bf16, dk_bf16, n_el), MK_ERR_INVALID_ARG);
+            MK_ASSERT_STATUS(mk_mkkv_dequantize_layer_to_f16(&parsed, 0u, dk_f16, dk_f16, n_el), MK_ERR_INVALID_ARG);
+
+            /* Passing NULL out_v succeeds and matches input within quant tolerance */
+            for (i = 0u; i < n_layers; ++i) {
+                MK_ASSERT_STATUS(mk_mkkv_dequantize_layer(&parsed, i, dk, NULL, n_el), MK_OK);
+                for (j = 0u; j < n_el; ++j) {
+                    MK_ASSERT(fabsf(dk[j] - ks[i][j]) <= tols[qi]);
+                }
+            }
+            MK_ASSERT_STATUS(mk_mkkv_dequantize_layer_to_bf16(&parsed, 0u, dk_bf16, NULL, n_el), MK_OK);
+            MK_ASSERT_STATUS(mk_mkkv_dequantize_layer_to_f16(&parsed, 0u, dk_f16, NULL, n_el), MK_OK);
+            mk_mkkv_page_free(&parsed);
+            mk_free(blob);
+        }
+    }
+
+    /* 2. v1 INT8_G32 roundtrip + exact 1-plane byte length + non-zero v_bytes wire corruption rejection */
+    {
+        uint8_t *blob = NULL;
+        size_t blen = 0u;
+        mk_mkkv_page_t parsed;
+        const size_t exp_v1_len = MK_MKKV_HEADER_BYTES +
+            (size_t)n_layers * (MK_MKKV_V1_LAYER_DESC_BYTES + n_el + (n_el / 32u) * 2u);
+        for (i = 0u; i < n_layers; ++i) {
+            inputs[i].quant = MK_MKKV_QUANT_INT8_G32;
+        }
+        MK_ASSERT_STATUS(
+            mk_mkkv_encode_v1(MK_SCOPE_GENERIC_MLA, MK_MKKV_QUANT_INT8_G32,
+                              n_tokens, n_kv_heads, inputs, n_layers, 0, &blob, &blen),
+            MK_OK);
+        MK_ASSERT(blen == exp_v1_len);
+        MK_ASSERT_STATUS(mk_mkkv_parse(blob, blen, 0, &parsed), MK_OK);
+        MK_ASSERT(parsed.version == MK_MKKV_VERSION_V1 && parsed.scope == MK_SCOPE_GENERIC_MLA);
+        MK_ASSERT(parsed.layers[0].v_data_len == 0u && parsed.layers[0].v_scales_len == 0u);
+        MK_ASSERT_STATUS(mk_mkkv_dequantize_layer(&parsed, 26u, dk, NULL, n_el), MK_OK);
+        mk_mkkv_page_free(&parsed);
+
+        /* Corrupt layer[0].v_bytes to non-zero -> MUST fail closed */
+        blob[MK_MKKV_HEADER_BYTES + 10u] = 1u;
+        MK_ASSERT_STATUS(mk_mkkv_parse(blob, blen, 0, &parsed), MK_ERR_BAD_HEADER);
+        mk_free(blob);
+    }
+
+    /* 3. Encode negative: non-NULL v_f32 on MK_SCOPE_GENERIC_MLA MUST fail closed */
+    {
+        uint8_t *bad_b = NULL;
+        size_t bad_l = 0u;
+        inputs[0].v_f32 = ks[0];
+        MK_ASSERT_STATUS(
+            mk_mkkv_encode_v2(MK_SCOPE_GENERIC_MLA, n_tokens, n_kv_heads,
+                              inputs, n_layers, 0, &bad_b, &bad_l),
+            MK_ERR_BAD_HEADER);
+        MK_ASSERT_STATUS(
+            mk_mkkv_encode_v1(MK_SCOPE_GENERIC_MLA, MK_MKKV_QUANT_INT8_G32,
+                              n_tokens, n_kv_heads, inputs, n_layers, 0, &bad_b, &bad_l),
+            MK_ERR_BAD_HEADER);
+        inputs[0].v_f32 = NULL;
+    }
+
+    for (i = 0u; i < n_layers; ++i) {
+        free(ks[i]);
+    }
+    free(dk);
+    free(dk_bf16);
+    free(dk_f16);
+}
+
 int main(int argc, char **argv) {
     const char *env_dir = getenv("MONGRELKV_CONFORMANCE_DIR");
     int i;
@@ -2571,6 +2718,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_official_conformance_suite);
     RUN_TEST(test_hw_hash_slicing_crc32_and_direct_bf16_f16_dequant);
     RUN_TEST(test_mkkv_generic_global_scope8);
+    RUN_TEST(test_mkkv_generic_mla_scope9);
 
     printf("C11 tests: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;
