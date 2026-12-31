@@ -1550,6 +1550,227 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
         with self.assertRaises(MongrelKVValidationError):
             bf16_bytes_to_f32(memoryview(b"\x80\x7f"), (1,))
 
+    def test_mkkv_generic_global_scope8_gemma4_30l_60l_and_negatives(self):
+        from mongrelkv import (
+            MKKV_MAX_GENERIC_LAYERS,
+            MKKV_V1_LAYER_DESC_BYTES,
+            MKKV_V2_LAYER_DESC_BYTES,
+            SCOPE_TO_WIRE_ID,
+            WIRE_ID_TO_SCOPE,
+            scope_has_local_layers,
+        )
+
+        self.assertEqual(SCOPE_TO_WIRE_ID["generic_global"], 8)
+        self.assertEqual(WIRE_ID_TO_SCOPE[8], "generic_global")
+        self.assertEqual(MKKV_MAX_GENERIC_LAYERS, 64)
+        self.assertFalse(scope_has_local_layers("generic_global"))
+
+        rng = np.random.default_rng(2026)
+
+        # 1. Gemma 4 30L (gemma-4-26B-A4B): global [5,11,17,23,29], 2 KV heads, 512 dim
+        lids30 = (5, 11, 17, 23, 29)
+        kv30 = {
+            lid: (
+                rng.normal(0.0, 0.5, size=(2, 2, 512)).astype(np.float32),
+                rng.normal(0.0, 0.5, size=(2, 2, 512)).astype(np.float32),
+            )
+            for lid in lids30
+        }
+        q30 = {
+            5: KvQuantKind.INT4_G32,
+            11: KvQuantKind.INT4_G32,
+            17: KvQuantKind.INT4_G32,
+            23: KvQuantKind.INT4_G32,
+            29: KvQuantKind.INT8_G32,
+        }
+        blob30_v1 = encode_mkkv_v1(
+            scope="generic_global",
+            quant=KvQuantKind.BF16,
+            n_tokens=2,
+            layers_kv=kv30,
+            n_kv_heads=2,
+        )
+        self.assertEqual(blob30_v1[6], 8)
+        p30_v1 = parse_mkkv(blob30_v1)
+        self.assertEqual(p30_v1.scope, "generic_global")
+        self.assertEqual(p30_v1.layer_ids, lids30)
+        self.assertFalse(p30_v1.has_local_layers)
+        self.assertTrue(all(lv.is_global and lv.head_dim == 512 for lv in p30_v1.layers))
+
+        blob30_v2 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=2,
+            layers_kv=kv30,
+            layer_quants=q30,
+            n_kv_heads=2,
+        )
+        self.assertEqual(blob30_v2[6], 8)
+        p30_v2 = parse_mkkv(blob30_v2)
+        self.assertTrue(p30_v2.is_mixed_v2)
+        self.assertEqual(p30_v2.scope, "generic_global")
+        self.assertEqual(p30_v2.layer_ids, lids30)
+        self.assertFalse(p30_v2.has_local_layers)
+        self.assertEqual({lv.layer_id: lv.quant for lv in p30_v2.layers}, q30)
+
+        # 2. Gemma 4 60L (gemma-4-31B): global [5,11,17,23,29,35,41,47,53,59], 4 KV heads, 512 dim
+        lids60 = (5, 11, 17, 23, 29, 35, 41, 47, 53, 59)
+        kv60 = {
+            lid: (
+                rng.normal(0.0, 0.4, size=(2, 4, 512)).astype(np.float32),
+                rng.normal(0.0, 0.4, size=(2, 4, 512)).astype(np.float32),
+            )
+            for lid in lids60
+        }
+        q60 = {
+            lid: (KvQuantKind.INT8_G32 if lid == 59 else KvQuantKind.INT4_G32)
+            for lid in lids60
+        }
+        blob60_v2 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=2,
+            layers_kv=kv60,
+            layer_quants=q60,
+            n_kv_heads=4,
+        )
+        p60_v2 = parse_mkkv(blob60_v2)
+        self.assertEqual(p60_v2.scope, "generic_global")
+        self.assertEqual(p60_v2.layer_ids, lids60)
+        self.assertEqual(p60_v2.n_kv_heads, 4)
+        self.assertFalse(p60_v2.has_local_layers)
+
+        # 3. Gemma 4 E2B ([4,9,14]) & pure-GQA (64 layers [0..63]) positive boundary
+        kv_e2b = {
+            lid: (
+                np.zeros((1, 1, 64), dtype=np.float32),
+                np.zeros((1, 1, 64), dtype=np.float32),
+            )
+            for lid in (4, 9, 14)
+        }
+        p_e2b = parse_mkkv(
+            encode_mkkv_v1(
+                scope="generic_global",
+                quant=KvQuantKind.INT8_G32,
+                n_tokens=1,
+                layers_kv=kv_e2b,
+                n_kv_heads=1,
+            )
+        )
+        self.assertEqual(p_e2b.layer_ids, (4, 9, 14))
+        self.assertFalse(p_e2b.has_local_layers)
+
+        kv64 = {
+            lid: (
+                np.zeros((1, 1, 32), dtype=np.float32),
+                np.zeros((1, 1, 32), dtype=np.float32),
+            )
+            for lid in range(64)
+        }
+        p64 = parse_mkkv(
+            encode_mkkv_v1(
+                scope="generic_global",
+                quant=KvQuantKind.INT4_G32,
+                n_tokens=1,
+                layers_kv=kv64,
+                n_kv_heads=1,
+            )
+        )
+        self.assertEqual(len(p64.layers), 64)
+
+        # 4. strict_bolt_geometry=True MUST reject scope_id=8 on encode and parse
+        with self.assertRaises(MongrelKVValidationError):
+            encode_mkkv_v1(
+                scope="generic_global",
+                quant=KvQuantKind.BF16,
+                n_tokens=2,
+                layers_kv=kv30,
+                n_kv_heads=2,
+                strict_bolt_geometry=True,
+            )
+        with self.assertRaises(MongrelKVValidationError):
+            encode_mkkv_v2(
+                scope="generic_global",
+                n_tokens=2,
+                layers_kv=kv30,
+                layer_quants=q30,
+                n_kv_heads=2,
+                strict_bolt_geometry=True,
+            )
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(blob30_v1, strict_bolt_geometry=True)
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(blob30_v2, strict_bolt_geometry=True)
+
+        # 5. Negatives: n_layers=0, n_layers=65, unsorted layers, duplicate layers, v1 is_global=0, unknown scope 99/255
+        with self.assertRaises(MongrelKVValidationError):
+            encode_mkkv_v1(
+                scope="generic_global",
+                quant=KvQuantKind.BF16,
+                n_tokens=1,
+                layers_kv={},
+                n_kv_heads=1,
+            )
+        kv65 = dict(kv64)
+        kv65[64] = (
+            np.zeros((1, 1, 32), dtype=np.float32),
+            np.zeros((1, 1, 32), dtype=np.float32),
+        )
+        with self.assertRaises(MongrelKVValidationError):
+            encode_mkkv_v1(
+                scope="generic_global",
+                quant=KvQuantKind.INT4_G32,
+                n_tokens=1,
+                layers_kv=kv65,
+                n_kv_heads=1,
+            )
+
+        # Wire mutation negatives on v1 (is_global=0, is_global=2, duplicate, unsorted)
+        mut_v1 = bytearray(blob30_v1)
+        mut_v1[MKKV_HEADER_BYTES + 4] = 0
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(mut_v1))
+        mut_v1[MKKV_HEADER_BYTES + 4] = 2
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(mut_v1))
+
+        # Layer[1] offset in v1 BF16: header(20) + desc(22) + 2*(2*2*512*2) = 20 + 22 + 8192 = 8234
+        l1_v1_off = MKKV_HEADER_BYTES + MKKV_V1_LAYER_DESC_BYTES + 2 * (2 * 2 * 512 * 2)
+        mut_dup_v1 = bytearray(blob30_v1)
+        struct.pack_into("<H", mut_dup_v1, l1_v1_off, 5)
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(mut_dup_v1))
+        mut_unsorted_v1 = bytearray(blob30_v1)
+        struct.pack_into("<H", mut_unsorted_v1, l1_v1_off, 3)
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(mut_unsorted_v1))
+
+        # Wire mutation negatives on v2 (duplicate, unsorted, n_layers=0, n_layers=65, unknown scope 99/255)
+        l1_v2_off = (
+            MKKV_HEADER_BYTES
+            + MKKV_V2_LAYER_DESC_BYTES
+            + 2 * (2 * 2 * 512 // 2)
+            + 2 * ((2 * 2 * 512 // 32) * 2)
+        )
+        mut_dup_v2 = bytearray(blob30_v2)
+        struct.pack_into("<H", mut_dup_v2, l1_v2_off, 5)
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(mut_dup_v2))
+        mut_unsorted_v2 = bytearray(blob30_v2)
+        struct.pack_into("<H", mut_unsorted_v2, l1_v2_off, 2)
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(mut_unsorted_v2))
+
+        for bad_n in (0, 65):
+            mut_n = bytearray(blob30_v2)
+            struct.pack_into("<H", mut_n, 16, bad_n)
+            with self.assertRaises(MongrelKVValidationError):
+                parse_mkkv(bytes(mut_n))
+
+        for bad_scope in (99, 255):
+            mut_s = bytearray(blob30_v2)
+            mut_s[6] = bad_scope
+            with self.assertRaises(MongrelKVValidationError):
+                parse_mkkv(bytes(mut_s))
+
 
 if __name__ == "__main__":
     unittest.main()

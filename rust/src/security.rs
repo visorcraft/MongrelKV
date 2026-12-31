@@ -14,7 +14,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     hybrid::{HybridEnvelope, HYBRID_FINGERPRINT_BYTES},
-    mkkv::{KvQuantKind, MkkvPage, MongrelKvScope},
+    mkkv::{KvQuantKind, MkkvPage, MongrelKvScope, MKKV_MAX_GENERIC_LAYERS},
     Error, Result,
 };
 
@@ -484,6 +484,19 @@ impl MemoryPageManifest {
 
     /// Validate that `layer_set` matches `scope`.
     pub fn validate_mkkv_scope(&self, scope: MongrelKvScope) -> Result<()> {
+        if scope.is_dynamic_layer_set() {
+            if self.layer_set.is_empty()
+                || self.layer_set.len() > MKKV_MAX_GENERIC_LAYERS
+                || !self.layer_set.windows(2).all(|w| w[1] > w[0])
+            {
+                return Err(Error::Validation(format!(
+                    "manifest layer_set {:?} is invalid for scope {} (expected 1..={MKKV_MAX_GENERIC_LAYERS} strictly ascending layer IDs)",
+                    self.layer_set,
+                    scope.as_str()
+                )));
+            }
+            return Ok(());
+        }
         let expected = scope.layer_ids();
         if self.layer_set.as_slice() != expected {
             return Err(Error::Validation(format!(
@@ -710,6 +723,13 @@ pub fn verify_page_security(
         if let Some(page) = mkkv_page {
             if !m.layer_set.is_empty() {
                 m.validate_mkkv_scope(page.scope)?;
+                let page_lids: Vec<u16> = page.layers.iter().map(|l| l.layer_id).collect();
+                if m.layer_set != page_lids {
+                    return Err(Error::Security(format!(
+                        "manifest layer_set {:?} does not match binary payload layers {page_lids:?}",
+                        m.layer_set
+                    )));
+                }
             }
             let quant_matches = m.quantization.is_empty()
                 || m.quantization == page.effective_quant_str()

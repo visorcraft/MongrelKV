@@ -185,6 +185,39 @@ void test_cpp_conformance_fixtures(const char *conf_dir) {
     mk_free(raw);
 }
 
+void test_cpp_generic_global_scope8() {
+    const uint16_t lids60[10] = {5u, 11u, 17u, 23u, 29u, 35u, 41u, 47u, 53u, 59u};
+    constexpr uint32_t n_tokens = 2u;
+    constexpr uint16_t n_kv_heads = 4u;
+    constexpr uint16_t head_dim = 512u;
+    constexpr size_t n_el = static_cast<size_t>(n_tokens) * n_kv_heads * head_dim;
+
+    std::vector<float> kbuf(n_el, 0.25f);
+    std::vector<float> vbuf(n_el, -0.125f);
+    mk_mkkv_layer_input_t inputs[10];
+    for (size_t i = 0; i < 10; ++i) {
+        inputs[i].layer_id = lids60[i];
+        inputs[i].head_dim = head_dim;
+        inputs[i].is_global = 1u;
+        inputs[i].quant = (i == 9) ? MK_MKKV_QUANT_INT8_G32 : MK_MKKV_QUANT_INT4_G32;
+        inputs[i].k_f32 = kbuf.data();
+        inputs[i].v_f32 = vbuf.data();
+    }
+    uint8_t *blob = nullptr;
+    size_t blen = 0;
+    CPP_ASSERT(mk_mkkv_encode_v2(MK_SCOPE_GENERIC_GLOBAL, n_tokens, n_kv_heads,
+                                 inputs, 10, 1, &blob, &blen) == MK_ERR_BAD_HEADER);
+    CPP_ASSERT(mk_mkkv_encode_v2(MK_SCOPE_GENERIC_GLOBAL, n_tokens, n_kv_heads,
+                                 inputs, 10, 0, &blob, &blen) == MK_OK);
+    mk_mkkv_page_t parsed{};
+    CPP_ASSERT(mk_mkkv_parse(blob, blen, 1, &parsed) == MK_ERR_BAD_HEADER);
+    CPP_ASSERT(mk_mkkv_parse(blob, blen, 0, &parsed) == MK_OK);
+    CPP_ASSERT(parsed.scope == MK_SCOPE_GENERIC_GLOBAL && parsed.n_layers == 10 &&
+               parsed.n_kv_heads == 4 && parsed.layers[9].layer_id == 59u);
+    mk_mkkv_page_free(&parsed);
+    mk_free(blob);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -200,6 +233,7 @@ int main(int argc, char **argv) {
     }
     std::printf("Running mongrelkv.h C++17 tests...\n");
     test_cpp_mkkv_v2_and_rope_and_hmac();
+    test_cpp_generic_global_scope8();
     test_cpp_conformance_fixtures(conf_dir);
     std::printf("C++17 tests: %s (%d failed)\n", (g_failed == 0) ? "PASS" : "FAIL", g_failed);
     return (g_failed == 0) ? 0 : 1;

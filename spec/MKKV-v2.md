@@ -24,12 +24,12 @@ All readers **MUST** validate every header field, descriptor, length, numeric sc
 |---:|---:|---|---|---|
 | `0` | 4 | `[u8; 4]` | `magic` | MUST equal ASCII `"MKKV"` (`4D 4B 4B 56`). |
 | `4` | 2 | `u16` | `version` | MUST be `1` (MongrelKV v1) or `2` (MongrelKV v2). |
-| `6` | 1 | `u8` | `scope_id` | Canonical layer scope ID in `0..=7` (Section 3). |
+| `6` | 1 | `u8` | `scope_id` | Canonical layer scope ID in `0..=8` (Section 3). |
 | `7` | 1 | `u8` | `quant_id` | v1: `0=bf16`, `1=int8_g32`, `2=int4_g32`. v2: MUST be `0xFF` (`MKKV_QUANT_MIXED_V2`). |
 | `8` | 2 | `u16` | `group_size` | v1: `0` for `bf16`, `32` for `int8_g32`/`int4_g32`. v2: MUST be `0`. |
 | `10` | 2 | `u16` | `n_kv_heads` | MUST be `>= 1` (`2` under strict Bolt E4B geometry). |
 | `12` | 4 | `u32` | `n_tokens` | MUST be `>= 1`. |
-| `16` | 2 | `u16` | `n_layers` | MUST equal `len(scope.layer_ids())`. |
+| `16` | 2 | `u16` | `n_layers` | For legacy Bolt scopes `0..=7`: MUST equal `len(scope.layer_ids())`. For `scope_id = 8` (`generic_global`): MUST be in `1..=64`. |
 | `18` | 2 | `u16` | `flags` | Reserved; MUST be `0x0000`. Non-zero fails closed. |
 
 ---
@@ -48,14 +48,20 @@ Layer IDs in the file MUST appear in strictly ascending order matching the scope
 | `5` | `fa_plus_22` | `5, 11, 17, 22, 23` | Global layers + local layer 22 |
 | `6` | `fa_plus_top17` | `5, 11, 17, 18, 19, 20, 21, 22, 23` | Global layers + upper local layers |
 | `7` | `top_11_23` | `11..=23` (13 layers) | Mid-to-top owning layers |
+| `8` | `generic_global` | Dynamic `1..=64` strictly ascending `u16` layer IDs (`layer_id[i] > layer_id[i-1]`) | Arbitrary global full-attention layer set (Gemma 4 30L `[5,11,17,23,29]`, Gemma 4 60L `[5,11,17,23,29,35,41,47,53,59]`, Gemma 4 E2B `[4,9,14]`, pure-GQA models). Every layer is unconditionally global (`is_global = true`, `has_local_layers = false`, RoPE rebasing allowed). |
 
-Canonical global vs local layer classification (enforced in **BOTH** strict and relaxed geometry modes so `has_local_layers` cannot be spoofed):
-- Global full-attention layers: `{5, 11, 17, 23, 29, 35, 41}`.
-- Local SWA layers: all other indices.
+Canonical global vs local layer classification:
+- **Legacy Bolt E4B scopes (`scope_id` in `0..=7`):** Enforced in **BOTH** strict and relaxed geometry modes so `has_local_layers` cannot be spoofed:
+  - Global full-attention layers: `{5, 11, 17, 23, 29, 35, 41}`.
+  - Local SWA layers: all other indices.
+- **Generic global scope (`scope_id = 8`, `generic_global`):**
+  - Header `n_layers` MUST be in `1..=64` (`0` or `> 64` MUST fail closed).
+  - Layer IDs MUST be strictly ascending (`layer_id[i] > layer_id[i-1]` for all `i >= 1`); duplicate or unsorted layer IDs MUST fail closed.
+  - Every layer in `scope_id = 8` is unconditionally a global full-attention layer (`is_global = true`, `has_local_layers = false`, RoPE position rebasing allowed).
 
 Geometry profiles:
-- **Strict Bolt E4B geometry (`strict_bolt_geometry = true`):** `n_kv_heads == 2`, global `head_dim == 512`, local `head_dim == 256` (sliding window `512`).
-- **Generic / relaxed geometry (`strict_bolt_geometry = false`):** `1 <= n_kv_heads <= 65535`, `1 <= head_dim <= 65535` (for `bf16`, any positive `head_dim` including odd widths is permitted; `int8_g32` and `int4_g32` require `head_dim % 32 == 0`). `is_global` MUST still equal `is_global_layer(layer_id)`.
+- **Strict Bolt E4B geometry (`strict_bolt_geometry = true`):** Exclusively for 24-owning-layer Bolt E4B scopes `0..=7`: `n_kv_heads == 2`, global `head_dim == 512`, local `head_dim == 256` (sliding window `512`). **MUST reject `scope_id = 8` (`generic_global`).**
+- **Generic / relaxed geometry (`strict_bolt_geometry = false`):** Supports scopes `0..=8`, `1 <= n_kv_heads <= 65535`, `1 <= head_dim <= 65535` (for `bf16`, any positive `head_dim` including odd widths is permitted; `int8_g32` and `int4_g32` require `head_dim % 32 == 0`). For legacy scopes `0..=7`, `is_global` MUST still equal `is_global_layer(layer_id)`; for `scope_id = 8`, `is_global` MUST be `true` (`1` in v1 descriptors).
 
 ---
 
@@ -67,9 +73,9 @@ Immediately following the 20-byte file header, `n_layers` layer records appear s
 
 | Offset | Size | Type | Field | Normative Requirement |
 |---:|---:|---|---|---|
-| `0` | 2 | `u16` | `layer_id` | MUST equal `scope.layer_ids()[i]`. |
+| `0` | 2 | `u16` | `layer_id` | For `scope_id` in `0..=7`: MUST equal `scope.layer_ids()[i]`. For `scope_id = 8`: strictly ascending (`layer_id[i] > layer_id[i-1]`); duplicates or unsorted IDs fail closed. |
 | `2` | 2 | `u16` | `head_dim` | MUST be `>= 1` (`512` global / `256` local under strict Bolt geometry). |
-| `4` | 1 | `u8` | `is_global` | MUST be `0` or `1` and MUST equal `is_global_layer(layer_id)` (values `> 1` or mismatches fail closed in both strict and relaxed modes). |
+| `4` | 1 | `u8` | `is_global` | For `scope_id` in `0..=7`: MUST be `0` or `1` and MUST equal `is_global_layer(layer_id)`. For `scope_id = 8` (`generic_global`): MUST equal `1` (`0` or `> 1` fails closed). |
 | `5` | 1 | `u8` | `reserved` | MUST be `0x00`. |
 | `6` | 4 | `u32` | `k_data_len` | Byte length of `k_data`. |
 | `10` | 4 | `u32` | `v_data_len` | Byte length of `v_data` (MUST equal `k_data_len`). |
@@ -80,7 +86,7 @@ Immediately following the 20-byte file header, `n_layers` layer records appear s
 
 | Offset | Size | Type | Field | Normative Requirement |
 |---:|---:|---|---|---|
-| `0` | 2 | `u16` | `layer_id` | MUST equal `scope.layer_ids()[i]`. |
+| `0` | 2 | `u16` | `layer_id` | For `scope_id` in `0..=7`: MUST equal `scope.layer_ids()[i]`. For `scope_id = 8`: strictly ascending (`layer_id[i] > layer_id[i-1]`, unconditionally `is_global = true`); duplicates or unsorted IDs fail closed. |
 | `2` | 2 | `u16` | `head_dim` | MUST be `>= 1`. |
 | `4` | 1 | `u8` | `layer_quant_id` | **`1=bf16`, `2=int8_g32`, `3=int4_g32`**. **`0` MUST fail closed.** |
 | `5` | 1 | `u8` | `layer_group_size` | MUST be `0` for `bf16`, `32` for `int8_g32`/`int4_g32`. |
@@ -174,9 +180,10 @@ When a MongrelKV page captured at origin `P_orig` (`manifest.captured_token_orig
 
 ---
 
-## 7. Sparse Global-Only SWA Semantics
+## 7. Sparse Global-Only SWA Semantics & Global-Layer Coverage
 
-When a sparse MongrelKV page (e.g., `fa_5_11_17_23`) populates only global full-attention layers and omits SWA layers:
+When a sparse MongrelKV page (e.g., `fa_5_11_17_23` or `generic_global`) populates only global full-attention layers and omits SWA layers:
+- **Mandatory 100% KV-Owning Global-Layer Coverage:** Engines injecting an MKKV page **MUST** fail closed if any KV-owning global full-attention layer of the loaded model is uncovered by the page. Engines **MUST NEVER** silently zero, skip, or leave unpopulated upper global full-attention layers (for example, layer `29` on Gemma 4 26B-A4B 30L or layers `29..59` on Gemma 4 31B 60L when presented with a 4-layer Bolt E4B `fa_5_11_17_23` page).
 - Inference engines **MUST NOT** leave recycled prior-tenant data, stale reused SWA cache contents, or uninitialized NaN in SWA blocks read by continuation tokens. Untouched SWA slots in caller-supplied caches MUST be verified empty (`offset == 0`) or explicitly proven to hold only the authorized `[0, pos_offset)` prefix for the current tenant/request; unverifiable reused caches MUST fail closed.
 - Inference engines **MUST NOT** dilute SWA attention denominators with phantom zero-key slots for the unpopulated `[pos_offset, pos_offset + n_tokens)` span (either compact/skip the unpopulated prefix span in SWA layers or reject via explicit policy).
 

@@ -7,8 +7,8 @@ use mongrelkv::{
     dequantize_mkkv_layer_to_bf16, dequantize_mkkv_layer_to_f16, dequantize_mkkv_layer_to_f32,
     dequantize_mkkv_page_to_f32, dequantize_mkkv_tensor_to_bf16, dequantize_mkkv_tensor_to_f16,
     dequantize_mkkv_tensor_to_f32, encode_mkkv_v1, encode_mkkv_v1_with_options, encode_mkkv_v2,
-    escape_standard_cache_salt, f16_to_f32, f32_to_bf16, f32_to_f16, hmac_sha256_hex,
-    parse_manifest_json, quantize_f32_to_q8_0_bytes, quantize_mkkv_tensor,
+    encode_mkkv_v2_with_options, escape_standard_cache_salt, f16_to_f32, f32_to_bf16, f32_to_f16,
+    hmac_sha256_hex, parse_manifest_json, quantize_f32_to_q8_0_bytes, quantize_mkkv_tensor,
     read_base_fingerprint_file, read_bounded_regular_file, read_confined_file,
     rebase_rope_keys_f32, rebase_rope_keys_f32_in_place, resolve_confined_path, sha256_bytes,
     sha256_hex, try_compute_prefix_cache_isolation_salt, verify_page_security, CascadeAttnLayer,
@@ -18,7 +18,8 @@ use mongrelkv::{
     Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage,
     RopeStyle, BOLT_GLOBAL_HEAD_DIM, BOLT_KV_HEADS, MAX_ROPE_DELTA_POS, MHSP_INDEXER_RING_ENTRIES,
     MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN,
-    MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
+    MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV, MKKV_HEADER_BYTES, MKKV_MAX_GENERIC_LAYERS,
+    MKKV_V1_LAYER_DESC_BYTES, MKKV_V2_LAYER_DESC_BYTES,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1380,4 +1381,226 @@ fn rope_in_place_delta0_fast_path_and_direct_bf16_f16_dequant_parity() {
     let nan_bf16 = 0x7FC0u16.to_le_bytes();
     assert!(dequantize_mkkv_tensor_to_bf16(&nan_bf16, &[], KvQuantKind::Bf16, 1).is_err());
     assert!(dequantize_mkkv_tensor_to_f16(&nan_bf16, &[], KvQuantKind::Bf16, 1).is_err());
+}
+
+#[test]
+fn mkkv_generic_global_scope8_gemma4_30l_60l_and_negatives() {
+    assert_eq!(MongrelKvScope::GenericGlobal.to_wire_id(), 8);
+    assert_eq!(
+        MongrelKvScope::from_wire_id(8).unwrap(),
+        MongrelKvScope::GenericGlobal
+    );
+    assert_eq!(MongrelKvScope::GenericGlobal.as_str(), "generic_global");
+    assert!(!MongrelKvScope::GenericGlobal.has_local_layers());
+    assert!(MongrelKvScope::GenericGlobal.is_dynamic_layer_set());
+    assert_eq!(MKKV_MAX_GENERIC_LAYERS, 64);
+    assert!(MongrelKvScope::from_wire_id(99).is_err());
+    assert!(MongrelKvScope::from_wire_id(255).is_err());
+
+    let make_layer = |lid: u16,
+                      n_tokens: u32,
+                      n_kv_heads: u16,
+                      head_dim: u16,
+                      is_global: bool,
+                      quant: KvQuantKind,
+                      v2: bool|
+     -> MkkvLayer {
+        let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (head_dim as usize);
+        let k_vals: Vec<f32> = (0..n_el)
+            .map(|i| (((i + lid as usize * 7) % 19) as f32 - 9.0) * 0.125)
+            .collect();
+        let v_vals: Vec<f32> = (0..n_el)
+            .map(|i| (((i + lid as usize * 11) % 17) as f32 - 8.0) * 0.0625)
+            .collect();
+        let (k_data, k_scales_f16) = quantize_mkkv_tensor(&k_vals, quant).unwrap();
+        let (v_data, v_scales_f16) = quantize_mkkv_tensor(&v_vals, quant).unwrap();
+        MkkvLayer {
+            layer_id: lid,
+            head_dim,
+            is_global,
+            quant: if v2 { Some(quant) } else { None },
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        }
+    };
+
+    // 1. Gemma 4 30L (gemma-4-26B-A4B): [5,11,17,23,29], 2 KV heads, 512 dim (v1 + v2)
+    let lids30 = [5u16, 11, 17, 23, 29];
+    let page30_v1 = MkkvPage {
+        scope: MongrelKvScope::GenericGlobal,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens: 2,
+        n_kv_heads: 2,
+        is_mixed_v2: false,
+        layers: lids30
+            .iter()
+            .map(|&lid| make_layer(lid, 2, 2, 512, true, KvQuantKind::Bf16, false))
+            .collect(),
+    };
+    assert!(!page30_v1.has_local_layers());
+    // strict_bolt_geometry=true MUST reject scope_id=8
+    assert!(encode_mkkv_v1(&page30_v1).is_err());
+    let wire30_v1 = encode_mkkv_v1_with_options(&page30_v1, false).unwrap();
+    assert_eq!(wire30_v1[6], 8);
+    assert!(decode_mkkv(&wire30_v1).is_err());
+    let dec30_v1 = decode_mkkv_with_options(&wire30_v1, false).unwrap();
+    assert_eq!(dec30_v1, page30_v1);
+    assert!(!dec30_v1.has_local_layers());
+
+    let page30_v2 = MkkvPage {
+        scope: MongrelKvScope::GenericGlobal,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens: 2,
+        n_kv_heads: 2,
+        is_mixed_v2: true,
+        layers: lids30
+            .iter()
+            .map(|&lid| {
+                let q = if lid == 29 {
+                    KvQuantKind::Int8Group32
+                } else {
+                    KvQuantKind::Int4Group32
+                };
+                make_layer(lid, 2, 2, 512, true, q, true)
+            })
+            .collect(),
+    };
+    assert!(encode_mkkv_v2(&page30_v2).is_err());
+    let wire30_v2 = encode_mkkv_v2_with_options(&page30_v2, false).unwrap();
+    assert_eq!(wire30_v2[6], 8);
+    assert!(decode_mkkv(&wire30_v2).is_err());
+    let dec30_v2 = decode_mkkv_with_options(&wire30_v2, false).unwrap();
+    assert_eq!(dec30_v2, page30_v2);
+    assert!(!dec30_v2.has_local_layers());
+
+    // 2. Gemma 4 60L (gemma-4-31B): [5,11,17,23,29,35,41,47,53,59], 4 KV heads, 512 dim
+    let lids60 = [5u16, 11, 17, 23, 29, 35, 41, 47, 53, 59];
+    let page60_v2 = MkkvPage {
+        scope: MongrelKvScope::GenericGlobal,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens: 2,
+        n_kv_heads: 4,
+        is_mixed_v2: true,
+        layers: lids60
+            .iter()
+            .map(|&lid| {
+                let q = if lid == 59 {
+                    KvQuantKind::Int8Group32
+                } else {
+                    KvQuantKind::Int4Group32
+                };
+                make_layer(lid, 2, 4, 512, true, q, true)
+            })
+            .collect(),
+    };
+    let wire60_v2 = encode_mkkv_v2_with_options(&page60_v2, false).unwrap();
+    assert!(decode_mkkv(&wire60_v2).is_err());
+    let dec60_v2 = decode_mkkv_with_options(&wire60_v2, false).unwrap();
+    assert_eq!(dec60_v2, page60_v2);
+    assert_eq!(dec60_v2.n_kv_heads, 4);
+    assert_eq!(dec60_v2.layers.len(), 10);
+
+    // 3. Gemma 4 E2B ([4,9,14]) & pure-GQA 64-layer max boundary ([0..63])
+    let page_e2b = MkkvPage {
+        scope: MongrelKvScope::GenericGlobal,
+        quant: KvQuantKind::Int8Group32,
+        group_size: 32,
+        n_tokens: 1,
+        n_kv_heads: 1,
+        is_mixed_v2: false,
+        layers: [4u16, 9, 14]
+            .iter()
+            .map(|&lid| make_layer(lid, 1, 1, 64, true, KvQuantKind::Int8Group32, false))
+            .collect(),
+    };
+    let w_e2b = encode_mkkv_v1_with_options(&page_e2b, false).unwrap();
+    assert_eq!(decode_mkkv_with_options(&w_e2b, false).unwrap(), page_e2b);
+
+    let page64 = MkkvPage {
+        scope: MongrelKvScope::GenericGlobal,
+        quant: KvQuantKind::Int4Group32,
+        group_size: 32,
+        n_tokens: 1,
+        n_kv_heads: 1,
+        is_mixed_v2: false,
+        layers: (0u16..64)
+            .map(|lid| make_layer(lid, 1, 1, 32, true, KvQuantKind::Int4Group32, false))
+            .collect(),
+    };
+    let w64 = encode_mkkv_v1_with_options(&page64, false).unwrap();
+    assert_eq!(
+        decode_mkkv_with_options(&w64, false).unwrap().layers.len(),
+        64
+    );
+
+    // 4. Encode negatives: unsorted, duplicate, is_global=false, n_layers=0, n_layers=65
+    let mut bad_unsorted = page30_v1.clone();
+    bad_unsorted.layers.swap(1, 2);
+    assert!(encode_mkkv_v1_with_options(&bad_unsorted, false).is_err());
+
+    let mut bad_dup = page30_v1.clone();
+    bad_dup.layers[2].layer_id = bad_dup.layers[1].layer_id;
+    assert!(encode_mkkv_v1_with_options(&bad_dup, false).is_err());
+
+    let mut bad_local = page30_v1.clone();
+    bad_local.layers[0].is_global = false;
+    assert!(encode_mkkv_v1_with_options(&bad_local, false).is_err());
+
+    let mut bad_empty = page30_v1.clone();
+    bad_empty.layers.clear();
+    assert!(encode_mkkv_v1_with_options(&bad_empty, false).is_err());
+
+    let mut bad_65 = page64.clone();
+    bad_65.layers.push(make_layer(
+        64,
+        1,
+        1,
+        32,
+        true,
+        KvQuantKind::Int4Group32,
+        false,
+    ));
+    assert!(encode_mkkv_v1_with_options(&bad_65, false).is_err());
+
+    // 5. Wire decode negatives: v1 is_global=0/2, unsorted, duplicate, n_layers=0/65, scope=99/255
+    let mut mut_v1 = wire30_v1.clone();
+    mut_v1[MKKV_HEADER_BYTES + 4] = 0;
+    assert!(decode_mkkv_with_options(&mut_v1, false).is_err());
+    mut_v1[MKKV_HEADER_BYTES + 4] = 2;
+    assert!(decode_mkkv_with_options(&mut_v1, false).is_err());
+
+    let l1_v1_off = MKKV_HEADER_BYTES + MKKV_V1_LAYER_DESC_BYTES + 2 * (2 * 2 * 512 * 2);
+    let mut mut_dup_v1 = wire30_v1.clone();
+    mut_dup_v1[l1_v1_off..l1_v1_off + 2].copy_from_slice(&5u16.to_le_bytes());
+    assert!(decode_mkkv_with_options(&mut_dup_v1, false).is_err());
+    let mut mut_unsorted_v1 = wire30_v1.clone();
+    mut_unsorted_v1[l1_v1_off..l1_v1_off + 2].copy_from_slice(&3u16.to_le_bytes());
+    assert!(decode_mkkv_with_options(&mut_unsorted_v1, false).is_err());
+
+    let l1_v2_off = MKKV_HEADER_BYTES
+        + MKKV_V2_LAYER_DESC_BYTES
+        + 2 * (2 * 2 * 512 / 2)
+        + 2 * ((2 * 2 * 512 / 32) * 2);
+    let mut mut_dup_v2 = wire30_v2.clone();
+    mut_dup_v2[l1_v2_off..l1_v2_off + 2].copy_from_slice(&5u16.to_le_bytes());
+    assert!(decode_mkkv_with_options(&mut_dup_v2, false).is_err());
+    let mut mut_unsorted_v2 = wire30_v2.clone();
+    mut_unsorted_v2[l1_v2_off..l1_v2_off + 2].copy_from_slice(&2u16.to_le_bytes());
+    assert!(decode_mkkv_with_options(&mut_unsorted_v2, false).is_err());
+
+    for bad_n in [0u16, 65u16] {
+        let mut mut_n = wire30_v2.clone();
+        mut_n[16..18].copy_from_slice(&bad_n.to_le_bytes());
+        assert!(decode_mkkv_with_options(&mut_n, false).is_err());
+    }
+    for bad_scope in [99u8, 255u8] {
+        let mut mut_s = wire30_v2.clone();
+        mut_s[6] = bad_scope;
+        assert!(decode_mkkv_with_options(&mut_s, false).is_err());
+    }
 }

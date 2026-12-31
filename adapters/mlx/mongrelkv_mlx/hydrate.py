@@ -482,6 +482,58 @@ def _hydrate_mkkv(
         staged.append((lid, k_mx, v_mx))
         populated_set.add(lid)
 
+    # Mandatory 100% KV-owning global full-attention layer coverage (spec/MKKV-v2.md §7).
+    # Fails closed unconditionally even if allow_partial_layer_type_mismatch=True so engines
+    # never silently zero upper global layers (e.g. L29..59 on Gemma 4 26B-A4B / 31B).
+    if model_layers is not None:
+        raw_args = getattr(model, "args", None)
+        text_args = (
+            getattr(raw_args, "text", None)
+            or getattr(raw_args, "text_config", None)
+            or raw_args
+        )
+        shared = (
+            getattr(text_args, "num_kv_shared_layers", 0)
+            if text_args is not None
+            else 0
+        )
+        concrete = (
+            len(model_layers) - shared
+            if isinstance(shared, int) and 0 < shared < len(model_layers)
+            else len(model_layers)
+        )
+        required_global: List[int] = []
+        for ml_idx in range(concrete):
+            ml_obj = model_layers[ml_idx]
+            ml_ltype = getattr(ml_obj, "layer_type", None)
+            if ml_ltype == "full_attention":
+                required_global.append(ml_idx)
+            elif ml_ltype is None:
+                ml_attn = getattr(ml_obj, "self_attn", None)
+                if ml_attn is not None and not getattr(ml_attn, "is_sliding", False):
+                    required_global.append(ml_idx)
+        missing_model_global = [
+            ml_idx for ml_idx in required_global if ml_idx not in populated_set
+        ]
+        if missing_model_global:
+            raise MongrelKVCompatibilityError(
+                f"MKKV scope {page.scope!r} leaves KV-owning global full-attention layer(s) "
+                f"{missing_model_global} uncovered (model requires 100% global coverage: "
+                f"{required_global}, page provides {list(page.layer_ids)})"
+            )
+    missing_cache_global = [
+        lid
+        for lid, c in enumerate(cache)
+        if isinstance(c, KVCache)
+        and not isinstance(c, RotatingKVCache)
+        and lid not in populated_set
+    ]
+    if missing_cache_global:
+        raise MongrelKVCompatibilityError(
+            f"MKKV scope {page.scope!r} leaves KV-owning global cache layer(s) "
+            f"{missing_cache_global} uncovered (100% global-layer coverage required)"
+        )
+
     # Guard against stale / prior-tenant SWA state in caller-supplied caches (spec/MKKV-v2.md §7).
     expired_swa_lids: List[int] = []
     for lid, c in enumerate(cache):

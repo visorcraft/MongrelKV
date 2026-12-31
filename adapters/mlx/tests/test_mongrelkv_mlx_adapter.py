@@ -1325,6 +1325,91 @@ class TestMongrelKVMlxAdapter(unittest.TestCase):
             idx_v_np, np.asarray(mx.array(ref_v).astype(mx.float16).astype(mx.float32))
         )
 
+    def test_generic_global_scope8_gemma4_30l_and_incomplete_global_rejected(self):
+        # Gemma 4 30L (gemma-4-26B-A4B geometry): global [5,11,17,23,29], 2 KV heads, 512 dim
+        lids30 = (5, 11, 17, 23, 29)
+        args30 = gemma4_text.ModelArgs(
+            model_type="gemma4_text",
+            hidden_size=32,
+            num_hidden_layers=30,
+            intermediate_size=64,
+            num_attention_heads=4,
+            head_dim=32,
+            global_head_dim=64,
+            num_key_value_heads=4,
+            num_global_key_value_heads=2,
+            attention_k_eq_v=True,
+            sliding_window=8,
+            vocab_size=64,
+            layer_types=[
+                "full_attention" if i in lids30 else "sliding_attention"
+                for i in range(30)
+            ],
+            num_kv_shared_layers=0,
+            rope_parameters={
+                "sliding_attention": {"rope_theta": 10000.0, "type": "default"},
+                "full_attention": {
+                    "rope_theta": 1_000_000.0,
+                    "partial_rotary_factor": 0.25,
+                    "type": "proportional",
+                },
+            },
+        )
+        model30 = gemma4_text.Model(args30)
+        rng = np.random.default_rng(77)
+
+        # 1. Bolt 24L fa_5_11_17_23 MUST be rejected on 30L Gemma 4 (L29 uncovered),
+        # even when allow_partial_layer_type_mismatch=True!
+        bolt_layers = {
+            lid: (
+                rng.normal(0.0, 0.2, size=(2, 2, 64)).astype(np.float32),
+                rng.normal(0.0, 0.2, size=(2, 2, 64)).astype(np.float32),
+            )
+            for lid in (5, 11, 17, 23)
+        }
+        bolt_page = parse_mkkv(
+            encode_mkkv_v1(
+                scope="fa_5_11_17_23",
+                quant=KvQuantKind.BF16,
+                n_tokens=2,
+                n_kv_heads=2,
+                layers_kv=bolt_layers,
+            )
+        )
+        c30 = model30.make_cache()
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(model30, c30, bolt_page)
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(
+                model30, c30, bolt_page, allow_partial_layer_type_mismatch=True
+            )
+
+        # 2. generic_global (scope_id=8) covering all 5 global layers [5,11,17,23,29] succeeds & runs forward!
+        g30_layers = {
+            lid: (
+                rng.normal(0.0, 0.2, size=(3, 2, 64)).astype(np.float32),
+                rng.normal(0.0, 0.2, size=(3, 2, 64)).astype(np.float32),
+            )
+            for lid in lids30
+        }
+        g30_blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=3,
+            n_kv_heads=2,
+            layers_kv=g30_layers,
+            layer_quants={
+                lid: (KvQuantKind.INT8_G32 if lid == 29 else KvQuantKind.INT4_G32)
+                for lid in lids30
+            },
+        )
+        g30_page = parse_mkkv(g30_blob, decode_tensors=False)
+        res = hydrate_prompt_cache(model30, c30, g30_page, pos_offset=0)
+        self.assertEqual(res.populated_layers, lids30)
+        self.assertEqual(len(res.untouched_swa_layers), 25)
+        logits = model30(mx.array([[1, 2]], dtype=mx.int32), cache=c30)
+        mx.eval(logits)
+        self.assertTrue(bool(mx.all(mx.isfinite(logits)).item()))
+
 
 if __name__ == "__main__":
     unittest.main()
