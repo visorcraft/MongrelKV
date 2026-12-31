@@ -63,6 +63,7 @@ from .mkkv import (
     parse_mkkv,
     quantize_mkkv_tensor,
     scope_has_local_layers,
+    validate_mkkv_tensor_bytes,
 )
 from .rope import MAX_ROPE_DELTA_POS, rebase_partial_rope_keys
 from .security import (
@@ -247,6 +248,7 @@ __all__ = [
     "scope_has_local_layers",
     "sign_manifest_hmac",
     "validate_hybrid_kv_bytes",
+    "validate_mkkv_tensor_bytes",
     "verify_crc32",
     "verify_effective_system_prompt",
     "verify_local_model_base_fingerprint",

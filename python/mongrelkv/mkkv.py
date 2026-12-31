@@ -7,7 +7,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any, Dict, List, Mapping, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 import numpy as np
 
@@ -210,9 +210,54 @@ def quantize_mkkv_tensor(arr: np.ndarray, quant: KvQuantKind) -> Tuple[bytes, by
     raise MongrelKVValidationError(f"Unsupported MKKV quant kind {quant!r}")
 
 
+def validate_mkkv_tensor_bytes(
+    data: Union[bytes, bytearray, memoryview],
+    scales_f16: Union[bytes, bytearray, memoryview],
+    quant: KvQuantKind,
+    shape: Tuple[int, int, int],
+) -> None:
+    """Validate canonical MKKV wire bytes and numeric invariants without allocating FP32 arrays."""
+    quant = _require_kv_quant(quant)
+    if len(shape) != 3:
+        raise MongrelKVValidationError(
+            f"Expected 3D shape (n_tokens, n_kv_heads, head_dim), got {shape}"
+        )
+    exp_data_len, exp_scales_len = _expected_mkkv_layer_lengths(
+        quant, shape[0], shape[1], shape[2]
+    )
+    if len(data) != exp_data_len or len(scales_f16) != exp_scales_len:
+        raise MongrelKVValidationError(
+            f"MKKV {quant.label} buffer length mismatch: got ({len(data)}, {len(scales_f16)}), "
+            f"expected ({exp_data_len}, {exp_scales_len})"
+        )
+    if quant == KvQuantKind.BF16:
+        u16 = np.frombuffer(data, dtype="<u2")
+        if np.any((u16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+            raise MongrelKVValidationError("BF16 payload contains non-finite value")
+        return
+    scales_u16 = np.frombuffer(scales_f16, dtype="<u2")
+    if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+        raise MongrelKVValidationError("MKKV scales contain non-finite FP16 value")
+    if quant == KvQuantKind.INT8_G32:
+        if np.any((scales_u16 & np.uint16(0x8000)) != 0):
+            raise MongrelKVValidationError("MKKV int8_g32 contains negative FP16 scale")
+        q_i8 = np.frombuffer(data, dtype=np.int8).reshape(-1, 32)
+        if np.any(q_i8 == np.int8(-128)):
+            raise MongrelKVValidationError(
+                "MKKV int8_g32 contains non-canonical quantized value -128"
+            )
+        zero_scales = scales_u16 == 0
+        if np.any(zero_scales) and np.any(q_i8[zero_scales] != 0):
+            raise MongrelKVValidationError(
+                "MKKV int8_g32 has zero scale with non-zero quantized element"
+            )
+    elif quant != KvQuantKind.INT4_G32:
+        raise MongrelKVValidationError(f"Unsupported MKKV quant kind {quant!r}")
+
+
 def dequantize_mkkv_tensor(
-    data: bytes,
-    scales_f16: bytes,
+    data: Union[bytes, bytearray, memoryview],
+    scales_f16: Union[bytes, bytearray, memoryview],
     quant: KvQuantKind,
     shape: Tuple[int, int, int],
 ) -> np.ndarray:
@@ -244,7 +289,7 @@ def dequantize_mkkv_tensor(
                 "MKKV int8_g32 contains non-canonical quantized value -128"
             )
         zero_scales = scales_u16 == 0
-        if np.any(zero_scales[:, None] & (q_i8 != 0)):
+        if np.any(zero_scales) and np.any(q_i8[zero_scales] != 0):
             raise MongrelKVValidationError(
                 "MKKV int8_g32 has zero scale with non-zero quantized element"
             )
@@ -273,14 +318,36 @@ def dequantize_mkkv_tensor(
 
 @dataclass(frozen=True)
 class MongrelKVLayer:
-    """One decoded MKKV layer with finite FP32 K and V arrays of shape `[T, H_kv, D]`."""
+    """One MKKV layer (finite FP32 K/V arrays when `decode_tensors=True`, or raw wire views)."""
 
     layer_id: int
     head_dim: int
     is_global: bool
     quant: KvQuantKind
-    k: np.ndarray
-    v: np.ndarray
+    k: Optional[np.ndarray]
+    v: Optional[np.ndarray]
+    k_data: Optional[Union[bytes, memoryview]] = None
+    v_data: Optional[Union[bytes, memoryview]] = None
+    k_scales_f16: Optional[Union[bytes, memoryview]] = None
+    v_scales_f16: Optional[Union[bytes, memoryview]] = None
+
+    def dequantize(
+        self, n_tokens: int, n_kv_heads: int
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Materialize finite FP32 `(k, v)` arrays of shape `[n_tokens, n_kv_heads, head_dim]`."""
+        if self.k is not None and self.v is not None:
+            return self.k, self.v
+        if self.k_data is None or self.v_data is None:
+            raise MongrelKVValidationError(
+                f"MKKV layer {self.layer_id} has neither decoded tensors nor raw wire bytes"
+            )
+        shape = (n_tokens, n_kv_heads, self.head_dim)
+        ks = self.k_scales_f16 if self.k_scales_f16 is not None else b""
+        vs = self.v_scales_f16 if self.v_scales_f16 is not None else b""
+        return (
+            dequantize_mkkv_tensor(self.k_data, ks, self.quant, shape),
+            dequantize_mkkv_tensor(self.v_data, vs, self.quant, shape),
+        )
 
 
 @dataclass(frozen=True)
@@ -307,6 +374,12 @@ class MongrelKVPage:
     @property
     def has_local_layers(self) -> bool:
         return any(not layer.is_global for layer in self.layers)
+
+    @property
+    def has_decoded_tensors(self) -> bool:
+        return all(
+            layer.k is not None and layer.v is not None for layer in self.layers
+        )
 
 
 def encode_mkkv_v1(
@@ -526,11 +599,25 @@ def parse_mkkv(
     blob: bytes,
     *,
     strict_bolt_geometry: bool = False,
+    decode_tensors: bool = True,
 ) -> MongrelKVPage:
-    """Strictly parse and dequantize an MKKV v1 or v2 binary page (fail closed)."""
+    """Strictly parse (and optionally dequantize) an MKKV v1 or v2 binary page (fail closed).
+
+    When `decode_tensors=False`, all header, descriptor, decompression-bomb, and wire
+    numeric invariants (finiteness, canonical Int8Group32 scales/weights) are still
+    strictly validated fail-closed, while layer K/V payloads are exposed as zero-copy
+    `memoryview` slices (`k_data`, `v_data`, `k_scales_f16`, `v_scales_f16`) without
+    allocating FP32 NumPy arrays.
+    """
     if not isinstance(blob, (bytes, bytearray, memoryview)):
         raise MongrelKVValidationError("MKKV payload must be bytes")
-    data = bytes(blob)
+    if isinstance(blob, bytes):
+        mv = memoryview(blob)
+    elif isinstance(blob, memoryview) and blob.readonly:
+        mv = blob.cast("B") if (blob.format != "B" or blob.ndim != 1) else blob
+    else:
+        mv = memoryview(bytes(blob))
+    data = mv
     if len(data) > MAX_MONGREL_KV_BLOB_BYTES:
         raise MongrelKVValidationError(
             f"MKKV blob length {len(data)} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
@@ -699,25 +786,44 @@ def parse_mkkv(
             f"MKKV trailing bytes after payload: {len(data) - pos} unexpected byte(s)"
         )
 
+    mv = memoryview(data)
     layers: List[MongrelKVLayer] = []
     for lid, hd, is_glob, lq, ks, kl, vs, vl, kss, ksl, vss, vsl in specs:
         shape = (n_tokens, n_kv_heads, hd)
-        k_f32 = dequantize_mkkv_tensor(
-            data[ks : ks + kl], data[kss : kss + ksl], lq, shape
-        )
-        v_f32 = dequantize_mkkv_tensor(
-            data[vs : vs + vl], data[vss : vss + vsl], lq, shape
-        )
-        layers.append(
-            MongrelKVLayer(
-                layer_id=lid,
-                head_dim=hd,
-                is_global=is_glob,
-                quant=lq,
-                k=k_f32,
-                v=v_f32,
+        k_view = mv[ks : ks + kl]
+        v_view = mv[vs : vs + vl]
+        ks_view = mv[kss : kss + ksl]
+        vs_view = mv[vss : vss + vsl]
+        if decode_tensors:
+            k_f32 = dequantize_mkkv_tensor(k_view, ks_view, lq, shape)
+            v_f32 = dequantize_mkkv_tensor(v_view, vs_view, lq, shape)
+            layers.append(
+                MongrelKVLayer(
+                    layer_id=lid,
+                    head_dim=hd,
+                    is_global=is_glob,
+                    quant=lq,
+                    k=k_f32,
+                    v=v_f32,
+                )
             )
-        )
+        else:
+            validate_mkkv_tensor_bytes(k_view, ks_view, lq, shape)
+            validate_mkkv_tensor_bytes(v_view, vs_view, lq, shape)
+            layers.append(
+                MongrelKVLayer(
+                    layer_id=lid,
+                    head_dim=hd,
+                    is_global=is_glob,
+                    quant=lq,
+                    k=None,
+                    v=None,
+                    k_data=k_view,
+                    v_data=v_view,
+                    k_scales_f16=ks_view,
+                    v_scales_f16=vs_view,
+                )
+            )
 
     return MongrelKVPage(
         version=version,

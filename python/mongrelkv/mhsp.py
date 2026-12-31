@@ -366,10 +366,16 @@ class Qwen4StatePage:
         return self.envelope.recurrent_quant
 
     def validate(self) -> None:
-        self.envelope.validate()
-        if self.envelope.magic != MHSP_MAGIC:
-            raise MongrelKVValidationError("MHSP envelope magic mismatch")
-        self.header.validate()
+        self._validate_inner(check_header_and_rows=True, check_kv_bytes=True)
+
+    def _validate_inner(
+        self, *, check_header_and_rows: bool, check_kv_bytes: bool
+    ) -> None:
+        if check_header_and_rows:
+            self.envelope.validate()
+            if self.envelope.magic != MHSP_MAGIC:
+                raise MongrelKVValidationError("MHSP envelope magic mismatch")
+            self.header.validate()
         expected_rows = self.header.n_layers + self.header.has_mtp
         if len(self.layers) != expected_rows:
             raise MongrelKVValidationError(
@@ -377,9 +383,10 @@ class Qwen4StatePage:
             )
         n_pos = self.envelope.n_pos
         kv_bytes = self.header.kv_tensor_bytes(n_pos)
-        self.header.indexer_ring_elements()
-        self.header.gdn_conv_elements()
-        self.header.gdn_state_elements()
+        if check_header_and_rows:
+            self.header.indexer_ring_elements()
+            self.header.gdn_conv_elements()
+            self.header.gdn_state_elements()
 
         qsa_rows = 0
         gdn_rows = 0
@@ -387,9 +394,10 @@ class Qwen4StatePage:
         seen_ids = set()
         for layer in self.layers:
             row = layer.row
-            row.validate(n_pos)
+            if check_header_and_rows:
+                row.validate(n_pos)
             p = row.presence
-            if p & MHSP_PRESENCE_INDEXER:
+            if check_header_and_rows and (p & MHSP_PRESENCE_INDEXER):
                 if self.header.idx_hd < 1:
                     raise MongrelKVValidationError(
                         f"MHSP layer {row.layer_id} has PRESENCE_INDEXER set but header idx_hd == 0"
@@ -411,16 +419,17 @@ class Qwen4StatePage:
                     raise MongrelKVValidationError(
                         f"MHSP layer {row.layer_id} K/V byte length mismatch"
                     )
-                validate_hybrid_kv_bytes(
-                    layer.k_bytes,
-                    self.header.kv_type,
-                    (n_pos, self.header.n_kv_heads, self.header.head_dim),
-                )
-                validate_hybrid_kv_bytes(
-                    layer.v_bytes,
-                    self.header.kv_type,
-                    (n_pos, self.header.n_kv_heads, self.header.head_dim),
-                )
+                if check_kv_bytes:
+                    validate_hybrid_kv_bytes(
+                        layer.k_bytes,
+                        self.header.kv_type,
+                        (n_pos, self.header.n_kv_heads, self.header.head_dim),
+                    )
+                    validate_hybrid_kv_bytes(
+                        layer.v_bytes,
+                        self.header.kv_type,
+                        (n_pos, self.header.n_kv_heads, self.header.head_dim),
+                    )
             if bool(p & MHSP_PRESENCE_INDEXER) != (layer.indexer is not None):
                 raise MongrelKVValidationError(
                     f"MHSP layer {row.layer_id} indexer presence mismatch"
@@ -750,10 +759,13 @@ def parse_mhsp(blob: bytes) -> Qwen4StatePage:
         )
 
     kv_list: List[Optional[Tuple[bytes, bytes]]] = [None] * expected_rows
+    kv_shape = (n_pos, header.n_kv_heads, header.head_dim)
     for idx, row in enumerate(rows):
         if row.presence & MHSP_PRESENCE_KV:
             k_b = r.take(kv_bytes, f"MHSP layer {idx} K")
             v_b = r.take(kv_bytes, f"MHSP layer {idx} V")
+            validate_hybrid_kv_bytes(k_b, header.kv_type, kv_shape)
+            validate_hybrid_kv_bytes(v_b, header.kv_type, kv_shape)
             kv_list[idx] = (k_b, v_b)
 
     idx_list: List[Optional[Qwen4IndexerState]] = [None] * expected_rows
@@ -815,5 +827,5 @@ def parse_mhsp(blob: bytes) -> Qwen4StatePage:
         tok_hist=tok_hist,
         last_h_nextn=last_h_nextn,
     )
-    page.validate()
+    page._validate_inner(check_header_and_rows=False, check_kv_bytes=False)
     return page

@@ -648,9 +648,13 @@ pub fn verify_page_security(
                         .into(),
                 )
             })?;
+            // Single SHA-256 pass over `.raw`: clone mid-state only when both content_hash and checksum are checked.
+            let mut raw_hasher = Sha256::new();
+            raw_hasher.update(raw);
             if !m.content_hash.is_empty() {
                 parse_hex_32(&m.content_hash, "manifest.content_hash")?;
-                if !eq_hex_ct(&sha256_hex(raw), &m.content_hash) {
+                let raw_digest = raw_hasher.clone().finalize();
+                if !eq_hex_ct(&bytes_to_hex(&raw_digest), &m.content_hash) {
                     return Err(Error::Security(
                         "manifest content_hash does not match .raw sidecar SHA-256".into(),
                     ));
@@ -658,10 +662,10 @@ pub fn verify_page_security(
             }
             if !m.checksum.is_empty() {
                 parse_hex_32(&m.checksum, "manifest.checksum")?;
-                if !eq_hex_ct(
-                    &compute_combined_page_checksum(raw, Some(blob)),
-                    &m.checksum,
-                ) {
+                raw_hasher.update([0x01u8]);
+                raw_hasher.update(blob);
+                let combined_digest = raw_hasher.finalize();
+                if !eq_hex_ct(&bytes_to_hex(&combined_digest), &m.checksum) {
                     return Err(Error::Security(
                         "manifest combined checksum does not match SHA256(raw || 0x01 || page)"
                             .into(),

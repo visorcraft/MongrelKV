@@ -216,6 +216,7 @@ class MongrelKVResponseGenerator(ResponseGenerator):
                     self.cli_args, "mongrel_kv_prefix_token_sha256", None
                 ),
                 "hmac_key": hmac_key,
+                "decode_tensors": False,
             }
             if mongrel_kv.from_request:
                 if allowed_dir is None:

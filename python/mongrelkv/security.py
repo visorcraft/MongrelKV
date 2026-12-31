@@ -289,7 +289,9 @@ def f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
     return bf16.tobytes()
 
 
-def bf16_bytes_to_f32(data: bytes, shape: Tuple[int, ...]) -> np.ndarray:
+def bf16_bytes_to_f32(
+    data: Union[bytes, bytearray, memoryview], shape: Tuple[int, ...]
+) -> np.ndarray:
     """Decode BF16 LE bytes into FP32 array, rejecting any NaN/Inf."""
     expected_elems = math.prod(shape)
     if len(data) != expected_elems * 2:
@@ -299,8 +301,9 @@ def bf16_bytes_to_f32(data: bytes, shape: Tuple[int, ...]) -> np.ndarray:
     u16 = np.frombuffer(data, dtype="<u2")
     if np.any((u16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
         raise MongrelKVValidationError("BF16 payload contains non-finite value")
-    u32 = u16.astype(np.uint32) << np.uint32(16)
-    return u32.view(np.float32).reshape(shape).copy()
+    u32 = u16.astype(np.uint32)
+    u32 <<= np.uint32(16)
+    return u32.view(np.float32).reshape(shape)
 
 
 def encode_hybrid_kv_tensor(arr: np.ndarray, kv_type: Union[int, IntEnum]) -> bytes:
@@ -405,7 +408,7 @@ def decode_hybrid_kv_tensor(
         u16 = np.frombuffer(raw, dtype="<u2")
         if np.any((u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
             raise MongrelKVValidationError("Hybrid F16 KV contains non-finite value")
-        return u16.view("<f2").astype(np.float32).reshape(shape).copy()
+        return u16.view("<f2").astype(np.float32).reshape(shape)
     if int(kv_type) != 1:
         raise MongrelKVValidationError(f"Unsupported hybrid kv_type {kv_type}")
     if head_dim % 32 != 0:
@@ -2191,7 +2194,11 @@ def verify_page_security(
     blob_crc32 = compute_crc32(raw_blob)
 
     if expected_crc32 is not None:
-        verify_crc32(raw_blob, expected_crc32)
+        want_crc = _parse_expected_crc32(expected_crc32)
+        if not hmac.compare_digest(f"{blob_crc32:08x}", f"{want_crc:08x}"):
+            raise MongrelKVIntegrityError(
+                f"MongrelKV CRC32 mismatch: got 0x{blob_crc32:08x}, expected 0x{want_crc:08x}"
+            )
     if expected_sha256 is not None:
         want_sha = _normalize_hex_digest(expected_sha256, "expected_sha256")
         if not hmac.compare_digest(blob_sha256, want_sha):
@@ -2250,27 +2257,38 @@ def verify_page_security(
                 raise MongrelKVSecurityError(
                     "Authenticated / checksum-required manifest must bind non-empty content_hash and checksum"
                 )
-        if has_ch:
-            want_raw = _normalize_hex_digest(ch_raw, "manifest.content_hash")
+        if has_ch or has_chk:
+            want_raw = (
+                _normalize_hex_digest(ch_raw, "manifest.content_hash")
+                if has_ch
+                else None
+            )
+            want_chk = (
+                _normalize_hex_digest(chk_raw, "manifest.checksum")
+                if has_chk
+                else None
+            )
             if raw_sidecar_bytes is None:
-                raise MongrelKVIntegrityError(
-                    "MongrelKV manifest declares content_hash but sibling .raw payload is missing"
-                )
-            if not hmac.compare_digest(compute_sha256_hex(raw_sidecar_bytes), want_raw):
-                raise MongrelKVIntegrityError(
-                    "MongrelKV sibling .raw content_hash mismatch"
-                )
-        if has_chk:
-            want_chk = _normalize_hex_digest(chk_raw, "manifest.checksum")
-            if raw_sidecar_bytes is None:
+                if has_ch:
+                    raise MongrelKVIntegrityError(
+                        "MongrelKV manifest declares content_hash but sibling .raw payload is missing"
+                    )
                 raise MongrelKVIntegrityError(
                     "MongrelKV manifest declares combined checksum but sibling .raw payload is missing"
                 )
-            got_chk = compute_combined_page_checksum(raw_sidecar_bytes, raw_blob)
-            if not hmac.compare_digest(got_chk, want_chk):
-                raise MongrelKVIntegrityError(
-                    "MongrelKV manifest combined checksum mismatch"
-                )
+            h_raw = hashlib.sha256(raw_sidecar_bytes)
+            if want_raw is not None:
+                if not hmac.compare_digest(h_raw.hexdigest(), want_raw):
+                    raise MongrelKVIntegrityError(
+                        "MongrelKV sibling .raw content_hash mismatch"
+                    )
+            if want_chk is not None:
+                h_raw.update(b"\x01")
+                h_raw.update(raw_blob)
+                if not hmac.compare_digest(h_raw.hexdigest(), want_chk):
+                    raise MongrelKVIntegrityError(
+                        "MongrelKV manifest combined checksum mismatch"
+                    )
 
         if manifest.get("base_fingerprint") is not None:
             bfp_val = manifest["base_fingerprint"]
@@ -2610,6 +2628,7 @@ def parse_mongrelkv_page(
     blob: bytes,
     *,
     strict_bolt_geometry: bool = False,
+    decode_tensors: bool = True,
 ) -> Any:
     """Dispatch and strictly parse any MKKV v1/v2, MHSP v1/v2, or CHSP v1/v2 page."""
     from .chsp import parse_chsp
@@ -2618,14 +2637,18 @@ def parse_mongrelkv_page(
 
     if not isinstance(blob, (bytes, bytearray, memoryview)):
         raise MongrelKVValidationError("MongrelKV payload must be bytes")
-    data = bytes(blob)
+    data = blob if isinstance(blob, bytes) else bytes(blob)
     if len(data) < 4:
         raise MongrelKVValidationError(
             f"MongrelKV payload truncated: {len(data)} < 4 magic bytes"
         )
     magic = data[:4]
     if magic == MKKV_MAGIC:
-        return parse_mkkv(data, strict_bolt_geometry=strict_bolt_geometry)
+        return parse_mkkv(
+            data,
+            strict_bolt_geometry=strict_bolt_geometry,
+            decode_tensors=decode_tensors,
+        )
     if magic == MHSP_MAGIC:
         return parse_mhsp(data)
     if magic == CHSP_MAGIC:
@@ -2660,6 +2683,7 @@ def load_mongrelkv_page(
     min_transaction_generation: Optional[int] = None,
     current_unix_ts: Optional[int] = None,
     strict_bolt_geometry: bool = False,
+    decode_tensors: bool = True,
 ) -> LoadedMongrelKVPage:
     """Load, parse, and verify a MongrelKV (`.mkkv`, `MHSP`, or `CHSP`) page from disk.
 
@@ -2760,7 +2784,11 @@ def load_mongrelkv_page(
                 rpath, MAX_MONGREL_KV_BLOB_BYTES
             )
 
-    page = parse_mongrelkv_page(raw_blob, strict_bolt_geometry=strict_bolt_geometry)
+    page = parse_mongrelkv_page(
+        raw_blob,
+        strict_bolt_geometry=strict_bolt_geometry,
+        decode_tensors=decode_tensors,
+    )
     blob_sha256, blob_crc32 = verify_page_security(
         raw_blob,
         page,

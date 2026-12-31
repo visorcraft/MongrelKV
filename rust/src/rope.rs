@@ -49,6 +49,64 @@ pub struct PartialRopeDeltaTable {
     pub sin: Vec<f64>,
 }
 
+fn validate_rope_options(
+    delta_pos: i128,
+    head_dim: usize,
+    rope_dim: usize,
+    rope_base: f64,
+    freq_scale: f64,
+    freq_factors: Option<&[f64]>,
+) -> Result<f64> {
+    if delta_pos.abs() > MAX_ROPE_DELTA_POS {
+        return Err(Error::Validation(format!(
+            "delta_pos={delta_pos} exceeds exact FP64 integer bound +/-{MAX_ROPE_DELTA_POS}"
+        )));
+    }
+    if head_dim == 0 || !head_dim.is_multiple_of(2) {
+        return Err(Error::Validation(format!(
+            "invalid head_dim={head_dim}: must be non-zero and even"
+        )));
+    }
+    if !rope_dim.is_multiple_of(2) || rope_dim > head_dim {
+        return Err(Error::Validation(format!(
+            "invalid rope_dim={rope_dim} for head_dim={head_dim}: must be even and <= head_dim"
+        )));
+    }
+    if !rope_base.is_finite() || rope_base <= 1.0 {
+        return Err(Error::Validation(format!(
+            "invalid rope_base={rope_base}: must be finite and > 1.0"
+        )));
+    }
+    if !freq_scale.is_finite() || freq_scale <= 0.0 {
+        return Err(Error::Validation(format!(
+            "invalid freq_scale={freq_scale}: must be finite and > 0.0"
+        )));
+    }
+    let pairs = rope_dim / 2;
+    if let Some(factors) = freq_factors {
+        if factors.len() != pairs {
+            return Err(Error::Validation(format!(
+                "freq_factors length {} != rope_dim / 2 ({pairs})",
+                factors.len()
+            )));
+        }
+        for (j, &f) in factors.iter().enumerate() {
+            if !f.is_finite() || f <= 0.0 {
+                return Err(Error::Validation(format!(
+                    "freq_factors[{j}] = {f} must be finite and > 0.0"
+                )));
+            }
+        }
+    }
+    let dp_scaled = (delta_pos as f64) * freq_scale;
+    if !dp_scaled.is_finite() {
+        return Err(Error::Validation(
+            "RoPE delta_pos * freq_scale overflowed FP64".into(),
+        ));
+    }
+    Ok(dp_scaled)
+}
+
 impl PartialRopeDeltaTable {
     /// Precompute a Gemma4 proportional split-half delta table (`freq_scale = 1.0`).
     pub fn new(delta_pos: i128, head_dim: usize, rope_dim: usize, rope_base: f64) -> Result<Self> {
@@ -74,46 +132,34 @@ impl PartialRopeDeltaTable {
         freq_scale: f64,
         freq_factors: Option<&[f64]>,
     ) -> Result<Self> {
-        if delta_pos.abs() > MAX_ROPE_DELTA_POS {
-            return Err(Error::Validation(format!(
-                "delta_pos={delta_pos} exceeds exact FP64 integer bound +/-{MAX_ROPE_DELTA_POS}"
-            )));
-        }
-        if head_dim == 0 || !head_dim.is_multiple_of(2) {
-            return Err(Error::Validation(format!(
-                "invalid head_dim={head_dim}: must be non-zero and even"
-            )));
-        }
-        if !rope_dim.is_multiple_of(2) || rope_dim > head_dim {
-            return Err(Error::Validation(format!(
-                "invalid rope_dim={rope_dim} for head_dim={head_dim}: must be even and <= head_dim"
-            )));
-        }
-        if !rope_base.is_finite() || rope_base <= 1.0 {
-            return Err(Error::Validation(format!(
-                "invalid rope_base={rope_base}: must be finite and > 1.0"
-            )));
-        }
-        if !freq_scale.is_finite() || freq_scale <= 0.0 {
-            return Err(Error::Validation(format!(
-                "invalid freq_scale={freq_scale}: must be finite and > 0.0"
-            )));
-        }
+        let dp_scaled = validate_rope_options(
+            delta_pos,
+            head_dim,
+            rope_dim,
+            rope_base,
+            freq_scale,
+            freq_factors,
+        )?;
         let pairs = rope_dim / 2;
-        if let Some(factors) = freq_factors {
-            if factors.len() != pairs {
-                return Err(Error::Validation(format!(
-                    "freq_factors length {} != rope_dim / 2 ({pairs})",
-                    factors.len()
-                )));
-            }
-            for (j, &f) in factors.iter().enumerate() {
-                if !f.is_finite() || f <= 0.0 {
-                    return Err(Error::Validation(format!(
-                        "freq_factors[{j}] = {f} must be finite and > 0.0"
-                    )));
-                }
-            }
+
+        let mut cos = Vec::new();
+        let mut sin = Vec::new();
+        cos.try_reserve_exact(pairs)
+            .map_err(|e| Error::Validation(format!("RoPE cos table alloc failed: {e}")))?;
+        sin.try_reserve_exact(pairs)
+            .map_err(|e| Error::Validation(format!("RoPE sin table alloc failed: {e}")))?;
+
+        if delta_pos == 0 {
+            cos.resize(pairs, 1.0);
+            sin.resize(pairs, 0.0);
+            return Ok(Self {
+                delta_pos,
+                head_dim,
+                rope_dim,
+                style,
+                cos,
+                sin,
+            });
         }
 
         let denom = match style {
@@ -127,18 +173,6 @@ impl PartialRopeDeltaTable {
             }
         };
 
-        let mut cos = Vec::new();
-        let mut sin = Vec::new();
-        cos.try_reserve_exact(pairs)
-            .map_err(|e| Error::Validation(format!("RoPE cos table alloc failed: {e}")))?;
-        sin.try_reserve_exact(pairs)
-            .map_err(|e| Error::Validation(format!("RoPE sin table alloc failed: {e}")))?;
-        let dp_scaled = (delta_pos as f64) * freq_scale;
-        if !dp_scaled.is_finite() {
-            return Err(Error::Validation(
-                "RoPE delta_pos * freq_scale overflowed FP64".into(),
-            ));
-        }
         for j in 0..pairs {
             let exponent = -(2.0 * (j as f64)) / denom;
             let mut theta = dp_scaled * rope_base.powf(exponent);
@@ -284,6 +318,14 @@ impl PartialRopeDeltaTable {
                 self.head_dim
             )));
         }
+        if self.delta_pos == 0 || self.rope_dim == 0 {
+            if keys.iter().any(|v| !v.is_finite()) {
+                return Err(Error::Validation(
+                    "RoPE rebase input contains non-finite FP32 value".into(),
+                ));
+            }
+            return Ok(());
+        }
         for chunk in keys.chunks_exact(self.head_dim) {
             self.prevalidate_key(chunk)?;
         }
@@ -304,6 +346,15 @@ pub fn rebase_rope_key(
     style: RopeStyle,
 ) -> Result<Vec<f32>> {
     let delta_pos = (new_pos as i128) - (old_pos as i128);
+    if delta_pos == 0 || rope_dim == 0 {
+        validate_rope_options(delta_pos, key.len(), rope_dim, rope_base, 1.0, None)?;
+        if key.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Validation(
+                "RoPE rebase input contains non-finite FP32 value".into(),
+            ));
+        }
+        return Ok(key.to_vec());
+    }
     let table = PartialRopeDeltaTable::new_with_options(
         delta_pos,
         key.len(),
@@ -316,6 +367,71 @@ pub fn rebase_rope_key(
     let mut out = key.to_vec();
     table.apply_in_place(&mut out)?;
     Ok(out)
+}
+
+/// Rebase a contiguous `[n_tokens, n_kv_heads, head_dim]` FP32 key buffer **in place**
+/// by `delta_pos`, enforcing fail-closed guards for post-RoPE K-norm and YaRN `ext_factor`.
+///
+/// When `delta_pos == 0` or `rope_dim == 0`, validates all parameters and finiteness with
+/// zero heap allocation and zero trigonometric work. Fails closed with zero mutation on error.
+#[allow(clippy::too_many_arguments)]
+pub fn rebase_rope_keys_f32_in_place(
+    keys: &mut [f32],
+    head_dim: usize,
+    delta_pos: i128,
+    rope_dim: usize,
+    rope_base: f64,
+    style: RopeStyle,
+    freq_scale: f64,
+    freq_factors: Option<&[f64]>,
+    has_k_norm_after_rope: bool,
+    ext_factor: f64,
+) -> Result<()> {
+    if !ext_factor.is_finite() {
+        return Err(Error::Validation("ext_factor must be finite".into()));
+    }
+    if delta_pos != 0 && has_k_norm_after_rope {
+        return Err(Error::Validation(
+            "non-zero RoPE delta is unsupported when K-norm is applied after RoPE".into(),
+        ));
+    }
+    if delta_pos != 0 && ext_factor != 0.0 {
+        return Err(Error::Validation(
+            "non-zero RoPE delta is unsupported when YaRN ext_factor != 0".into(),
+        ));
+    }
+    if head_dim == 0 || !keys.len().is_multiple_of(head_dim) {
+        return Err(Error::Validation(format!(
+            "keys len {} not divisible by non-zero head_dim {head_dim}",
+            keys.len()
+        )));
+    }
+    if delta_pos == 0 || rope_dim == 0 {
+        validate_rope_options(
+            delta_pos,
+            head_dim,
+            rope_dim,
+            rope_base,
+            freq_scale,
+            freq_factors,
+        )?;
+        if keys.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Validation(
+                "RoPE rebase input contains non-finite FP32 value".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let table = PartialRopeDeltaTable::new_with_options(
+        delta_pos,
+        head_dim,
+        rope_dim,
+        rope_base,
+        style,
+        freq_scale,
+        freq_factors,
+    )?;
+    table.apply_batch_in_place(keys)
 }
 
 /// Rebase a contiguous `[n_tokens, n_kv_heads, head_dim]` FP32 key buffer by `delta_pos`,
@@ -351,6 +467,22 @@ pub fn rebase_rope_keys_f32(
             "keys len {} not divisible by non-zero head_dim {head_dim}",
             keys.len()
         )));
+    }
+    if delta_pos == 0 || rope_dim == 0 {
+        validate_rope_options(
+            delta_pos,
+            head_dim,
+            rope_dim,
+            rope_base,
+            freq_scale,
+            freq_factors,
+        )?;
+        if keys.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Validation(
+                "RoPE rebase input contains non-finite FP32 value".into(),
+            ));
+        }
+        return Ok(keys.to_vec());
     }
     let table = PartialRopeDeltaTable::new_with_options(
         delta_pos,

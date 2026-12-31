@@ -353,6 +353,10 @@ impl CascadeStatePage {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_inner(true)
+    }
+
+    fn validate_inner(&self, validate_kv: bool) -> Result<()> {
         self.envelope.validate()?;
         if self.envelope.family()? != HybridFamily::Cascade {
             return Err(Error::Validation(
@@ -399,22 +403,24 @@ impl CascadeStatePage {
                     layer.v_bytes.len()
                 )));
             }
-            validate_hybrid_kv_bytes(
-                &layer.k_bytes,
-                self.header.kv_type.is_q8_0(),
-                self.envelope.n_pos,
-                self.header.n_kv_heads,
-                self.header.head_dim,
-                &format!("CHSP attention layer {idx} K"),
-            )?;
-            validate_hybrid_kv_bytes(
-                &layer.v_bytes,
-                self.header.kv_type.is_q8_0(),
-                self.envelope.n_pos,
-                self.header.n_kv_heads,
-                self.header.head_dim,
-                &format!("CHSP attention layer {idx} V"),
-            )?;
+            if validate_kv {
+                validate_hybrid_kv_bytes(
+                    &layer.k_bytes,
+                    self.header.kv_type.is_q8_0(),
+                    self.envelope.n_pos,
+                    self.header.n_kv_heads,
+                    self.header.head_dim,
+                    &format!("CHSP attention layer {idx} K"),
+                )?;
+                validate_hybrid_kv_bytes(
+                    &layer.v_bytes,
+                    self.header.kv_type.is_q8_0(),
+                    self.envelope.n_pos,
+                    self.header.n_kv_heads,
+                    self.header.head_dim,
+                    &format!("CHSP attention layer {idx} V"),
+                )?;
+            }
         }
         if self.last_hidden.len() != self.header.hidden as usize {
             return Err(Error::Validation(format!(
@@ -660,7 +666,7 @@ impl CascadeStatePage {
             attn_layers,
             last_hidden,
         };
-        page.validate()?;
+        page.validate_inner(false)?;
         Ok(page)
     }
 }

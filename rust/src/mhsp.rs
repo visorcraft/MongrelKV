@@ -476,6 +476,10 @@ impl Qwen4StatePage {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_inner(true)
+    }
+
+    fn validate_inner(&self, validate_kv: bool) -> Result<()> {
         self.envelope.validate()?;
         if self.envelope.family()? != HybridFamily::Qwen4 {
             return Err(Error::Validation(
@@ -532,22 +536,24 @@ impl Qwen4StatePage {
                         v.len()
                     )));
                 }
-                validate_hybrid_kv_bytes(
-                    k,
-                    self.header.kv_type.is_q8_0(),
-                    n_pos,
-                    self.header.n_kv_heads,
-                    self.header.head_dim,
-                    &format!("MHSP layer {} K", layer.row.layer_id),
-                )?;
-                validate_hybrid_kv_bytes(
-                    v,
-                    self.header.kv_type.is_q8_0(),
-                    n_pos,
-                    self.header.n_kv_heads,
-                    self.header.head_dim,
-                    &format!("MHSP layer {} V", layer.row.layer_id),
-                )?;
+                if validate_kv {
+                    validate_hybrid_kv_bytes(
+                        k,
+                        self.header.kv_type.is_q8_0(),
+                        n_pos,
+                        self.header.n_kv_heads,
+                        self.header.head_dim,
+                        &format!("MHSP layer {} K", layer.row.layer_id),
+                    )?;
+                    validate_hybrid_kv_bytes(
+                        v,
+                        self.header.kv_type.is_q8_0(),
+                        n_pos,
+                        self.header.n_kv_heads,
+                        self.header.head_dim,
+                        &format!("MHSP layer {} V", layer.row.layer_id),
+                    )?;
+                }
             }
             if (p & MHSP_PRESENCE_INDEXER != 0) != layer.indexer.is_some() {
                 return Err(Error::Validation(format!(
@@ -1111,7 +1117,7 @@ impl Qwen4StatePage {
             tok_hist,
             last_h_nextn,
         };
-        page.validate()?;
+        page.validate_inner(false)?;
         Ok(page)
     }
 }

@@ -110,6 +110,7 @@ def generate_with_mongrelkv(
         expected_base_fingerprint=expected_base_fingerprint,
         hmac_key=hmac_key,
         strict_bolt_geometry=strict_bolt_geometry,
+        decode_tensors=False,
     )
     if system_prompt is not None or loaded.system_prompt_sha256 is not None:
         verify_effective_system_prompt(
@@ -225,6 +226,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             args.mongrel_kv_page,
             expected_system_prompt_sha256=args.mongrel_kv_system_prompt_sha256,
             expected_base_fingerprint=args.mongrel_kv_base_fingerprint,
+            decode_tensors=False,
         )
         verify_local_model_base_fingerprint(
             loaded_mongrel_kv,

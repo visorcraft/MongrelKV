@@ -1098,6 +1098,233 @@ class TestMongrelKVMlxAdapter(unittest.TestCase):
         self.assertIsNone(a_cache.keys)
         self.assertEqual(a_cache.offset, 0)
 
+    def test_direct_bf16_f16_lazy_hydration_batched_finiteness_and_vectorized_mhsp(self):
+        from mlx_lm.models.cache import CacheList, KVCache
+        from mongrelkv.mkkv import SCOPE_LAYERS, is_global_layer
+
+        # 1. Direct BF16 hydration from decode_tensors=False matches eager FP32 hydration bit-for-bit
+        #    for delta_pos == 0 (all target dtypes) and delta_pos != 0 (RoPE rebase on K, direct V).
+        rng = np.random.default_rng(2026)
+        layers_kv = {
+            lid: (
+                rng.normal(0.0, 0.5, size=(6, 2, 64)).astype(np.float32),
+                rng.normal(0.0, 0.5, size=(6, 2, 64)).astype(np.float32),
+            )
+            for lid in (5, 11, 17, 23)
+        }
+        bf16_blob = encode_mkkv_v1(
+            scope="fa_5_11_17_23",
+            quant=KvQuantKind.BF16,
+            n_tokens=6,
+            n_kv_heads=2,
+            layers_kv=layers_kv,
+            strict_bolt_geometry=False,
+        )
+        v2_blob = encode_mkkv_v2(
+            scope="fa_5_11_17_23",
+            n_tokens=6,
+            n_kv_heads=2,
+            layers_kv=layers_kv,
+            layer_quants={
+                5: KvQuantKind.INT4_G32,
+                11: KvQuantKind.BF16,
+                17: KvQuantKind.INT4_G32,
+                23: KvQuantKind.INT8_G32,
+            },
+            strict_bolt_geometry=False,
+        )
+
+        for blob in (bf16_blob, v2_blob):
+            eager_page = parse_mkkv(blob, strict_bolt_geometry=False, decode_tensors=True)
+            lazy_page = parse_mkkv(blob, strict_bolt_geometry=False, decode_tensors=False)
+            self.assertFalse(lazy_page.has_decoded_tensors)
+
+            for target_dtype in (mx.bfloat16, mx.float16, mx.float32):
+                c_eager = [
+                    KVCache() if is_global_layer(lid) else RotatingKVCache(max_size=16)
+                    for lid in range(24)
+                ]
+                c_lazy = [
+                    KVCache() if is_global_layer(lid) else RotatingKVCache(max_size=16)
+                    for lid in range(24)
+                ]
+                hydrate_prompt_cache(None, c_eager, eager_page, dtype=target_dtype)
+                hydrate_prompt_cache(None, c_lazy, lazy_page, dtype=target_dtype)
+                for lid in (5, 11, 17, 23):
+                    ek, ev = c_eager[lid].keys_and_values()
+                    lk, lv = c_lazy[lid].keys_and_values()
+                    self.assertEqual(lk.dtype, target_dtype)
+                    self.assertEqual(lv.dtype, target_dtype)
+                    np.testing.assert_array_equal(
+                        np.asarray(lk.astype(mx.float32)),
+                        np.asarray(ek.astype(mx.float32)),
+                    )
+                    np.testing.assert_array_equal(
+                        np.asarray(lv.astype(mx.float32)),
+                        np.asarray(ev.astype(mx.float32)),
+                    )
+
+            # Non-zero delta_pos (RoPE rebasing) on lazy page matches eager page bit-for-bit.
+            c_eager_r = [
+                KVCache() if is_global_layer(lid) else RotatingKVCache(max_size=16)
+                for lid in range(24)
+            ]
+            c_lazy_r = [
+                KVCache() if is_global_layer(lid) else RotatingKVCache(max_size=16)
+                for lid in range(24)
+            ]
+            hydrate_prompt_cache(
+                None,
+                c_eager_r,
+                eager_page,
+                pos_offset=0,
+                captured_token_origin=5,
+                dtype=mx.bfloat16,
+                rope_dim=16,
+                rope_base=1_000_000.0,
+                rope_type="proportional",
+            )
+            hydrate_prompt_cache(
+                None,
+                c_lazy_r,
+                lazy_page,
+                pos_offset=0,
+                captured_token_origin=5,
+                dtype=mx.bfloat16,
+                rope_dim=16,
+                rope_base=1_000_000.0,
+                rope_type="proportional",
+            )
+            for lid in (5, 11, 17, 23):
+                ek, ev = c_eager_r[lid].keys_and_values()
+                lk, lv = c_lazy_r[lid].keys_and_values()
+                np.testing.assert_array_equal(
+                    np.asarray(lk.astype(mx.float32)),
+                    np.asarray(ek.astype(mx.float32)),
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(lv.astype(mx.float32)),
+                    np.asarray(ev.astype(mx.float32)),
+                )
+
+        # 2. Batched finiteness check fails closed atomically with ZERO cache mutation on FP16 overflow!
+        overflow_layers = {
+            lid: (
+                np.full((2, 2, 64), 100000.0 if lid == 23 else 0.5, dtype=np.float32),
+                np.full((2, 2, 64), 0.5, dtype=np.float32),
+            )
+            for lid in (5, 11, 17, 23)
+        }
+        overflow_blob = encode_mkkv_v1(
+            scope="fa_5_11_17_23",
+            quant=KvQuantKind.BF16,
+            n_tokens=2,
+            n_kv_heads=2,
+            layers_kv=overflow_layers,
+            strict_bolt_geometry=False,
+        )
+        overflow_page = parse_mkkv(
+            overflow_blob, strict_bolt_geometry=False, decode_tensors=False
+        )
+        ov_caches = [
+            KVCache() if is_global_layer(lid) else RotatingKVCache(max_size=16)
+            for lid in range(24)
+        ]
+        with self.assertRaises(MongrelKVValidationError):
+            hydrate_prompt_cache(None, ov_caches, overflow_page, dtype=mx.float16)
+        # Earlier layers 5, 11, 17 MUST remain completely untouched!
+        for lid in (5, 11, 17, 23):
+            self.assertTrue(ov_caches[lid].empty())
+            self.assertEqual(ov_caches[lid].offset, 0)
+
+        # 3. Vectorized MHSP indexer hydration matches scalar loop exactly when n_pos > 64 (ring wrap!).
+        n_pos = 76
+        stride = 4
+        n_pool = n_pos // stride
+        idx_hd = 8
+        ring = rng.normal(0.0, 1.0, size=(MHSP_INDEXER_RING_ENTRIES, idx_hd)).astype(
+            np.float32
+        )
+        pooled = rng.normal(0.0, 1.0, size=(n_pool, idx_hd)).astype(np.float32)
+        k_t = rng.normal(0.0, 0.5, size=(n_pos, 2, 32)).astype(np.float32)
+        v_t = rng.normal(0.0, 0.5, size=(n_pos, 2, 32)).astype(np.float32)
+        qh = Qwen4Header(
+            hidden=16,
+            n_layers=1,
+            n_qsa=1,
+            n_gdn=0,
+            n_kv_heads=2,
+            head_dim=32,
+            idx_hd=idx_hd,
+            idx_kpool=stride,
+            ple_index=0,
+            hc=1,
+            gdn_nk=1,
+            gdn_nv=1,
+            gdn_dk=4,
+            gdn_dv=4,
+            gdn_dconv=2,
+            ple_conv_k=2,
+            ple_ngram=1,
+            vocab=128,
+            kv_type=Qwen4KvType.F16,
+            has_mtp=0,
+        )
+        tok_hist = np.arange(n_pos, dtype=np.int32)
+        qpage = Qwen4StatePage(
+            envelope=HybridEnvelope(
+                magic=MHSP_MAGIC,
+                version=1,
+                flags=0,
+                header_bytes=HYBRID_ENVELOPE_BYTES + 76,
+                payload_bytes=0,
+                n_pos=n_pos,
+                tmax=128,
+                model_fingerprint=_fp(1),
+                tokenizer_fingerprint=_fp(2),
+                adapter_fingerprint=_fp(3),
+                prefix_token_sha256=hashlib.sha256(
+                    np.ascontiguousarray(tok_hist, dtype="<u4").tobytes()
+                ).digest(),
+            ),
+            header=qh,
+            layers=(
+                Qwen4LayerState(
+                    row=Qwen4LayerRow(
+                        layer_id=0,
+                        layer_type=2,
+                        presence=MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+                        pool_stride=stride,
+                        n_pool=n_pool,
+                    ),
+                    k_bytes=encode_hybrid_kv_tensor(k_t, Qwen4KvType.F16),
+                    v_bytes=encode_hybrid_kv_tensor(v_t, Qwen4KvType.F16),
+                    indexer=Qwen4IndexerState(ring=ring, pooled_keys=pooled),
+                ),
+            ),
+            ple_conv=np.zeros((1, 1, 1, 16), dtype=np.float32),
+            tok_hist=tok_hist,
+            last_h_nextn=np.zeros((1, 16), dtype=np.float32),
+        )
+        mhsp_cache = [CacheList(KVCache(), KVCache())]
+        hydrate_prompt_cache(None, mhsp_cache, parse_mhsp(encode_mhsp(qpage)), dtype=mx.float16)
+        idx_k_mx, idx_v_mx = mhsp_cache[0][1].keys_and_values()
+        idx_k_np = np.asarray(idx_k_mx.astype(mx.float32))
+        idx_v_np = np.asarray(idx_v_mx.astype(mx.float32))
+        # Reference scalar expectations for wrapped ring & pooled blocks
+        ref_k = np.zeros((1, 1, n_pos, idx_hd), dtype=np.float32)
+        for p in range(n_pos - MHSP_INDEXER_RING_ENTRIES, n_pos):
+            ref_k[0, 0, p, :] = ring[p & (MHSP_INDEXER_RING_ENTRIES - 1)]
+        ref_v = np.zeros((1, 1, n_pos, idx_hd), dtype=np.float32)
+        for blk in range(n_pool):
+            ref_v[0, 0, (blk + 1) * stride - 1, :] = pooled[blk]
+        np.testing.assert_array_equal(
+            idx_k_np, np.asarray(mx.array(ref_k).astype(mx.float16).astype(mx.float32))
+        )
+        np.testing.assert_array_equal(
+            idx_v_np, np.asarray(mx.array(ref_v).astype(mx.float16).astype(mx.float32))
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

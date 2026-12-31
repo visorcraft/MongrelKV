@@ -4,17 +4,19 @@ use std::path::PathBuf;
 use mongrelkv::{
     compute_combined_page_checksum, compute_prefix_cache_isolation_salt, constant_time_eq,
     crc32_ieee, decode_mkkv, decode_mkkv_with_options, dequantize_hybrid_kv_to_f32,
-    dequantize_mkkv_page_to_f32, dequantize_mkkv_tensor_to_f32, encode_mkkv_v1,
-    encode_mkkv_v1_with_options, encode_mkkv_v2, escape_standard_cache_salt, f16_to_f32,
-    f32_to_f16, hmac_sha256_hex, parse_manifest_json, quantize_f32_to_q8_0_bytes,
-    quantize_mkkv_tensor, read_base_fingerprint_file, read_bounded_regular_file,
-    read_confined_file, rebase_rope_keys_f32, resolve_confined_path, sha256_bytes, sha256_hex,
-    try_compute_prefix_cache_isolation_salt, verify_page_security, CascadeAttnLayer, CascadeHeader,
-    CascadeKvType, CascadeMambaLayer, CascadeStatePage, HybridEnvelope, HybridFamily,
-    HybridRecurrentQuant, KvQuantKind, MemoryPageManifest, MkkvLayer, MkkvPage, MongrelKvScope,
-    PageFormat, PageSecurityPolicy, PartialRopeDeltaTable, Qwen4GdnState, Qwen4Header,
-    Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage, RopeStyle,
-    BOLT_GLOBAL_HEAD_DIM, BOLT_KV_HEADS, MAX_ROPE_DELTA_POS, MHSP_INDEXER_RING_ENTRIES,
+    dequantize_mkkv_layer_to_bf16, dequantize_mkkv_layer_to_f16, dequantize_mkkv_layer_to_f32,
+    dequantize_mkkv_page_to_f32, dequantize_mkkv_tensor_to_bf16, dequantize_mkkv_tensor_to_f16,
+    dequantize_mkkv_tensor_to_f32, encode_mkkv_v1, encode_mkkv_v1_with_options, encode_mkkv_v2,
+    escape_standard_cache_salt, f16_to_f32, f32_to_bf16, f32_to_f16, hmac_sha256_hex,
+    parse_manifest_json, quantize_f32_to_q8_0_bytes, quantize_mkkv_tensor,
+    read_base_fingerprint_file, read_bounded_regular_file, read_confined_file,
+    rebase_rope_keys_f32, rebase_rope_keys_f32_in_place, resolve_confined_path, sha256_bytes,
+    sha256_hex, try_compute_prefix_cache_isolation_salt, verify_page_security, CascadeAttnLayer,
+    CascadeHeader, CascadeKvType, CascadeMambaLayer, CascadeStatePage, HybridEnvelope,
+    HybridFamily, HybridRecurrentQuant, KvQuantKind, MemoryPageManifest, MkkvLayer, MkkvPage,
+    MongrelKvScope, PageFormat, PageSecurityPolicy, PartialRopeDeltaTable, Qwen4GdnState,
+    Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage,
+    RopeStyle, BOLT_GLOBAL_HEAD_DIM, BOLT_KV_HEADS, MAX_ROPE_DELTA_POS, MHSP_INDEXER_RING_ENTRIES,
     MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN,
     MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
 };
@@ -1242,4 +1244,140 @@ fn security_fifo_intermediate_symlink_manifestless_fp_and_quant_none() {
         bad_idx_page.validate().is_err(),
         "MHSP validate must reject idx_hd == 0 when PRESENCE_INDEXER is set"
     );
+}
+
+#[test]
+fn rope_in_place_delta0_fast_path_and_direct_bf16_f16_dequant_parity() {
+    // 1. rebase_rope_keys_f32_in_place matches allocating API & fast-paths delta_pos == 0.
+    let base_keys: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.125).collect();
+    let expected_rot = rebase_rope_keys_f32(
+        &base_keys,
+        16,
+        13,
+        8,
+        1_000_000.0,
+        RopeStyle::Gemma4Proportional,
+        1.0,
+        None,
+        false,
+        0.0,
+    )
+    .unwrap();
+    let mut in_place = base_keys.clone();
+    rebase_rope_keys_f32_in_place(
+        &mut in_place,
+        16,
+        13,
+        8,
+        1_000_000.0,
+        RopeStyle::Gemma4Proportional,
+        1.0,
+        None,
+        false,
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(in_place, expected_rot);
+
+    // delta_pos == 0 preserves bits exactly AND still fails closed on NaN & invalid params!
+    let mut zero_delta = base_keys.clone();
+    rebase_rope_keys_f32_in_place(
+        &mut zero_delta,
+        16,
+        0,
+        8,
+        1_000_000.0,
+        RopeStyle::Gemma4Proportional,
+        1.0,
+        None,
+        true, // post-RoPE K-norm allowed when delta_pos == 0
+        0.5,  // finite YaRN ext_factor allowed when delta_pos == 0
+    )
+    .unwrap();
+    assert_eq!(zero_delta, base_keys);
+
+    let mut nan_keys = base_keys.clone();
+    nan_keys[17] = f32::NAN;
+    assert!(rebase_rope_keys_f32_in_place(
+        &mut nan_keys,
+        16,
+        0,
+        8,
+        1_000_000.0,
+        RopeStyle::Gemma4Proportional,
+        1.0,
+        None,
+        false,
+        0.0,
+    )
+    .is_err());
+    assert!(rebase_rope_keys_f32(
+        &nan_keys,
+        16,
+        0,
+        8,
+        1_000_000.0,
+        RopeStyle::Gemma4Proportional,
+        1.0,
+        None,
+        false,
+        0.0,
+    )
+    .is_err());
+    assert!(rebase_rope_keys_f32_in_place(
+        &mut zero_delta,
+        16,
+        0,
+        8,
+        0.5, // invalid rope_base <= 1.0 still rejected on delta_pos == 0!
+        RopeStyle::Gemma4Proportional,
+        1.0,
+        None,
+        false,
+        0.0,
+    )
+    .is_err());
+
+    // 2. Direct BF16 and FP16 MKKV dequantization parity across all positive MKKV vectors.
+    let cdir = conformance_dir();
+    for rel in [
+        "positive/mkkv_v1_bf16.mkkv",
+        "positive/mkkv_v1_int8_g32.mkkv",
+        "positive/mkkv_v1_int4_g32.mkkv",
+        "positive/mkkv_v2_mixed_l23q8_restq4.mkkv",
+    ] {
+        let raw = fs::read(cdir.join(rel)).unwrap();
+        let page = decode_mkkv(&raw).unwrap();
+        for layer in &page.layers {
+            let (ref_k, ref_v) =
+                dequantize_mkkv_layer_to_f32(layer, page.quant, page.n_tokens, page.n_kv_heads)
+                    .unwrap();
+            let (bf_k, bf_v) =
+                dequantize_mkkv_layer_to_bf16(layer, page.quant, page.n_tokens, page.n_kv_heads)
+                    .unwrap();
+            let (f16_k, f16_v) =
+                dequantize_mkkv_layer_to_f16(layer, page.quant, page.n_tokens, page.n_kv_heads)
+                    .unwrap();
+            let exp_bf_k: Vec<u16> = ref_k.iter().map(|&x| f32_to_bf16(x)).collect();
+            let exp_bf_v: Vec<u16> = ref_v.iter().map(|&x| f32_to_bf16(x)).collect();
+            let exp_f16_k: Vec<u16> = ref_k.iter().map(|&x| f32_to_f16(x)).collect();
+            let exp_f16_v: Vec<u16> = ref_v.iter().map(|&x| f32_to_f16(x)).collect();
+            assert_eq!(bf_k, exp_bf_k, "{rel} layer {} K bf16", layer.layer_id);
+            assert_eq!(bf_v, exp_bf_v, "{rel} layer {} V bf16", layer.layer_id);
+            assert_eq!(f16_k, exp_f16_k, "{rel} layer {} K f16", layer.layer_id);
+            assert_eq!(f16_v, exp_f16_v, "{rel} layer {} V f16", layer.layer_id);
+        }
+    }
+
+    // 3. Direct FP16 dequant fails closed on BF16 value > 65504.0 while BF16 succeeds; NaN rejected by both.
+    let big_bf16 = f32_to_bf16(100_000.0).to_le_bytes();
+    assert_eq!(
+        dequantize_mkkv_tensor_to_bf16(&big_bf16, &[], KvQuantKind::Bf16, 1).unwrap(),
+        vec![f32_to_bf16(100_000.0)]
+    );
+    assert!(dequantize_mkkv_tensor_to_f16(&big_bf16, &[], KvQuantKind::Bf16, 1).is_err());
+
+    let nan_bf16 = 0x7FC0u16.to_le_bytes();
+    assert!(dequantize_mkkv_tensor_to_bf16(&nan_bf16, &[], KvQuantKind::Bf16, 1).is_err());
+    assert!(dequantize_mkkv_tensor_to_f16(&nan_bf16, &[], KvQuantKind::Bf16, 1).is_err());
 }

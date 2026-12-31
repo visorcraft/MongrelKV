@@ -1300,6 +1300,336 @@ pub fn dequantize_mkkv_layer_to_f32(
     Ok((k, v))
 }
 
+/// Dequantize one packed `MKKV` tensor directly into finite IEEE-754 BF16 `u16` bits
+/// without allocating an intermediate FP32 buffer.
+pub fn dequantize_mkkv_tensor_to_bf16(
+    data: &[u8],
+    scales_f16: &[u8],
+    quant: KvQuantKind,
+    n_elements: usize,
+) -> Result<Vec<u16>> {
+    match quant {
+        KvQuantKind::Bf16 => {
+            let exp_bytes = n_elements
+                .checked_mul(2)
+                .ok_or_else(|| Error::Validation("MKKV bf16 size overflow".into()))?;
+            if data.len() != exp_bytes || !scales_f16.is_empty() {
+                return Err(Error::Validation(format!(
+                    "MKKV bf16 buffer length mismatch (data={}, scales={}, expected {exp_bytes}/0)",
+                    data.len(),
+                    scales_f16.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(n_elements);
+            for chunk in data.chunks_exact(2) {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                if bf16_is_non_finite(bits) {
+                    return Err(Error::Validation(format!(
+                        "MKKV BF16 payload contains non-finite value (0x{bits:04x})"
+                    )));
+                }
+                out.push(bits);
+            }
+            Ok(out)
+        }
+        KvQuantKind::Int8Group32 => {
+            if !n_elements.is_multiple_of(32) {
+                return Err(Error::Validation(
+                    "MKKV int8_g32 n_elements must be divisible by 32".into(),
+                ));
+            }
+            let n_groups = n_elements / 32;
+            let exp_scales = n_groups
+                .checked_mul(2)
+                .ok_or_else(|| Error::Validation("MKKV int8_g32 scales overflow".into()))?;
+            if data.len() != n_elements || scales_f16.len() != exp_scales {
+                return Err(Error::Validation(format!(
+                    "MKKV int8_g32 buffer length mismatch (data={}, scales={}, expected {n_elements}/{exp_scales})",
+                    data.len(),
+                    scales_f16.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(n_elements);
+            for (grp, sb) in data.chunks_exact(32).zip(scales_f16.chunks_exact(2)) {
+                let s_bits = u16::from_le_bytes([sb[0], sb[1]]);
+                if (s_bits & 0x8000) != 0 {
+                    return Err(Error::Validation(format!(
+                        "MKKV int8_g32 scale contains negative FP16 value (0x{s_bits:04x})"
+                    )));
+                }
+                if f16_is_non_finite(s_bits) {
+                    return Err(Error::Validation(format!(
+                        "MKKV int8_g32 scale contains non-finite FP16 value (0x{s_bits:04x})"
+                    )));
+                }
+                let scale = f16_to_f32(s_bits);
+                for &b in grp {
+                    let q = b as i8;
+                    if q == i8::MIN {
+                        return Err(Error::Validation(
+                            "MKKV int8_g32 contains non-canonical quantized value -128".into(),
+                        ));
+                    }
+                    if s_bits == 0 && q != 0 {
+                        return Err(Error::Validation(format!(
+                            "MKKV int8_g32 has zero scale with non-zero quantized element {q}"
+                        )));
+                    }
+                    let v = (q as f32) * scale;
+                    if !v.is_finite() {
+                        return Err(Error::Validation(
+                            "MKKV int8_g32 dequantized non-finite value".into(),
+                        ));
+                    }
+                    let bf = f32_to_bf16(v);
+                    if bf16_is_non_finite(bf) {
+                        return Err(Error::Validation(
+                            "MKKV int8_g32 BF16 conversion overflowed to non-finite".into(),
+                        ));
+                    }
+                    out.push(bf);
+                }
+            }
+            Ok(out)
+        }
+        KvQuantKind::Int4Group32 => {
+            if !n_elements.is_multiple_of(32) {
+                return Err(Error::Validation(
+                    "MKKV int4_g32 n_elements must be divisible by 32".into(),
+                ));
+            }
+            let n_groups = n_elements / 32;
+            let exp_scales = n_groups
+                .checked_mul(2)
+                .ok_or_else(|| Error::Validation("MKKV int4_g32 scales overflow".into()))?;
+            if data.len() != n_elements / 2 || scales_f16.len() != exp_scales {
+                return Err(Error::Validation(format!(
+                    "MKKV int4_g32 buffer length mismatch (data={}, scales={}, expected {}/{exp_scales})",
+                    data.len(),
+                    scales_f16.len(),
+                    n_elements / 2
+                )));
+            }
+            let mut out = Vec::with_capacity(n_elements);
+            for (grp, sb) in data.chunks_exact(16).zip(scales_f16.chunks_exact(2)) {
+                let s_bits = u16::from_le_bytes([sb[0], sb[1]]);
+                if f16_is_non_finite(s_bits) {
+                    return Err(Error::Validation(format!(
+                        "MKKV int4_g32 scale contains non-finite FP16 value (0x{s_bits:04x})"
+                    )));
+                }
+                let scale = f16_to_f32(s_bits);
+                for &packed in grp {
+                    let lo = ((packed as i8) << 4) >> 4;
+                    let hi = (packed as i8) >> 4;
+                    let v0 = (lo as f32) * scale;
+                    let v1 = (hi as f32) * scale;
+                    if !v0.is_finite() || !v1.is_finite() {
+                        return Err(Error::Validation(
+                            "MKKV int4_g32 dequantized non-finite value".into(),
+                        ));
+                    }
+                    let b0 = f32_to_bf16(v0);
+                    let b1 = f32_to_bf16(v1);
+                    if bf16_is_non_finite(b0) || bf16_is_non_finite(b1) {
+                        return Err(Error::Validation(
+                            "MKKV int4_g32 BF16 conversion overflowed to non-finite".into(),
+                        ));
+                    }
+                    out.push(b0);
+                    out.push(b1);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Dequantize one packed `MKKV` tensor directly into finite IEEE-754 binary16 (FP16) `u16` bits
+/// without allocating an intermediate FP32 buffer. Fails closed if any value overflows FP16.
+pub fn dequantize_mkkv_tensor_to_f16(
+    data: &[u8],
+    scales_f16: &[u8],
+    quant: KvQuantKind,
+    n_elements: usize,
+) -> Result<Vec<u16>> {
+    match quant {
+        KvQuantKind::Bf16 => {
+            let exp_bytes = n_elements
+                .checked_mul(2)
+                .ok_or_else(|| Error::Validation("MKKV bf16 size overflow".into()))?;
+            if data.len() != exp_bytes || !scales_f16.is_empty() {
+                return Err(Error::Validation(format!(
+                    "MKKV bf16 buffer length mismatch (data={}, scales={}, expected {exp_bytes}/0)",
+                    data.len(),
+                    scales_f16.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(n_elements);
+            for chunk in data.chunks_exact(2) {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                if bf16_is_non_finite(bits) {
+                    return Err(Error::Validation(format!(
+                        "MKKV BF16 payload contains non-finite value (0x{bits:04x})"
+                    )));
+                }
+                let h = f32_to_f16(bf16_to_f32(bits));
+                if f16_is_non_finite(h) {
+                    return Err(Error::Validation(format!(
+                        "MKKV BF16 value (0x{bits:04x}) overflowed FP16"
+                    )));
+                }
+                out.push(h);
+            }
+            Ok(out)
+        }
+        KvQuantKind::Int8Group32 => {
+            if !n_elements.is_multiple_of(32) {
+                return Err(Error::Validation(
+                    "MKKV int8_g32 n_elements must be divisible by 32".into(),
+                ));
+            }
+            let n_groups = n_elements / 32;
+            let exp_scales = n_groups
+                .checked_mul(2)
+                .ok_or_else(|| Error::Validation("MKKV int8_g32 scales overflow".into()))?;
+            if data.len() != n_elements || scales_f16.len() != exp_scales {
+                return Err(Error::Validation(format!(
+                    "MKKV int8_g32 buffer length mismatch (data={}, scales={}, expected {n_elements}/{exp_scales})",
+                    data.len(),
+                    scales_f16.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(n_elements);
+            for (grp, sb) in data.chunks_exact(32).zip(scales_f16.chunks_exact(2)) {
+                let s_bits = u16::from_le_bytes([sb[0], sb[1]]);
+                if (s_bits & 0x8000) != 0 {
+                    return Err(Error::Validation(format!(
+                        "MKKV int8_g32 scale contains negative FP16 value (0x{s_bits:04x})"
+                    )));
+                }
+                if f16_is_non_finite(s_bits) {
+                    return Err(Error::Validation(format!(
+                        "MKKV int8_g32 scale contains non-finite FP16 value (0x{s_bits:04x})"
+                    )));
+                }
+                let scale = f16_to_f32(s_bits);
+                for &b in grp {
+                    let q = b as i8;
+                    if q == i8::MIN {
+                        return Err(Error::Validation(
+                            "MKKV int8_g32 contains non-canonical quantized value -128".into(),
+                        ));
+                    }
+                    if s_bits == 0 && q != 0 {
+                        return Err(Error::Validation(format!(
+                            "MKKV int8_g32 has zero scale with non-zero quantized element {q}"
+                        )));
+                    }
+                    let v = (q as f32) * scale;
+                    if !v.is_finite() {
+                        return Err(Error::Validation(
+                            "MKKV int8_g32 dequantized non-finite value".into(),
+                        ));
+                    }
+                    let h = f32_to_f16(v);
+                    if f16_is_non_finite(h) {
+                        return Err(Error::Validation(
+                            "MKKV int8_g32 FP16 conversion overflowed to non-finite".into(),
+                        ));
+                    }
+                    out.push(h);
+                }
+            }
+            Ok(out)
+        }
+        KvQuantKind::Int4Group32 => {
+            if !n_elements.is_multiple_of(32) {
+                return Err(Error::Validation(
+                    "MKKV int4_g32 n_elements must be divisible by 32".into(),
+                ));
+            }
+            let n_groups = n_elements / 32;
+            let exp_scales = n_groups
+                .checked_mul(2)
+                .ok_or_else(|| Error::Validation("MKKV int4_g32 scales overflow".into()))?;
+            if data.len() != n_elements / 2 || scales_f16.len() != exp_scales {
+                return Err(Error::Validation(format!(
+                    "MKKV int4_g32 buffer length mismatch (data={}, scales={}, expected {}/{exp_scales})",
+                    data.len(),
+                    scales_f16.len(),
+                    n_elements / 2
+                )));
+            }
+            let mut out = Vec::with_capacity(n_elements);
+            for (grp, sb) in data.chunks_exact(16).zip(scales_f16.chunks_exact(2)) {
+                let s_bits = u16::from_le_bytes([sb[0], sb[1]]);
+                if f16_is_non_finite(s_bits) {
+                    return Err(Error::Validation(format!(
+                        "MKKV int4_g32 scale contains non-finite FP16 value (0x{s_bits:04x})"
+                    )));
+                }
+                let scale = f16_to_f32(s_bits);
+                for &packed in grp {
+                    let lo = ((packed as i8) << 4) >> 4;
+                    let hi = (packed as i8) >> 4;
+                    let v0 = (lo as f32) * scale;
+                    let v1 = (hi as f32) * scale;
+                    if !v0.is_finite() || !v1.is_finite() {
+                        return Err(Error::Validation(
+                            "MKKV int4_g32 dequantized non-finite value".into(),
+                        ));
+                    }
+                    let h0 = f32_to_f16(v0);
+                    let h1 = f32_to_f16(v1);
+                    if f16_is_non_finite(h0) || f16_is_non_finite(h1) {
+                        return Err(Error::Validation(
+                            "MKKV int4_g32 FP16 conversion overflowed to non-finite".into(),
+                        ));
+                    }
+                    out.push(h0);
+                    out.push(h1);
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Dequantize a single `MkkvLayer` directly into finite BF16 `(K, V)` `u16` bit vectors.
+pub fn dequantize_mkkv_layer_to_bf16(
+    layer: &MkkvLayer,
+    page_quant: KvQuantKind,
+    n_tokens: u32,
+    n_kv_heads: u16,
+) -> Result<(Vec<u16>, Vec<u16>)> {
+    let eff_quant = layer.effective_quant(page_quant);
+    let n_el = (n_tokens as usize)
+        .checked_mul(n_kv_heads as usize)
+        .and_then(|v| v.checked_mul(layer.head_dim as usize))
+        .ok_or_else(|| Error::Validation("MKKV layer element count overflow".into()))?;
+    let k = dequantize_mkkv_tensor_to_bf16(&layer.k_data, &layer.k_scales_f16, eff_quant, n_el)?;
+    let v = dequantize_mkkv_tensor_to_bf16(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?;
+    Ok((k, v))
+}
+
+/// Dequantize a single `MkkvLayer` directly into finite FP16 `(K, V)` `u16` bit vectors.
+pub fn dequantize_mkkv_layer_to_f16(
+    layer: &MkkvLayer,
+    page_quant: KvQuantKind,
+    n_tokens: u32,
+    n_kv_heads: u16,
+) -> Result<(Vec<u16>, Vec<u16>)> {
+    let eff_quant = layer.effective_quant(page_quant);
+    let n_el = (n_tokens as usize)
+        .checked_mul(n_kv_heads as usize)
+        .and_then(|v| v.checked_mul(layer.head_dim as usize))
+        .ok_or_else(|| Error::Validation("MKKV layer element count overflow".into()))?;
+    let k = dequantize_mkkv_tensor_to_f16(&layer.k_data, &layer.k_scales_f16, eff_quant, n_el)?;
+    let v = dequantize_mkkv_tensor_to_f16(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?;
+    Ok((k, v))
+}
+
 /// Dequantize all layers in an `MkkvPage` into finite FP32 `(layers_k, layers_v)`.
 pub fn dequantize_mkkv_page_to_f32(page: &MkkvPage) -> Result<DecodedMkkvPage> {
     let mut layers_k = Vec::with_capacity(page.layers.len());

@@ -1973,6 +1973,277 @@ static void test_official_conformance_suite(void) {
            n_pos, n_neg, n_rope, n_sec);
 }
 
+static uint32_t ref_crc32_bitbybit(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    size_t i;
+    int bit;
+    for (i = 0u; i < len; ++i) {
+        crc ^= (uint32_t)data[i];
+        for (bit = 0; bit < 8; ++bit) {
+            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
+            crc = (crc >> 1u) ^ (0xEDB88320u & mask);
+        }
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static void ref_sha256_scalar_only(const uint8_t *data, size_t len, uint8_t out[32]) {
+    uint32_t st[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint8_t tail[128];
+    size_t full_blocks = len / 64u;
+    size_t rem = len % 64u;
+    size_t bi, pad_len;
+    uint64_t total_bits = (uint64_t)len * 8u;
+    unsigned int i;
+
+    for (bi = 0u; bi < full_blocks; ++bi) {
+        mk_sha256_transform_scalar(st, data + bi * 64u);
+    }
+    memset(tail, 0, sizeof(tail));
+    if (rem > 0u) {
+        memcpy(tail, data + full_blocks * 64u, rem);
+    }
+    tail[rem] = 0x80u;
+    pad_len = (rem < 56u) ? 64u : 128u;
+    for (i = 0u; i < 8u; ++i) {
+        tail[pad_len - 8u + i] = (uint8_t)((total_bits >> (56u - i * 8u)) & 0xFFu);
+    }
+    mk_sha256_transform_scalar(st, tail);
+    if (pad_len == 128u) {
+        mk_sha256_transform_scalar(st, tail + 64u);
+    }
+    for (i = 0u; i < 8u; ++i) {
+        out[i * 4u]      = (uint8_t)((st[i] >> 24u) & 0xFFu);
+        out[i * 4u + 1u] = (uint8_t)((st[i] >> 16u) & 0xFFu);
+        out[i * 4u + 2u] = (uint8_t)((st[i] >> 8u)  & 0xFFu);
+        out[i * 4u + 3u] = (uint8_t)(st[i] & 0xFFu);
+    }
+}
+
+static void test_hw_hash_slicing_crc32_and_direct_bf16_f16_dequant(void) {
+    /* 1. Slicing-by-8 CRC32 bit-exact parity vs bit-by-bit reference across all
+     *    lengths 0..130, unaligned offsets +0..+7, split chunks, and 2 MiB buffer. */
+    {
+        const size_t big_len = 2u * 1024u * 1024u + 37u;
+        uint8_t *buf = (uint8_t *)malloc(big_len);
+        size_t i, len, off;
+        uint32_t rng = 0xC0FFEE42u;
+        MK_ASSERT(buf != NULL);
+        for (i = 0u; i < big_len; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            buf[i] = (uint8_t)(rng >> 24u);
+        }
+        for (len = 0u; len <= 130u; ++len) {
+            uint32_t exp_crc = ref_crc32_bitbybit(buf, len);
+            MK_ASSERT_EQ_U32(mk_crc32(buf, len), exp_crc);
+            if (len >= 8u) {
+                for (off = 1u; off < 8u; ++off) {
+                    MK_ASSERT_EQ_U32(
+                        mk_crc32(buf + off, len - off),
+                        ref_crc32_bitbybit(buf + off, len - off));
+                }
+            }
+        }
+        /* Chunked CRC32 update parity (mk_crc32_update takes & returns finalized CRC32 seeded with 0u) */
+        {
+            uint32_t c_full = mk_crc32(buf, big_len);
+            uint32_t c_ref  = ref_crc32_bitbybit(buf, big_len);
+            uint32_t c_st   = 0u;
+            MK_ASSERT_EQ_U32(c_full, c_ref);
+            c_st = mk_crc32_update(c_st, buf, 1u);
+            c_st = mk_crc32_update(c_st, buf + 1u, 7u);
+            c_st = mk_crc32_update(c_st, buf + 8u, 119u);
+            c_st = mk_crc32_update(c_st, buf + 127u, big_len - 127u);
+            MK_ASSERT_EQ_U32(c_st, c_ref);
+        }
+
+        /* 2. Hardware SHA-256 (SHA-NI / ARM64 SHA2) vs scalar C11 bit-exact parity
+         *    across empty, boundary block sizes, multi-block, 2 MiB, and streaming splits. */
+        {
+            const size_t test_lens[] = {
+                0u, 1u, 2u, 55u, 56u, 57u, 63u, 64u, 65u, 127u, 128u, 129u,
+                197u, 4096u, 65537u, big_len
+            };
+            size_t ti;
+            for (ti = 0u; ti < sizeof(test_lens) / sizeof(test_lens[0]); ++ti) {
+                uint8_t got[32], exp[32];
+                size_t tl = test_lens[ti];
+                mk_sha256(buf, tl, got);
+                ref_sha256_scalar_only(buf, tl, exp);
+                MK_ASSERT(memcmp(got, exp, 32u) == 0);
+            }
+            /* Multi-chunk streaming SHA-256 parity */
+            {
+                mk_sha256_ctx_t ctx;
+                uint8_t got[32], exp[32];
+                mk_sha256_init(&ctx);
+                mk_sha256_update(&ctx, buf, 1u);
+                mk_sha256_update(&ctx, buf + 1u, 63u);
+                mk_sha256_update(&ctx, buf + 64u, 129u);
+                mk_sha256_update(&ctx, buf + 193u, 4096u);
+                mk_sha256_update(&ctx, buf + 4289u, big_len - 4289u);
+                mk_sha256_final(&ctx, got);
+                ref_sha256_scalar_only(buf, big_len, exp);
+                MK_ASSERT(memcmp(got, exp, 32u) == 0);
+            }
+        }
+        free(buf);
+    }
+
+    /* 3. Direct BF16 & F16 MKKV dequantization helpers: bit-exact parity vs FP32+round
+     *    and strict fail-closed rejection on FP16 overflow & BF16 NaN. */
+    {
+        float k0[2u * 2u * 512u], v0[2u * 2u * 512u];
+        float k1[2u * 2u * 512u], v1[2u * 2u * 512u];
+        float k2[2u * 2u * 512u], v2[2u * 2u * 512u];
+        float k3[2u * 2u * 512u], v3[2u * 2u * 512u];
+        mk_mkkv_layer_input_t inputs[4];
+        uint32_t rng = 9991u;
+        size_t i, n_el = 2u * 2u * 512u;
+        uint8_t *blob = NULL;
+        size_t blen = 0u;
+        mk_mkkv_page_t page;
+
+        for (i = 0u; i < n_el; ++i) {
+            k0[i] = mk_det_val(&rng, 2.0f); v0[i] = mk_det_val(&rng, 2.0f);
+            k1[i] = mk_det_val(&rng, 2.0f); v1[i] = mk_det_val(&rng, 2.0f);
+            k2[i] = mk_det_val(&rng, 2.0f); v2[i] = mk_det_val(&rng, 2.0f);
+            k3[i] = mk_det_val(&rng, 2.0f); v3[i] = mk_det_val(&rng, 2.0f);
+        }
+        inputs[0].layer_id = 5u;  inputs[0].head_dim = 512u; inputs[0].is_global = 1u;
+        inputs[0].quant = MK_MKKV_QUANT_BF16;     inputs[0].k_f32 = k0; inputs[0].v_f32 = v0;
+        inputs[1].layer_id = 11u; inputs[1].head_dim = 512u; inputs[1].is_global = 1u;
+        inputs[1].quant = MK_MKKV_QUANT_INT8_G32; inputs[1].k_f32 = k1; inputs[1].v_f32 = v1;
+        inputs[2].layer_id = 17u; inputs[2].head_dim = 512u; inputs[2].is_global = 1u;
+        inputs[2].quant = MK_MKKV_QUANT_INT4_G32; inputs[2].k_f32 = k2; inputs[2].v_f32 = v2;
+        inputs[3].layer_id = 23u; inputs[3].head_dim = 512u; inputs[3].is_global = 1u;
+        inputs[3].quant = MK_MKKV_QUANT_INT8_G32; inputs[3].k_f32 = k3; inputs[3].v_f32 = v3;
+
+        MK_ASSERT_STATUS(
+            mk_mkkv_encode_v2(MK_SCOPE_FA_5_11_17_23, 2u, 2u, inputs, 4u, 1, &blob, &blen),
+            MK_OK);
+        MK_ASSERT_STATUS(mk_mkkv_parse(blob, blen, 1, &page), MK_OK);
+
+        for (i = 0u; i < 4u; ++i) {
+            float ref_k[2u * 2u * 512u], ref_v[2u * 2u * 512u];
+            uint16_t got_k_bf16[2u * 2u * 512u], got_v_bf16[2u * 2u * 512u];
+            uint16_t got_k_f16[2u * 2u * 512u],  got_v_f16[2u * 2u * 512u];
+            size_t j;
+
+            MK_ASSERT_STATUS(mk_mkkv_dequantize_layer(&page, i, ref_k, ref_v, n_el), MK_OK);
+            MK_ASSERT_STATUS(mk_mkkv_dequantize_layer_to_bf16(&page, i, got_k_bf16, got_v_bf16, n_el), MK_OK);
+            MK_ASSERT_STATUS(mk_mkkv_dequantize_layer_to_f16(&page, i, got_k_f16, got_v_f16, n_el), MK_OK);
+            for (j = 0u; j < n_el; ++j) {
+                uint16_t exp_bf_k = 0u, exp_bf_v = 0u, exp_f16_k = 0u, exp_f16_v = 0u;
+                MK_ASSERT_STATUS(mk_f32_to_bf16_finite(ref_k[j], &exp_bf_k), MK_OK);
+                MK_ASSERT_STATUS(mk_f32_to_bf16_finite(ref_v[j], &exp_bf_v), MK_OK);
+                MK_ASSERT_STATUS(mk_f32_to_f16_finite(ref_k[j], &exp_f16_k), MK_OK);
+                MK_ASSERT_STATUS(mk_f32_to_f16_finite(ref_v[j], &exp_f16_v), MK_OK);
+                MK_ASSERT(got_k_bf16[j] == exp_bf_k);
+                MK_ASSERT(got_v_bf16[j] == exp_bf_v);
+                MK_ASSERT(got_k_f16[j]  == exp_f16_k);
+                MK_ASSERT(got_v_f16[j]  == exp_f16_v);
+            }
+        }
+
+        /* Buffer too small fails closed */
+        {
+            uint16_t tiny[4];
+            MK_ASSERT_STATUS(
+                mk_mkkv_dequantize_layer_to_bf16(&page, 0u, tiny, tiny, 4u),
+                MK_ERR_BUFFER_TOO_SMALL);
+            MK_ASSERT_STATUS(
+                mk_mkkv_dequantize_layer_to_f16(&page, 0u, tiny, tiny, 4u),
+                MK_ERR_BUFFER_TOO_SMALL);
+        }
+
+        /* FP16 overflow (> 65504.0f) fails closed on _to_f16 while _to_bf16 succeeds! */
+        {
+            uint16_t big_bf16 = 0u;
+            uint8_t raw_bf16[2];
+            uint16_t out_bf16 = 0u, out_f16 = 0u;
+            MK_ASSERT_STATUS(mk_f32_to_bf16_finite(100000.0f, &big_bf16), MK_OK);
+            raw_bf16[0] = (uint8_t)(big_bf16 & 0xFFu);
+            raw_bf16[1] = (uint8_t)((big_bf16 >> 8u) & 0xFFu);
+            MK_ASSERT_STATUS(
+                mk_mkkv_dequantize_tensor_to_bf16(raw_bf16, 2u, NULL, 0u, MK_MKKV_QUANT_BF16, 1u, &out_bf16),
+                MK_OK);
+            MK_ASSERT(out_bf16 == big_bf16);
+            MK_ASSERT_STATUS(
+                mk_mkkv_dequantize_tensor_to_f16(raw_bf16, 2u, NULL, 0u, MK_MKKV_QUANT_BF16, 1u, &out_f16),
+                MK_ERR_NON_FINITE);
+
+            /* BF16 NaN rejected by both */
+            raw_bf16[0] = 0xC0u;
+            raw_bf16[1] = 0x7Fu;
+            MK_ASSERT_STATUS(
+                mk_mkkv_dequantize_tensor_to_bf16(raw_bf16, 2u, NULL, 0u, MK_MKKV_QUANT_BF16, 1u, &out_bf16),
+                MK_ERR_NON_FINITE);
+            MK_ASSERT_STATUS(
+                mk_mkkv_dequantize_tensor_to_f16(raw_bf16, 2u, NULL, 0u, MK_MKKV_QUANT_BF16, 1u, &out_f16),
+                MK_ERR_NON_FINITE);
+        }
+
+        mk_mkkv_page_free(&page);
+        mk_free(blob);
+    }
+
+    /* 4. mk_verify_manifest_bundle_prehashed positive & mismatching prehashed CRC32/SHA-256. */
+    {
+        uint8_t *pb = NULL, *mb = NULL, *rb = NULL;
+        size_t pl = 0u, ml = 0u, rl = 0u;
+        uint32_t crc;
+        uint8_t sha[32], bad_sha[32];
+        char sha_hex[65];
+        mk_bundle_policy_t pol;
+
+        MK_ASSERT_STATUS(
+            mk_read_file_confined(g_conformance_dir, "security/bound_page.mkkv",
+                                  MK_MAX_PAGE_BYTES, &pb, &pl),
+            MK_OK);
+        MK_ASSERT_STATUS(
+            mk_read_file_confined(g_conformance_dir, "security/bound_page.manifest.json",
+                                  MK_MAX_MANIFEST_BYTES, &mb, &ml),
+            MK_OK);
+        MK_ASSERT_STATUS(
+            mk_read_file_confined(g_conformance_dir, "security/bound_page.raw",
+                                  MK_MAX_MANIFEST_BYTES, &rb, &rl),
+            MK_OK);
+
+        crc = mk_crc32(pb, pl);
+        mk_sha256(pb, pl, sha);
+        mk_hex_encode(sha, 32u, sha_hex);
+
+        memset(&pol, 0, sizeof(pol));
+        pol.check_crc32 = 1;
+        pol.expected_crc32 = crc;
+        pol.expected_page_sha256 = sha_hex;
+        pol.require_manifest = 1;
+        pol.require_checksum = 1;
+
+        MK_ASSERT_STATUS(
+            mk_verify_manifest_bundle_prehashed(pb, pl, 1, crc, sha, mb, ml, rb, rl, 1, &pol, NULL),
+            MK_OK);
+        /* Mismatching prehashed CRC32 fails closed */
+        MK_ASSERT_STATUS(
+            mk_verify_manifest_bundle_prehashed(pb, pl, 1, crc ^ 1u, sha, mb, ml, rb, rl, 1, &pol, NULL),
+            MK_ERR_CRC_MISMATCH);
+        /* Mismatching prehashed SHA-256 fails closed */
+        memcpy(bad_sha, sha, 32u);
+        bad_sha[0] ^= 0xFFu;
+        MK_ASSERT_STATUS(
+            mk_verify_manifest_bundle_prehashed(pb, pl, 1, crc, bad_sha, mb, ml, rb, rl, 1, &pol, NULL),
+            MK_ERR_DIGEST_MISMATCH);
+
+        mk_free(pb);
+        mk_free(mb);
+        mk_free(rb);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *env_dir = getenv("MONGRELKV_CONFORMANCE_DIR");
     int i;
@@ -1996,6 +2267,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_adversarial_negatives_fail_closed);
     RUN_TEST(test_confined_posix_loader);
     RUN_TEST(test_official_conformance_suite);
+    RUN_TEST(test_hw_hash_slicing_crc32_and_direct_bf16_f16_dequant);
 
     printf("C11 tests: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;

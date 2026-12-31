@@ -38,6 +38,7 @@ from mongrelkv import (
     KvQuantKind,
     MongrelKVCompatibilityError,
     MongrelKVIntegrityError,
+    MongrelKVPage,
     MongrelKVSecurityError,
     MongrelKVValidationError,
     Qwen4GdnState,
@@ -47,6 +48,7 @@ from mongrelkv import (
     Qwen4LayerRow,
     Qwen4LayerState,
     Qwen4StatePage,
+    bf16_bytes_to_f32,
     canonical_manifest_signing_bytes,
     compute_base_vo_fingerprint,
     compute_combined_page_checksum,
@@ -64,6 +66,7 @@ from mongrelkv import (
     encode_mkkv_v2,
     escape_standard_cache_salt,
     extract_chat_system_prompt,
+    f32_to_bf16_bytes,
     resolve_local_model_base_fingerprint,
     load_mongrelkv_page,
     parse_chsp,
@@ -1359,6 +1362,193 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
         bad_wire[152 + 24 : 152 + 28] = (0).to_bytes(4, "little")
         with self.assertRaisesRegex(MongrelKVValidationError, "idx_hd == 0"):
             parse_mhsp(bytes(bad_wire))
+
+    def test_lazy_decode_zero_copy_and_dedup_optimizations(self):
+        # 1. Zero-copy parse_mkkv(..., decode_tensors=False) across BF16, INT8_G32, INT4_G32, and v2 mixed.
+        layers_kv = _build_rust_parity_mkkv_layers()
+        blobs = [
+            (
+                "v1_bf16",
+                encode_mkkv_v1(
+                    scope="fa_5_11_17_23",
+                    quant=KvQuantKind.BF16,
+                    n_tokens=2,
+                    layers_kv=layers_kv,
+                    strict_bolt_geometry=True,
+                ),
+            ),
+            (
+                "v1_int8",
+                encode_mkkv_v1(
+                    scope="fa_5_11_17_23",
+                    quant=KvQuantKind.INT8_G32,
+                    n_tokens=2,
+                    layers_kv=layers_kv,
+                    strict_bolt_geometry=True,
+                ),
+            ),
+            (
+                "v1_int4",
+                encode_mkkv_v1(
+                    scope="fa_5_11_17_23",
+                    quant=KvQuantKind.INT4_G32,
+                    n_tokens=2,
+                    layers_kv=layers_kv,
+                    strict_bolt_geometry=True,
+                ),
+            ),
+            (
+                "v2_mixed",
+                encode_mkkv_v2(
+                    scope="fa_5_11_17_23",
+                    n_tokens=2,
+                    layers_kv=layers_kv,
+                    layer_quants={
+                        5: KvQuantKind.INT4_G32,
+                        11: KvQuantKind.INT4_G32,
+                        17: KvQuantKind.BF16,
+                        23: KvQuantKind.INT8_G32,
+                    },
+                    strict_bolt_geometry=True,
+                ),
+            ),
+        ]
+        for label, blob in blobs:
+            eager = parse_mkkv(blob, strict_bolt_geometry=True, decode_tensors=True)
+            lazy = parse_mkkv(blob, strict_bolt_geometry=True, decode_tensors=False)
+            self.assertTrue(eager.has_decoded_tensors, label)
+            self.assertFalse(lazy.has_decoded_tensors, label)
+            self.assertEqual(lazy.version, eager.version, label)
+            self.assertEqual(lazy.scope, eager.scope, label)
+            self.assertEqual(lazy.n_tokens, eager.n_tokens, label)
+            self.assertEqual(lazy.n_kv_heads, eager.n_kv_heads, label)
+            self.assertEqual(len(lazy.layers), len(eager.layers), label)
+            for l_eager, l_lazy in zip(eager.layers, lazy.layers):
+                self.assertIsNone(l_lazy.k)
+                self.assertIsNone(l_lazy.v)
+                self.assertIsInstance(l_lazy.k_data, memoryview)
+                self.assertIsInstance(l_lazy.v_data, memoryview)
+                k_dq, v_dq = l_lazy.dequantize(lazy.n_tokens, lazy.n_kv_heads)
+                np.testing.assert_array_equal(k_dq, l_eager.k)
+                np.testing.assert_array_equal(v_dq, l_eager.v)
+
+            # parse_mongrelkv_page forwards decode_tensors=False.
+            lazy_disp = parse_mongrelkv_page(
+                blob, strict_bolt_geometry=True, decode_tensors=False
+            )
+            self.assertIsInstance(lazy_disp, MongrelKVPage)
+            self.assertFalse(lazy_disp.has_decoded_tensors)
+
+        # 2. decode_tensors=False remains 100% fail-closed on non-finite BF16 and bad INT8/INT4 blocks.
+        bf16_bad = bytearray(blobs[0][1])
+        # Inject BF16 qNaN (0x7FC0) into first K element after 20B header + 22B v1 descriptor.
+        bf16_bad[20 + 22 : 20 + 24] = b"\xc0\x7f"
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(bf16_bad), strict_bolt_geometry=True, decode_tensors=False)
+
+        int8_bad_q = bytearray(blobs[1][1])
+        # Inject non-canonical -128 (0x80) into first INT8 K element.
+        int8_bad_q[20 + 22] = 0x80
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(
+                bytes(int8_bad_q), strict_bolt_geometry=True, decode_tensors=False
+            )
+
+        # Verify ALL repo negative MKKV conformance fixtures fail closed with decode_tensors=False.
+        conf_dir = Path(__file__).resolve().parents[2] / "conformance"
+        if (conf_dir / "vectors.json").is_file():
+            vectors = json.loads((conf_dir / "vectors.json").read_text(encoding="utf-8"))
+            for item in vectors.get("negative", []):
+                if item.get("format") == "MKKV":
+                    raw = (conf_dir / item["path"]).read_bytes()
+                    with self.assertRaises(MongrelKVValidationError, msg=item["id"]):
+                        parse_mkkv(raw, strict_bolt_geometry=True, decode_tensors=False)
+
+        # 3. load_mongrelkv_page(..., decode_tensors=False) + deduplicated CRC32/SHA-256 verification.
+        v2_blob = blobs[3][1]
+        raw_bytes = b"evidence-for-dedup-hash"
+        hmac_key = b"dedup-hmac-key"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_path = root / "doc.mkkv"
+            r_path = root / "doc.raw"
+            m_path = root / "doc.manifest.json"
+            p_path.write_bytes(v2_blob)
+            r_path.write_bytes(raw_bytes)
+            manifest = {
+                "memory_id": 1,
+                "revision_id": 1,
+                "parent_id": None,
+                "lineage_id": 1,
+                "principal_scope": [1, 1],
+                "policy_generation": 1,
+                "transaction_generation": 1,
+                "valid_from_ts": 0,
+                "valid_to_ts": 0,
+                "content_hash": compute_sha256_hex(raw_bytes),
+                "source_byte_ranges": [],
+                "tokenizer_fingerprint": "",
+                "token_ids": [],
+                "byte_token_map": [],
+                "embedder_fingerprint": "",
+                "representation_kind": "mongrel_kv",
+                "model_fingerprint": "",
+                "adapter_fingerprint": None,
+                "layer_set": [5, 11, 17, 23],
+                "shape": [4, 2, 2],
+                "dtype": "mixed_v2",
+                "quantization": "mixed_v2",
+                "position_contract": "rope_origin_0",
+                "payload_reference": "doc.mkkv",
+                "checksum": compute_combined_page_checksum(raw_bytes, v2_blob),
+            }
+            manifest["manifest_hmac_hex"] = sign_manifest_hmac(manifest, hmac_key)
+            m_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            loaded_lazy = load_mongrelkv_page(
+                p_path,
+                expected_crc32=compute_crc32(v2_blob),
+                expected_sha256=compute_sha256_hex(v2_blob),
+                hmac_key=hmac_key,
+                strict_bolt_geometry=True,
+                decode_tensors=False,
+            )
+            self.assertIsInstance(loaded_lazy.page, MongrelKVPage)
+            self.assertFalse(loaded_lazy.page.has_decoded_tensors)
+            self.assertEqual(loaded_lazy.crc32, compute_crc32(v2_blob))
+            self.assertEqual(loaded_lazy.sha256, compute_sha256_hex(v2_blob))
+
+            # Tampered CRC32, SHA-256, or raw sidecar still fails closed.
+            with self.assertRaises(MongrelKVIntegrityError):
+                load_mongrelkv_page(
+                    p_path,
+                    expected_crc32=compute_crc32(v2_blob) ^ 1,
+                    hmac_key=hmac_key,
+                    decode_tensors=False,
+                )
+            with self.assertRaises(MongrelKVIntegrityError):
+                load_mongrelkv_page(
+                    p_path,
+                    expected_sha256="0" * 64,
+                    hmac_key=hmac_key,
+                    decode_tensors=False,
+                )
+            r_path.write_bytes(b"tampered-raw")
+            with self.assertRaises(MongrelKVIntegrityError):
+                load_mongrelkv_page(p_path, hmac_key=hmac_key, decode_tensors=False)
+
+        # 4. bf16_bytes_to_f32 returns writable C-contiguous float32 array directly from memoryview.
+        vals = np.array([-3.5, -0.0, 0.0, 1.25, 65504.0, 1e20], dtype=np.float32)
+        bf16_raw = f32_to_bf16_bytes(vals)
+        arr = bf16_bytes_to_f32(memoryview(bf16_raw), (2, 3))
+        self.assertEqual(arr.dtype, np.float32)
+        self.assertEqual(arr.shape, (2, 3))
+        self.assertTrue(arr.flags.c_contiguous)
+        self.assertTrue(arr.flags.writeable)
+        arr[0, 0] = 42.0
+        self.assertEqual(arr[0, 0], 42.0)
+        with self.assertRaises(MongrelKVValidationError):
+            bf16_bytes_to_f32(memoryview(b"\x80\x7f"), (1,))
 
 
 if __name__ == "__main__":

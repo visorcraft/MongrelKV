@@ -269,10 +269,14 @@ class CascadeStatePage:
         return self.envelope.recurrent_quant
 
     def validate(self) -> None:
-        self.envelope.validate()
-        if self.envelope.magic != CHSP_MAGIC:
-            raise MongrelKVValidationError("CHSP envelope magic mismatch")
-        self.header.validate()
+        self._validate_inner(check_header=True, check_kv_bytes=True)
+
+    def _validate_inner(self, *, check_header: bool, check_kv_bytes: bool) -> None:
+        if check_header:
+            self.envelope.validate()
+            if self.envelope.magic != CHSP_MAGIC:
+                raise MongrelKVValidationError("CHSP envelope magic mismatch")
+            self.header.validate()
         if len(self.mamba_layers) != self.header.n_mamba:
             raise MongrelKVValidationError(
                 f"CHSP mamba layer count {len(self.mamba_layers)} != n_mamba {self.header.n_mamba}"
@@ -303,16 +307,17 @@ class CascadeStatePage:
                 raise MongrelKVValidationError(
                     f"CHSP attn layer {idx} K/V length ({len(layer.k_bytes)}/{len(layer.v_bytes)}) != {tensor_bytes}"
                 )
-            validate_hybrid_kv_bytes(
-                layer.k_bytes,
-                self.header.kv_type,
-                (n_pos, self.header.n_kv_heads, self.header.head_dim),
-            )
-            validate_hybrid_kv_bytes(
-                layer.v_bytes,
-                self.header.kv_type,
-                (n_pos, self.header.n_kv_heads, self.header.head_dim),
-            )
+            if check_kv_bytes:
+                validate_hybrid_kv_bytes(
+                    layer.k_bytes,
+                    self.header.kv_type,
+                    (n_pos, self.header.n_kv_heads, self.header.head_dim),
+                )
+                validate_hybrid_kv_bytes(
+                    layer.v_bytes,
+                    self.header.kv_type,
+                    (n_pos, self.header.n_kv_heads, self.header.head_dim),
+                )
         if self.last_hidden.shape != (self.header.hidden,):
             raise MongrelKVValidationError(
                 f"CHSP last_hidden shape {self.last_hidden.shape} != ({self.header.hidden},)"
@@ -461,9 +466,12 @@ def parse_chsp(blob: bytes) -> CascadeStatePage:
             CascadeMambaLayer(conv_state=conv_state, ssm_state=ssm_state)
         )
     attn_layers: List[CascadeAttnLayer] = []
+    kv_shape = (envelope.n_pos, header.n_kv_heads, header.head_dim)
     for idx in range(header.n_attn):
         k_b = r.take(tensor_bytes, f"CHSP attn layer {idx} K")
         v_b = r.take(tensor_bytes, f"CHSP attn layer {idx} V")
+        validate_hybrid_kv_bytes(k_b, header.kv_type, kv_shape)
+        validate_hybrid_kv_bytes(v_b, header.kv_type, kv_shape)
         attn_layers.append(CascadeAttnLayer(k_bytes=k_b, v_bytes=v_b))
     last_hidden = r.f32_array(header.hidden, "CHSP last_hidden")
     r.expect_end("CHSP payload")
@@ -475,5 +483,5 @@ def parse_chsp(blob: bytes) -> CascadeStatePage:
         attn_layers=tuple(attn_layers),
         last_hidden=last_hidden,
     )
-    page.validate()
+    page._validate_inner(check_header=False, check_kv_bytes=False)
     return page

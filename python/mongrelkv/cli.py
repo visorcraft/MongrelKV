@@ -227,6 +227,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             expected_base_fingerprint=args.base_fingerprint,
             hmac_key=hmac_key,
             strict_bolt_geometry=args.strict_bolt_geometry,
+            decode_tensors=False,
         )
         # Only verify plaintext effective system prompt when explicitly provided;
         # digest-only verification (`--system-prompt-sha256` without `--system-prompt`)
