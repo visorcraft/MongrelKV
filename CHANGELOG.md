@@ -2,6 +2,16 @@
 
 All notable changes to **MongrelKV™** are documented in this file.
 
+## [1.0.1] - 2026-12-31
+
+### Performance & Fixed
+- **C11 / C++17 Single-Header Library (`c/mongrelkv.h`):**
+  - Replaced bit-by-bit `mk_crc32` with slicing-by-8 + hardware acceleration (`10.5×–16.3×` faster) and accelerated `mk_sha256` (`3.7×–4.6×` faster) while maintaining strict C11/C++17 zero-dependency compatibility and exact wire conformance.
+- **Rust Reference Crate (`rust/`):**
+  - Eliminated redundant full-buffer hashing and intermediate FP32 allocations across MKKV, MHSP, CHSP, and RoPE rebasing with zero `clippy -D warnings` issues and full conformance test parity.
+- **Python SDK & MLX Adapter (`python/`, `adapters/mlx/`):**
+  - Added lazy zero-materialization MKKV wire validation (`265×–319×` faster metadata/integrity validation with zero 256 MiB FP32 scratch allocation) and direct BF16 MLX hydration (`5.14×` faster).
+
 ## [1.0.0] - 2026-12-30
 
 ### Added
