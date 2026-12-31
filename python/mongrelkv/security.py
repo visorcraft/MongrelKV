@@ -354,7 +354,7 @@ def encode_hybrid_kv_tensor(arr: np.ndarray, kv_type: Union[int, IntEnum]) -> by
 
 
 def validate_hybrid_kv_bytes(
-    raw: bytes,
+    raw: Union[bytes, bytearray, memoryview],
     kv_type: Union[int, IntEnum],
     shape: Tuple[int, int, int],
 ) -> None:
@@ -385,13 +385,13 @@ def validate_hybrid_kv_bytes(
             f"Hybrid Q8_0 KV length {len(raw)} != expected {exp_bytes}"
         )
     buf = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, 34)
-    scales_u16 = np.ascontiguousarray(buf[:, :2]).view("<u2").reshape(-1)
-    if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
+    # In LE IEEE-754 binary16, exponent bits 0x7C00 live exclusively in byte 1.
+    if np.any((buf[:, 1] & np.uint8(0x7C)) == np.uint8(0x7C)):
         raise MongrelKVValidationError("Hybrid Q8_0 KV contains non-finite FP16 scale")
 
 
 def decode_hybrid_kv_tensor(
-    raw: bytes,
+    raw: Union[bytes, bytearray, memoryview],
     kv_type: Union[int, IntEnum],
     shape: Tuple[int, int, int],
 ) -> np.ndarray:
@@ -515,8 +515,107 @@ def quantize_recurrent_state(
     return bytes(out)
 
 
+def _validate_f32_bytes_finite(
+    raw: Union[bytes, bytearray, memoryview],
+    n_elements: int,
+    what: str = "FP32 payload",
+) -> None:
+    """Validate LE FP32 bytes contain only finite values with zero FP32 allocation."""
+    if n_elements < 0:
+        raise MongrelKVValidationError(f"{what} negative element count {n_elements}")
+    exp_len = n_elements * 4
+    if len(raw) != exp_len:
+        raise MongrelKVValidationError(
+            f"{what} length {len(raw)} != expected {exp_len}"
+        )
+    if n_elements == 0:
+        return
+    u32 = np.frombuffer(raw, dtype="<u4")
+    if np.any((u32 & np.uint32(0x7F800000)) == np.uint32(0x7F800000)):
+        raise MongrelKVValidationError(f"{what} contains non-finite FP32 value")
+
+
+def validate_recurrent_state_bytes(
+    raw: Union[bytes, bytearray, memoryview],
+    n_elements: int,
+    quant: HybridRecurrentQuant,
+    what: str = "recurrent state",
+) -> None:
+    """Validate MHSP/CHSP recurrent state wire bytes with zero FP32 allocation (fail closed)."""
+    if not isinstance(quant, HybridRecurrentQuant):
+        raise MongrelKVValidationError(f"Unsupported recurrent quant {quant!r}")
+    exp_len = quant.encoded_byte_len(n_elements, what)
+    if len(raw) != exp_len:
+        raise MongrelKVValidationError(
+            f"{what} length {len(raw)} != expected {exp_len} for {quant.label}"
+        )
+    if n_elements == 0:
+        return
+    if quant == HybridRecurrentQuant.FP32:
+        _validate_f32_bytes_finite(raw, n_elements, what)
+        return
+    if quant == HybridRecurrentQuant.BF16:
+        u16 = np.frombuffer(raw, dtype="<u2")
+        if np.any((u16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+            raise MongrelKVValidationError(f"{what} BF16 payload contains non-finite value")
+        return
+    if quant != HybridRecurrentQuant.INT8_G32:
+        raise MongrelKVValidationError(f"Unsupported recurrent quant {quant!r}")
+
+    n_full = n_elements // HYBRID_RECURRENT_GROUP_SIZE
+    tail = n_elements % HYBRID_RECURRENT_GROUP_SIZE
+    cursor = 0
+
+    if n_full > 0:
+        full_bytes = n_full * (2 + HYBRID_RECURRENT_GROUP_SIZE)
+        buf = np.frombuffer(raw, dtype=np.uint8, count=full_bytes, offset=0).reshape(
+            n_full, 2 + HYBRID_RECURRENT_GROUP_SIZE
+        )
+        byte0 = buf[:, 0]
+        byte1 = buf[:, 1]
+        if np.any((byte1 & np.uint8(0x80)) != 0):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 contains negative FP16 scale"
+            )
+        if np.any((byte1 & np.uint8(0x7C)) == np.uint8(0x7C)):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 contains non-finite FP16 scale"
+            )
+        q_i8 = buf[:, 2:].view(np.int8)
+        if np.any(q_i8 == np.int8(-128)):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 contains non-canonical quantized value -128"
+            )
+        zero_scales = (byte0 == 0) & (byte1 == 0)
+        if np.any(zero_scales) and np.any(q_i8[zero_scales] != 0):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 has zero scale with non-zero quantized element"
+            )
+        cursor = full_bytes
+
+    if tail > 0:
+        s_bits = struct.unpack_from("<H", raw, cursor)[0]
+        if s_bits & 0x8000:
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 contains negative FP16 scale (0x{s_bits:04x})"
+            )
+        if (s_bits & 0x7C00) == 0x7C00:
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 contains non-finite FP16 scale (0x{s_bits:04x})"
+            )
+        q_tail = np.frombuffer(raw, dtype=np.int8, count=tail, offset=cursor + 2)
+        if np.any(q_tail == np.int8(-128)):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 contains non-canonical quantized value -128"
+            )
+        if s_bits == 0 and np.any(q_tail != 0):
+            raise MongrelKVValidationError(
+                f"{what} Int8Group32 has zero scale with non-zero quantized element"
+            )
+
+
 def dequantize_recurrent_state(
-    raw: bytes,
+    raw: Union[bytes, bytearray, memoryview],
     n_elements: int,
     quant: HybridRecurrentQuant,
     what: str = "recurrent state",
@@ -803,17 +902,23 @@ class HybridEnvelope:
 
 
 class _BinaryReader:
-    """Bounds-checked little-endian binary reader over untrusted bytes."""
+    """Bounds-checked little-endian binary reader over untrusted bytes/memoryviews."""
 
-    def __init__(self, data: bytes):
-        self._data = data
+    def __init__(self, data: Union[bytes, bytearray, memoryview]):
+        if isinstance(data, bytes):
+            mv = memoryview(data)
+        elif isinstance(data, memoryview) and data.readonly:
+            mv = data.cast("B") if (data.format != "B" or data.ndim != 1) else data
+        else:
+            mv = memoryview(bytes(data))
+        self._data = mv
         self._pos = 0
 
     @property
     def remaining(self) -> int:
         return len(self._data) - self._pos
 
-    def take(self, n: int, what: str) -> bytes:
+    def take_view(self, n: int, what: str) -> memoryview:
         if n < 0 or self._pos + n > len(self._data):
             raise MongrelKVValidationError(
                 f"{what} truncated: need {n} bytes, {self.remaining} remain"
@@ -822,12 +927,26 @@ class _BinaryReader:
         self._pos += n
         return out
 
+    def take(self, n: int, what: str) -> bytes:
+        return self.take_view(n, what).tobytes()
+
+    def skip(self, n: int, what: str) -> None:
+        if n < 0 or self._pos + n > len(self._data):
+            raise MongrelKVValidationError(
+                f"{what} truncated: need {n} bytes, {self.remaining} remain"
+            )
+        self._pos += n
+
     def unpack(self, fmt: str, what: str) -> Tuple[Any, ...]:
         sz = struct.calcsize(fmt)
-        return struct.unpack(fmt, self.take(sz, what))
+        return struct.unpack(fmt, self.take_view(sz, what))
+
+    def validate_f32(self, n: int, what: str) -> None:
+        view = self.take_view(n * 4, what)
+        _validate_f32_bytes_finite(view, n, what)
 
     def f32_array(self, n: int, what: str) -> np.ndarray:
-        raw = self.take(n * 4, what)
+        raw = self.take_view(n * 4, what)
         arr = np.frombuffer(raw, dtype="<f4").astype(np.float32, copy=True)
         if not np.all(np.isfinite(arr)):
             raise MongrelKVValidationError(f"{what} contains non-finite FP32 value")
@@ -852,7 +971,7 @@ def _pack_finite_f32(arr: np.ndarray, what: str) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def compute_crc32(data: bytes) -> int:
+def compute_crc32(data: Union[bytes, bytearray, memoryview]) -> int:
     """Compute unsigned IEEE 802.3 CRC32 over raw page bytes."""
     return zlib.crc32(data) & 0xFFFFFFFF
 
@@ -874,10 +993,19 @@ def _parse_expected_crc32(expected: Union[int, str]) -> int:
     raise MongrelKVIntegrityError("expected_crc32 must be an int or hex string")
 
 
-def verify_crc32(data: bytes, expected_crc32: Union[int, str]) -> int:
+def verify_crc32(
+    data: Union[bytes, bytearray, memoryview],
+    expected_crc32: Union[int, str],
+    *,
+    precomputed_crc32: Optional[Union[int, str]] = None,
+) -> int:
     """Verify CRC32 over the full serialized page blob; fail closed on mismatch."""
     want = _parse_expected_crc32(expected_crc32)
-    got = compute_crc32(data)
+    got = (
+        _parse_expected_crc32(precomputed_crc32)
+        if precomputed_crc32 is not None
+        else compute_crc32(data)
+    )
     if not hmac.compare_digest(f"{got:08x}", f"{want:08x}"):
         raise MongrelKVIntegrityError(
             f"MongrelKV CRC32 mismatch: got 0x{got:08x}, expected 0x{want:08x}"
@@ -885,9 +1013,193 @@ def verify_crc32(data: bytes, expected_crc32: Union[int, str]) -> int:
     return got
 
 
-def compute_sha256_hex(data: bytes) -> str:
+def compute_sha256_hex(data: Union[bytes, bytearray, memoryview]) -> str:
     """Compute lowercase 64-char hex SHA-256."""
     return hashlib.sha256(data).hexdigest()
+
+
+def verify_blob_digests(
+    raw_blob: Union[bytes, bytearray, memoryview],
+    *,
+    expected_sha256: Optional[str] = None,
+    expected_crc32: Optional[Union[int, str]] = None,
+    precomputed_sha256: Optional[str] = None,
+    precomputed_crc32: Optional[Union[int, str]] = None,
+) -> Tuple[str, int]:
+    """Compute (or reuse precomputed) SHA-256 and IEEE CRC32 and verify optional pins.
+
+    Allows callers that have already hashed pinned page bytes (for example,
+    during digest-keyed verification cache admission) to avoid redundant 2x
+    SHA-256 / CRC32 passes while keeping constant-time fail-closed validation.
+    """
+    blob_sha256 = (
+        _normalize_hex_digest(precomputed_sha256, "precomputed_sha256")
+        if precomputed_sha256 is not None
+        else compute_sha256_hex(raw_blob)
+    )
+    blob_crc32 = (
+        _parse_expected_crc32(precomputed_crc32)
+        if precomputed_crc32 is not None
+        else compute_crc32(raw_blob)
+    )
+    if expected_crc32 is not None:
+        want_crc = _parse_expected_crc32(expected_crc32)
+        if not hmac.compare_digest(f"{blob_crc32:08x}", f"{want_crc:08x}"):
+            raise MongrelKVIntegrityError(
+                f"MongrelKV CRC32 mismatch: got 0x{blob_crc32:08x}, expected 0x{want_crc:08x}"
+            )
+    if expected_sha256 is not None:
+        want_sha = _normalize_hex_digest(expected_sha256, "expected_sha256")
+        if not hmac.compare_digest(blob_sha256, want_sha):
+            raise MongrelKVIntegrityError("MongrelKV payload SHA-256 mismatch")
+    return blob_sha256, blob_crc32
+
+
+def pack_tok_hist_le32(tok_hist: Union[np.ndarray, Sequence[int]]) -> bytes:
+    """Pack a 1D non-negative int32 token history into exact 4 B/token little-endian bytes."""
+    if isinstance(tok_hist, np.ndarray):
+        if tok_hist.ndim != 1:
+            raise MongrelKVValidationError(
+                f"tok_hist must be 1D, got shape {tok_hist.shape}"
+            )
+        if tok_hist.dtype == np.bool_ or not np.issubdtype(
+            tok_hist.dtype, np.integer
+        ):
+            raise MongrelKVValidationError(
+                f"tok_hist dtype must be integer, got {tok_hist.dtype}"
+            )
+        if tok_hist.size == 0:
+            return b""
+        if np.issubdtype(tok_hist.dtype, np.unsignedinteger):
+            if np.any(tok_hist >= np.uint64(0x80000000)):
+                raise MongrelKVValidationError(
+                    "tok_hist contains token ID outside [0, 2^31)"
+                )
+        else:
+            tok_i64 = tok_hist.astype(np.int64, copy=False)
+            if np.any((tok_i64 < 0) | (tok_i64 >= 0x80000000)):
+                raise MongrelKVValidationError(
+                    "tok_hist contains token ID outside [0, 2^31)"
+                )
+        return np.ascontiguousarray(tok_hist, dtype="<i4").tobytes()
+    if isinstance(tok_hist, (str, bytes, bytearray, memoryview)):
+        raise MongrelKVValidationError("tok_hist must be a sequence of integer token IDs")
+    items = list(tok_hist)
+    if not items:
+        return b""
+    checked: List[int] = []
+    for tok in items:
+        if isinstance(tok, bool) or not isinstance(tok, (int, np.integer)):
+            raise MongrelKVValidationError(
+                f"tok_hist element must be an integer, got {type(tok).__name__}"
+            )
+        val = int(tok)
+        if val < 0 or val >= 0x80000000:
+            raise MongrelKVValidationError(
+                f"tok_hist token ID {val} outside [0, 2^31)"
+            )
+        checked.append(val)
+    return np.asarray(checked, dtype="<i4").tobytes()
+
+
+def match_tok_hist_prefix_le32(
+    packed_le32: Union[bytes, bytearray, memoryview],
+    prompt_token_ids: Union[np.ndarray, Sequence[int]],
+) -> bool:
+    """Overflow-safe prefix check matching packed le32 `tok_hist` against `prompt_token_ids`."""
+    if not isinstance(packed_le32, (bytes, bytearray, memoryview)):
+        raise MongrelKVValidationError("packed_le32 must be bytes-like")
+    if len(packed_le32) % 4 != 0:
+        raise MongrelKVValidationError(
+            f"packed_le32 byte length ({len(packed_le32)}) must be a multiple of 4"
+        )
+    n_pos = len(packed_le32) // 4
+    if n_pos == 0:
+        return True
+    expected = np.frombuffer(packed_le32, dtype="<i4").astype(np.int64, copy=False)
+    if np.any(expected < 0):
+        return False
+    if isinstance(prompt_token_ids, (str, bytes, bytearray, memoryview)):
+        return False
+    try:
+        if len(prompt_token_ids) < n_pos:
+            return False
+    except TypeError:
+        return False
+    prefix = prompt_token_ids[:n_pos]
+    if isinstance(prefix, np.ndarray):
+        if prefix.ndim != 1 or prefix.dtype == np.bool_ or not np.issubdtype(
+            prefix.dtype, np.integer
+        ):
+            return False
+        if np.issubdtype(prefix.dtype, np.unsignedinteger):
+            if np.any(prefix >= np.uint64(0x80000000)):
+                return False
+        got_i64 = prefix.astype(np.int64, copy=False)
+        return bool(np.array_equal(got_i64, expected))
+    try:
+        for tok in prefix:
+            if isinstance(tok, bool) or not isinstance(tok, (int, np.integer)):
+                return False
+        got_i64 = np.asarray(prefix, dtype=np.int64)
+    except (OverflowError, TypeError, ValueError):
+        return False
+    if got_i64.ndim != 1 or got_i64.shape != expected.shape:
+        return False
+    return bool(np.array_equal(got_i64, expected))
+
+
+def estimate_parsed_page_expanded_bytes(page: Any) -> int:
+    """Return heap bytes retained by decoded NumPy arrays on a parsed MongrelKV page.
+
+    Intended for accurate host cache-admission byte accounting (`F5`):
+    - `MongrelKVPage` parsed with `decode_tensors=False` retains 0 extra array bytes
+      (layer views alias the pinned blob); `decode_tensors=True` accounts for FP32 K/V arrays.
+    - `Qwen4StatePage` accounts for `ple_conv`, `tok_hist`, `last_h_nextn`, indexer rings/pooled
+      keys, and decoded GDN conv/state arrays (`decode_tensors=False` retains only `tok_hist`).
+    - `CascadeStatePage` accounts for `last_hidden` and decoded Mamba conv/SSM arrays
+      (`decode_tensors=False` retains 0 array bytes).
+    """
+    from .chsp import CascadeStatePage
+    from .mhsp import Qwen4StatePage
+    from .mkkv import MongrelKVPage
+
+    target = page.page if isinstance(page, LoadedMongrelKVPage) else page
+    if isinstance(target, MongrelKVPage):
+        total = 0
+        for lv in target.layers:
+            if lv.k is not None:
+                total += int(lv.k.nbytes)
+            if lv.v is not None:
+                total += int(lv.v.nbytes)
+        return total
+    if isinstance(target, Qwen4StatePage):
+        total = (
+            int(target.ple_conv.nbytes)
+            + int(target.tok_hist.nbytes)
+            + int(target.last_h_nextn.nbytes)
+        )
+        for layer in target.layers:
+            if layer.indexer is not None:
+                total += int(layer.indexer.ring.nbytes) + int(
+                    layer.indexer.pooled_keys.nbytes
+                )
+            if layer.gdn is not None:
+                if layer.gdn.conv_state is not None:
+                    total += int(layer.gdn.conv_state.nbytes)
+                if layer.gdn.state is not None:
+                    total += int(layer.gdn.state.nbytes)
+        return total
+    if isinstance(target, CascadeStatePage):
+        total = int(target.last_hidden.nbytes)
+        for ml in target.mamba_layers:
+            total += int(ml.conv_state.nbytes)
+            if ml.ssm_state is not None:
+                total += int(ml.ssm_state.nbytes)
+        return total
+    raise MongrelKVValidationError(
+        f"Unsupported page type for expanded byte estimate: {type(page).__name__}"
+    )
 
 
 def compute_system_prompt_sha256(system_prompt: Optional[str]) -> str:
@@ -2160,13 +2472,15 @@ class LoadedMongrelKVPage:
 
 
 def verify_page_security(
-    raw_blob: bytes,
+    raw_blob: Union[bytes, bytearray, memoryview],
     page: Any,
     *,
     manifest: Optional[Mapping[str, Any]] = None,
     raw_sidecar_bytes: Optional[bytes] = None,
     expected_crc32: Optional[Union[int, str]] = None,
     expected_sha256: Optional[str] = None,
+    precomputed_sha256: Optional[str] = None,
+    precomputed_crc32: Optional[Union[int, str]] = None,
     expected_system_prompt_sha256: Optional[str] = None,
     expected_base_fingerprint: Optional[Union[str, bytes]] = None,
     expected_is_oscar_rv_folded: Optional[bool] = None,
@@ -2190,19 +2504,13 @@ def verify_page_security(
     from .mhsp import Qwen4StatePage
     from .mkkv import KvQuantKind, MongrelKVPage
 
-    blob_sha256 = compute_sha256_hex(raw_blob)
-    blob_crc32 = compute_crc32(raw_blob)
-
-    if expected_crc32 is not None:
-        want_crc = _parse_expected_crc32(expected_crc32)
-        if not hmac.compare_digest(f"{blob_crc32:08x}", f"{want_crc:08x}"):
-            raise MongrelKVIntegrityError(
-                f"MongrelKV CRC32 mismatch: got 0x{blob_crc32:08x}, expected 0x{want_crc:08x}"
-            )
-    if expected_sha256 is not None:
-        want_sha = _normalize_hex_digest(expected_sha256, "expected_sha256")
-        if not hmac.compare_digest(blob_sha256, want_sha):
-            raise MongrelKVIntegrityError("MongrelKV payload SHA-256 mismatch")
+    blob_sha256, blob_crc32 = verify_blob_digests(
+        raw_blob,
+        expected_sha256=expected_sha256,
+        expected_crc32=expected_crc32,
+        precomputed_sha256=precomputed_sha256,
+        precomputed_crc32=precomputed_crc32,
+    )
 
     need_manifest_auth = (
         require_manifest
@@ -2625,10 +2933,12 @@ def _discover_sidecar_manifest(
 
 
 def parse_mongrelkv_page(
-    blob: bytes,
+    blob: Union[bytes, bytearray, memoryview],
     *,
     strict_bolt_geometry: bool = False,
     decode_tensors: bool = True,
+    decode_recurrent_states: bool = True,
+    validate_numeric: bool = True,
 ) -> Any:
     """Dispatch and strictly parse any MKKV v1/v2, MHSP v1/v2, or CHSP v1/v2 page."""
     from .chsp import parse_chsp
@@ -2637,24 +2947,62 @@ def parse_mongrelkv_page(
 
     if not isinstance(blob, (bytes, bytearray, memoryview)):
         raise MongrelKVValidationError("MongrelKV payload must be bytes")
-    data = blob if isinstance(blob, bytes) else bytes(blob)
-    if len(data) < 4:
+    if isinstance(blob, bytes):
+        mv = memoryview(blob)
+    elif isinstance(blob, memoryview) and blob.readonly:
+        mv = blob.cast("B") if (blob.format != "B" or blob.ndim != 1) else blob
+    else:
+        mv = memoryview(bytes(blob))
+    if len(mv) < 4:
         raise MongrelKVValidationError(
-            f"MongrelKV payload truncated: {len(data)} < 4 magic bytes"
+            f"MongrelKV payload truncated: {len(mv)} < 4 magic bytes"
         )
-    magic = data[:4]
+    magic = mv[:4].tobytes()
     if magic == MKKV_MAGIC:
         return parse_mkkv(
-            data,
+            mv,
             strict_bolt_geometry=strict_bolt_geometry,
             decode_tensors=decode_tensors,
+            validate_numeric=validate_numeric,
         )
     if magic == MHSP_MAGIC:
-        return parse_mhsp(data)
+        return parse_mhsp(
+            mv,
+            decode_tensors=decode_tensors,
+            decode_recurrent_states=decode_recurrent_states,
+            validate_numeric=validate_numeric,
+        )
     if magic == CHSP_MAGIC:
-        return parse_chsp(data)
+        return parse_chsp(
+            mv,
+            decode_tensors=decode_tensors,
+            decode_recurrent_states=decode_recurrent_states,
+            validate_numeric=validate_numeric,
+        )
     raise MongrelKVValidationError(
         f"Unknown MongrelKV page magic {magic!r} (expected b'MKKV', b'MHSP', or b'CHSP')"
+    )
+
+
+def parse_mongrelkv_page_metadata(
+    blob: Union[bytes, bytearray, memoryview],
+    *,
+    strict_bolt_geometry: bool = False,
+    validate_numeric: bool = False,
+) -> Any:
+    """Zero-dequant metadata parser covering MKKV v1/v2, MHSP v1/v2, and CHSP v1/v2.
+
+    Validates envelope, headers, layer descriptors/patterns, exact payload framing,
+    256 MiB expanded FP32 decompression-bomb ceiling, and MHSP `tok_hist` SHA-256
+    with zero FP32 recurrent or KV tensor allocation. Pass `validate_numeric=True`
+    to additionally perform in-place zero-alloc wire finiteness/canonicality checks.
+    """
+    return parse_mongrelkv_page(
+        blob,
+        strict_bolt_geometry=strict_bolt_geometry,
+        decode_tensors=False,
+        decode_recurrent_states=False,
+        validate_numeric=validate_numeric,
     )
 
 
@@ -2684,6 +3032,8 @@ def load_mongrelkv_page(
     current_unix_ts: Optional[int] = None,
     strict_bolt_geometry: bool = False,
     decode_tensors: bool = True,
+    decode_recurrent_states: bool = True,
+    validate_numeric: bool = True,
 ) -> LoadedMongrelKVPage:
     """Load, parse, and verify a MongrelKV (`.mkkv`, `MHSP`, or `CHSP`) page from disk.
 
@@ -2788,6 +3138,8 @@ def load_mongrelkv_page(
         raw_blob,
         strict_bolt_geometry=strict_bolt_geometry,
         decode_tensors=decode_tensors,
+        decode_recurrent_states=decode_recurrent_states,
+        validate_numeric=validate_numeric,
     )
     blob_sha256, blob_crc32 = verify_page_security(
         raw_blob,

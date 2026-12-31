@@ -1771,6 +1771,288 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
             with self.assertRaises(MongrelKVValidationError):
                 parse_mkkv(bytes(mut_s))
 
+    def test_wave1_zero_dequant_metadata_raw_states_digests_and_f5_helpers(self):
+        from unittest import mock
+
+        from mongrelkv import (
+            estimate_parsed_page_expanded_bytes,
+            match_tok_hist_prefix_le32,
+            pack_tok_hist_le32,
+            parse_mongrelkv_page_metadata,
+            validate_recurrent_state_bytes,
+            verify_blob_digests,
+        )
+        import mongrelkv.security as sec_mod
+
+        # 1. MHSP & CHSP: decode_tensors=False, decode_recurrent_states=False, parse_mongrelkv_page_metadata
+        mhsp = _build_rust_parity_mhsp(n_pos=8)
+        chsp = _build_rust_parity_chsp(n_pos=8)
+        for q in (
+            HybridRecurrentQuant.FP32,
+            HybridRecurrentQuant.INT8_G32,
+            HybridRecurrentQuant.BF16,
+        ):
+            m_blob = encode_mhsp(mhsp, q)
+            m_full = parse_mhsp(m_blob, decode_tensors=True, decode_recurrent_states=True)
+            m_raw = parse_mhsp(m_blob, decode_tensors=True, decode_recurrent_states=False)
+            m_meta = parse_mhsp(m_blob, decode_tensors=False)
+            m_meta_fast = parse_mongrelkv_page_metadata(m_blob)
+            m_meta_checked = parse_mongrelkv_page_metadata(m_blob, validate_numeric=True)
+
+            self.assertTrue(m_full.tensors_decoded)
+            self.assertTrue(m_full.has_decoded_recurrent_states)
+            self.assertTrue(m_raw.tensors_decoded)
+            self.assertFalse(m_raw.has_decoded_recurrent_states)
+            self.assertFalse(m_meta.tensors_decoded)
+            self.assertFalse(m_meta_fast.tensors_decoded)
+            self.assertFalse(m_meta_checked.tensors_decoded)
+
+            # Metadata parity across all parse modes.
+            for mp in (m_raw, m_meta, m_meta_fast, m_meta_checked):
+                self.assertEqual(mp.envelope, m_full.envelope)
+                self.assertEqual(mp.header, m_full.header)
+                self.assertEqual([l.row for l in mp.layers], [l.row for l in m_full.layers])
+                np.testing.assert_array_equal(mp.tok_hist, m_full.tok_hist)
+
+            # Zero-alloc metadata pages retain only tok_hist (4 B/tok).
+            self.assertEqual(estimate_parsed_page_expanded_bytes(m_meta), 8 * 4)
+            self.assertEqual(estimate_parsed_page_expanded_bytes(m_meta_fast), 8 * 4)
+            self.assertGreater(
+                estimate_parsed_page_expanded_bytes(m_full),
+                estimate_parsed_page_expanded_bytes(m_raw),
+            )
+            self.assertGreater(
+                estimate_parsed_page_expanded_bytes(m_raw),
+                estimate_parsed_page_expanded_bytes(m_meta),
+            )
+
+            # raw_state_bytes parity with full FP32 decode + roundtrip re-encode.
+            gdn_raw = m_raw.layers[1].gdn
+            self.assertIsNotNone(gdn_raw)
+            self.assertIsNone(gdn_raw.state)
+            self.assertIsInstance(gdn_raw.raw_state_bytes, memoryview)
+            validate_recurrent_state_bytes(
+                gdn_raw.raw_state_bytes, m_full.header.gdn_state_elements(), q
+            )
+            restored = dequantize_recurrent_state(
+                gdn_raw.raw_state_bytes, m_full.header.gdn_state_elements(), q
+            ).reshape(m_full.layers[1].gdn.state.shape)
+            np.testing.assert_array_equal(restored, m_full.layers[1].gdn.state)
+            self.assertEqual(encode_mhsp(m_raw, q), m_blob)
+            with self.assertRaises(MongrelKVValidationError):
+                encode_mhsp(m_meta, q)
+
+            # CHSP parity across full / raw_state_bytes / decode_tensors=False / metadata helper.
+            c_blob = encode_chsp(chsp, q)
+            c_full = parse_chsp(c_blob, decode_tensors=True, decode_recurrent_states=True)
+            c_raw = parse_chsp(c_blob, decode_tensors=True, decode_recurrent_states=False)
+            c_meta = parse_chsp(c_blob, decode_tensors=False)
+            c_meta_fast = parse_mongrelkv_page_metadata(c_blob)
+
+            self.assertTrue(c_full.has_decoded_recurrent_states)
+            self.assertFalse(c_raw.has_decoded_recurrent_states)
+            self.assertFalse(c_meta.tensors_decoded)
+            self.assertEqual(c_meta.envelope, c_full.envelope)
+            self.assertEqual(c_meta.header, c_full.header)
+            self.assertEqual(c_meta_fast.header, c_full.header)
+            self.assertEqual(estimate_parsed_page_expanded_bytes(c_meta), 0)
+            self.assertEqual(estimate_parsed_page_expanded_bytes(c_meta_fast), 0)
+            self.assertGreater(
+                estimate_parsed_page_expanded_bytes(c_full),
+                estimate_parsed_page_expanded_bytes(c_raw),
+            )
+            for ml_full, ml_raw in zip(c_full.mamba_layers, c_raw.mamba_layers):
+                self.assertIsNone(ml_raw.ssm_state)
+                self.assertIsInstance(ml_raw.raw_state_bytes, memoryview)
+                dec = dequantize_recurrent_state(
+                    ml_raw.raw_state_bytes, c_full.header.ssm_elements(), q
+                ).reshape(ml_full.ssm_state.shape)
+                np.testing.assert_array_equal(dec, ml_full.ssm_state)
+            self.assertEqual(encode_chsp(c_raw, q), c_blob)
+            with self.assertRaises(MongrelKVValidationError):
+                encode_chsp(c_meta, q)
+
+        # 2. MKKV validate_numeric=False + validate_numeric() + parse_mongrelkv_page_metadata.
+        mkkv_blob = encode_mkkv_v2(
+            scope="fa_5_11_17_23",
+            n_tokens=2,
+            layers_kv=_build_rust_parity_mkkv_layers(),
+            layer_quants={
+                5: KvQuantKind.INT4_G32,
+                11: KvQuantKind.INT4_G32,
+                17: KvQuantKind.BF16,
+                23: KvQuantKind.INT8_G32,
+            },
+            strict_bolt_geometry=True,
+        )
+        mkkv_eager = parse_mkkv(mkkv_blob, strict_bolt_geometry=True, decode_tensors=True)
+        mkkv_meta = parse_mongrelkv_page_metadata(mkkv_blob, strict_bolt_geometry=True)
+        self.assertEqual(mkkv_meta.layer_ids, (5, 11, 17, 23))
+        self.assertFalse(mkkv_meta.has_decoded_tensors)
+        self.assertEqual(estimate_parsed_page_expanded_bytes(mkkv_meta), 0)
+        self.assertEqual(
+            estimate_parsed_page_expanded_bytes(mkkv_eager),
+            4 * 2 * 2 * 512 * 2 * 4,
+        )
+        mkkv_meta.validate_numeric()
+
+        # Corrupt INT8 -128 in MKKV: validate_numeric=False defers numeric check, validate_numeric() catches it!
+        i8_blob = bytearray(
+            encode_mkkv_v1(
+                scope="fa_5_11_17_23",
+                quant=KvQuantKind.INT8_G32,
+                n_tokens=2,
+                layers_kv=_build_rust_parity_mkkv_layers(),
+                strict_bolt_geometry=True,
+            )
+        )
+        i8_blob[MKKV_HEADER_BYTES + 22] = 0x80
+        i8_unchecked = parse_mkkv(
+            bytes(i8_blob), decode_tensors=False, validate_numeric=False
+        )
+        with self.assertRaises(MongrelKVValidationError):
+            i8_unchecked.validate_numeric()
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(i8_blob), decode_tensors=False, validate_numeric=True)
+        # Framing corruption STILL fails even with validate_numeric=False!
+        with self.assertRaises(MongrelKVValidationError):
+            parse_mkkv(bytes(i8_blob) + b"\x00", decode_tensors=False, validate_numeric=False)
+
+        # 3. Full negative conformance parity: ALL negative fixtures fail closed under decode_tensors=False!
+        conf_dir = Path(__file__).resolve().parents[2] / "conformance"
+        if (conf_dir / "vectors.json").is_file():
+            vectors = json.loads((conf_dir / "vectors.json").read_text(encoding="utf-8"))
+            for item in vectors.get("negative", []):
+                raw = (conf_dir / item["path"]).read_bytes()
+                with self.assertRaises(MongrelKVValidationError, msg=f"meta:{item['id']}"):
+                    parse_mongrelkv_page(raw, decode_tensors=False, validate_numeric=True)
+                if item.get("format") in ("MHSP", "CHSP"):
+                    with self.assertRaises(
+                        MongrelKVValidationError, msg=f"raw_rec:{item['id']}"
+                    ):
+                        parse_mongrelkv_page(
+                            raw,
+                            decode_tensors=True,
+                            decode_recurrent_states=False,
+                            validate_numeric=True,
+                        )
+            for item in vectors.get("positive", []):
+                raw = (conf_dir / item["path"]).read_bytes()
+                p_meta = parse_mongrelkv_page(raw, decode_tensors=False, validate_numeric=True)
+                p_fast = parse_mongrelkv_page_metadata(raw)
+                self.assertEqual(p_meta.magic, p_fast.magic, item["id"])
+
+        # 4. validate_recurrent_state_bytes covers FP32, BF16, INT8_G32 + tail groups & all adversarial cases.
+        tail_vals = np.array(
+            [((i - 18) * 0.25) for i in range(37)], dtype=np.float32
+        )
+        for q in (
+            HybridRecurrentQuant.FP32,
+            HybridRecurrentQuant.INT8_G32,
+            HybridRecurrentQuant.BF16,
+        ):
+            enc = quantize_recurrent_state(tail_vals, q)
+            validate_recurrent_state_bytes(enc, 37, q)
+            with self.assertRaises(MongrelKVValidationError):
+                validate_recurrent_state_bytes(enc[:-1], 37, q)
+        with self.assertRaises(MongrelKVValidationError):
+            validate_recurrent_state_bytes(struct.pack("<I", 0x7FC00000), 1, HybridRecurrentQuant.FP32)
+        with self.assertRaises(MongrelKVValidationError):
+            validate_recurrent_state_bytes(struct.pack("<H", 0x7F80), 1, HybridRecurrentQuant.BF16)
+        for bad_i8 in (
+            bytes([0x00, 0x80, 0x00, 0x00]),  # -0.0 scale
+            bytes([0x01, 0x80, 0x01, 0x00]),  # negative scale
+            bytes([0x00, 0x7C, 0x01, 0x00]),  # +Inf scale
+            bytes([0x00, 0x7E, 0x01, 0x00]),  # NaN scale
+            bytes([0x00, 0x00, 0x01, 0x00]),  # zero scale + nonzero q
+            bytes([0x00, 0x3C, 0x80, 0x00]),  # q == -128
+        ):
+            with self.assertRaises(MongrelKVValidationError):
+                validate_recurrent_state_bytes(bad_i8, 2, HybridRecurrentQuant.INT8_G32)
+            # Also inside a full 32-elem group!
+            full_bad = bytearray(34)
+            full_bad[:4] = bad_i8
+            with self.assertRaises(MongrelKVValidationError):
+                validate_recurrent_state_bytes(bytes(full_bad), 32, HybridRecurrentQuant.INT8_G32)
+
+        # 5. Single-pass digest reuse: verify_blob_digests + precomputed_sha256 / precomputed_crc32.
+        sha = compute_sha256_hex(mkkv_blob)
+        crc = compute_crc32(mkkv_blob)
+        self.assertEqual(
+            verify_blob_digests(mkkv_blob, expected_sha256=sha, expected_crc32=crc),
+            (sha, crc),
+        )
+        with (
+            mock.patch.object(sec_mod, "compute_sha256_hex", side_effect=AssertionError("rehashed sha256")),
+            mock.patch.object(sec_mod, "compute_crc32", side_effect=AssertionError("rehashed crc32")),
+        ):
+            self.assertEqual(
+                verify_blob_digests(
+                    mkkv_blob,
+                    expected_sha256=sha,
+                    expected_crc32=f"{crc:08x}",
+                    precomputed_sha256=sha,
+                    precomputed_crc32=crc,
+                ),
+                (sha, crc),
+            )
+            self.assertEqual(
+                verify_crc32(mkkv_blob, crc, precomputed_crc32=crc),
+                crc,
+            )
+            self.assertEqual(
+                verify_page_security(
+                    mkkv_blob,
+                    mkkv_meta,
+                    expected_sha256=sha,
+                    expected_crc32=crc,
+                    precomputed_sha256=sha,
+                    precomputed_crc32=crc,
+                ),
+                (sha, crc),
+            )
+        with self.assertRaises(MongrelKVIntegrityError):
+            verify_blob_digests(
+                mkkv_blob,
+                expected_sha256="0" * 64,
+                precomputed_sha256=sha,
+                precomputed_crc32=crc,
+            )
+        with self.assertRaises(MongrelKVIntegrityError):
+            verify_blob_digests(
+                mkkv_blob,
+                expected_crc32=crc ^ 1,
+                precomputed_sha256=sha,
+                precomputed_crc32=crc,
+            )
+        with self.assertRaises(MongrelKVSecurityError):
+            verify_blob_digests(mkkv_blob, precomputed_sha256="not-hex")
+        with self.assertRaises(MongrelKVIntegrityError):
+            verify_blob_digests(mkkv_blob, precomputed_crc32=True)
+
+        # 6. F5: pack_tok_hist_le32 & match_tok_hist_prefix_le32 (exact 4B/tok & overflow-safe).
+        packed = pack_tok_hist_le32([10, 20, 30, 0, 2147483647])
+        self.assertEqual(len(packed), 20)
+        self.assertEqual(pack_tok_hist_le32(np.array([10, 20, 30, 0, 2147483647], dtype=np.int32)), packed)
+        self.assertEqual(pack_tok_hist_le32([]), b"")
+        self.assertTrue(match_tok_hist_prefix_le32(packed, [10, 20, 30, 0, 2147483647]))
+        self.assertTrue(match_tok_hist_prefix_le32(packed, [10, 20, 30, 0, 2147483647, 999]))
+        self.assertTrue(match_tok_hist_prefix_le32(packed, np.array([10, 20, 30, 0, 2147483647, 7], dtype=np.int64)))
+        self.assertTrue(match_tok_hist_prefix_le32(b"", [1, 2]))
+        self.assertFalse(match_tok_hist_prefix_le32(packed, [10, 20, 30]))
+        self.assertFalse(match_tok_hist_prefix_le32(packed, [10, 20, 31, 0, 2147483647]))
+        # Overflow & type-confusion fail-closed cases (must return False, never crash).
+        self.assertFalse(match_tok_hist_prefix_le32(packed, [1 << 100, 20, 30, 0, 2147483647]))
+        self.assertFalse(match_tok_hist_prefix_le32(pack_tok_hist_le32([1]), [True]))
+        self.assertFalse(match_tok_hist_prefix_le32(pack_tok_hist_le32([1]), ["1"]))
+        self.assertFalse(match_tok_hist_prefix_le32(pack_tok_hist_le32([1]), np.array([True])))
+        self.assertFalse(match_tok_hist_prefix_le32(pack_tok_hist_le32([1]), np.array([1 << 63], dtype=np.uint64)))
+        with self.assertRaises(MongrelKVValidationError):
+            match_tok_hist_prefix_le32(b"\x01\x02\x03", [1])
+        for bad_tok in ([-1], [0x80000000], [True], [1.5], "123", np.array([[1, 2]], dtype=np.int32)):
+            with self.assertRaises(MongrelKVValidationError):
+                pack_tok_hist_le32(bad_tok)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

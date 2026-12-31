@@ -21,6 +21,8 @@ from mlx_lm.layers.rope import ProportionalRoPE
 from mlx_lm.models import gemma4_text, nemotron_h, qwen4_exp
 from mlx_lm.models.cache import (
     ArraysCache,
+    CacheList,
+    KVCache,
     LRUPromptCache,
     RotatingKVCache,
 )
@@ -51,6 +53,7 @@ from mongrelkv import (
     HybridRecurrentQuant,
     KvQuantKind,
     MongrelKVCompatibilityError,
+    MongrelKVIntegrityError,
     MongrelKVSecurityError,
     MongrelKVValidationError,
     Qwen4GdnState,
@@ -60,11 +63,14 @@ from mongrelkv import (
     Qwen4LayerRow,
     Qwen4LayerState,
     Qwen4StatePage,
+    compute_crc32,
+    compute_sha256_hex,
     encode_chsp,
     encode_hybrid_kv_tensor,
     encode_mhsp,
     encode_mkkv_v1,
     encode_mkkv_v2,
+    is_global_layer,
     parse_chsp,
     parse_mhsp,
     parse_mkkv,
@@ -76,11 +82,14 @@ from mongrelkv_mlx import (
     MongrelKVAPIHandler,
     MongrelKVArguments,
     MongrelKVGenerationArguments,
+    MongrelKVPageCache,
     MongrelKVResponseGenerator,
     generate_with_mongrelkv,
     hydrate_prompt_cache,
     prepare_and_hydrate_prompt_cache,
+    warmup_mongrelkv_mlx,
 )
+import mongrelkv_mlx.hydrate as _hydrate_mod
 from mongrelkv_mlx.cli import setup_arg_parser as setup_generate_arg_parser
 from mongrelkv_mlx.server import setup_arg_parser as setup_server_arg_parser
 
@@ -1100,7 +1109,7 @@ class TestMongrelKVMlxAdapter(unittest.TestCase):
 
     def test_direct_bf16_f16_lazy_hydration_batched_finiteness_and_vectorized_mhsp(self):
         from mlx_lm.models.cache import CacheList, KVCache
-        from mongrelkv.mkkv import SCOPE_LAYERS, is_global_layer
+        from mongrelkv.mkkv import is_global_layer
 
         # 1. Direct BF16 hydration from decode_tensors=False matches eager FP32 hydration bit-for-bit
         #    for delta_pos == 0 (all target dtypes) and delta_pos != 0 (RoPE rebase on K, direct V).
@@ -1409,6 +1418,654 @@ class TestMongrelKVMlxAdapter(unittest.TestCase):
         logits = model30(mx.array([[1, 2]], dtype=mx.int32), cache=c30)
         mx.eval(logits)
         self.assertTrue(bool(mx.all(mx.isfinite(logits)).item()))
+
+    def test_wave1_pure_gqa_partial_overlap_and_rope_delta_invariant(self):
+        rng = np.random.default_rng(404)
+        n_layers = 4
+        n_tokens = 6
+        n_kv_heads = 2
+        head_dim = 64
+        rope_dim = 32
+        rope_base = 10000.0
+
+        # Minimal pure-GQA model with standard neox RoPE on all 4 layers.
+        import mlx.nn as nn
+
+        gqa_layers = [
+            SimpleNamespace(
+                layer_type="full_attention",
+                self_attn=SimpleNamespace(
+                    n_kv_heads=n_kv_heads,
+                    head_dim=head_dim,
+                    is_sliding=False,
+                    rope=nn.RoPE(rope_dim, traditional=False, base=rope_base),
+                ),
+            )
+            for _ in range(n_layers)
+        ]
+        gqa_model = SimpleNamespace(layers=gqa_layers, args=SimpleNamespace())
+        layers_kv = {
+            lid: (
+                rng.normal(0.0, 0.3, size=(n_tokens, n_kv_heads, head_dim)).astype(
+                    np.float32
+                ),
+                rng.normal(0.0, 0.3, size=(n_tokens, n_kv_heads, head_dim)).astype(
+                    np.float32
+                ),
+            )
+            for lid in range(n_layers)
+        }
+        blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=n_tokens,
+            n_kv_heads=n_kv_heads,
+            layers_kv=layers_kv,
+            layer_quants={
+                0: KvQuantKind.INT4_G32,
+                1: KvQuantKind.INT8_G32,
+                2: KvQuantKind.BF16,
+                3: KvQuantKind.INT8_G32,
+            },
+        )
+        eager = parse_mkkv(blob, decode_tensors=True)
+        lazy = parse_mkkv(blob, decode_tensors=False)
+
+        # A. Pure-GQA partial overlap with pos_offset=0, existing_offset=2 -> inject tokens [2:6].
+        caches_a = [KVCache() for _ in range(n_layers)]
+        prefix_k = mx.array(
+            rng.normal(0.0, 0.1, size=(1, n_kv_heads, 2, head_dim)), dtype=mx.float32
+        )
+        prefix_v = mx.array(
+            rng.normal(0.0, 0.1, size=(1, n_kv_heads, 2, head_dim)), dtype=mx.float32
+        )
+        for c in caches_a:
+            c.update_and_fetch(prefix_k, prefix_v)
+        res_a = hydrate_prompt_cache(
+            gqa_model, caches_a, lazy, pos_offset=0, dtype=mx.float32
+        )
+        self.assertEqual(res_a.n_tokens, 4)
+        self.assertTrue(res_a.extra_metadata["partial_overlap"])
+        self.assertEqual(res_a.extra_metadata["source_token_start"], 2)
+        self.assertEqual(res_a.extra_metadata["effective_start_offset"], 2)
+        for lid in range(n_layers):
+            self.assertEqual(caches_a[lid].offset, 6)
+            got_k, got_v = caches_a[lid].keys_and_values()
+            exp_k = np.transpose(eager.layers[lid].k[2:6], (1, 0, 2))[None, ...]
+            exp_v = np.transpose(eager.layers[lid].v[2:6], (1, 0, 2))[None, ...]
+            np.testing.assert_allclose(
+                np.asarray(got_k[:, :, 2:6, :], dtype=np.float32), exp_k, atol=1e-6
+            )
+            np.testing.assert_allclose(
+                np.asarray(got_v[:, :, 2:6, :], dtype=np.float32), exp_v, atol=1e-6
+            )
+
+        # B. Pure-GQA partial overlap with pos_offset=3, captured_token_origin=1 (delta_pos=2),
+        # existing_offset=5 -> slice [2:6] MUST rotate by delta_pos=2 (NEVER double-shifted to 4!).
+        caches_b = [KVCache() for _ in range(n_layers)]
+        pref5_k = mx.array(
+            rng.normal(0.0, 0.1, size=(1, n_kv_heads, 5, head_dim)), dtype=mx.float32
+        )
+        pref5_v = mx.array(
+            rng.normal(0.0, 0.1, size=(1, n_kv_heads, 5, head_dim)), dtype=mx.float32
+        )
+        for c in caches_b:
+            c.update_and_fetch(pref5_k, pref5_v)
+        res_b = hydrate_prompt_cache(
+            gqa_model,
+            caches_b,
+            lazy,
+            pos_offset=3,
+            captured_token_origin=1,
+            dtype=mx.float32,
+        )
+        self.assertEqual(res_b.n_tokens, 4)
+        self.assertEqual(res_b.extra_metadata["delta_pos"], 2)
+        self.assertEqual(res_b.extra_metadata["source_token_start"], 2)
+        for lid in range(n_layers):
+            self.assertEqual(caches_b[lid].offset, 9)
+            got_k, got_v = caches_b[lid].keys_and_values()
+            exp_k_reb = rebase_partial_rope_keys(
+                eager.layers[lid].k[2:6],
+                delta_pos=2,
+                rope_dim=rope_dim,
+                rope_base=rope_base,
+                rope_type="neox",
+            )
+            exp_k_b = np.transpose(exp_k_reb, (1, 0, 2))[None, ...]
+            np.testing.assert_allclose(
+                np.asarray(got_k[:, :, 5:9, :], dtype=np.float32), exp_k_b, atol=1e-5
+            )
+            # Confirm double-shifted delta_pos=4 would NOT match!
+            wrong_k_reb = rebase_partial_rope_keys(
+                eager.layers[lid].k[2:6],
+                delta_pos=4,
+                rope_dim=rope_dim,
+                rope_base=rope_base,
+                rope_type="neox",
+            )
+            self.assertGreater(
+                float(
+                    np.max(
+                        np.abs(
+                            np.asarray(got_k[:, :, 5:9, :], dtype=np.float32)
+                            - np.transpose(wrong_k_reb, (1, 0, 2))[None, ...]
+                        )
+                    )
+                ),
+                1e-2,
+            )
+
+        # C. Full overlap (existing_offset >= pos_offset + page.n_tokens) -> no-op already_covered.
+        res_c = hydrate_prompt_cache(
+            gqa_model,
+            caches_b,
+            lazy,
+            pos_offset=3,
+            captured_token_origin=1,
+            dtype=mx.float32,
+        )
+        self.assertEqual(res_c.n_tokens, 0)
+        self.assertTrue(res_c.extra_metadata["already_covered"])
+        self.assertEqual(caches_b[0].offset, 9)
+
+        # D. Left gap (existing_offset < pos_offset) fails closed.
+        caches_gap = [KVCache() for _ in range(n_layers)]
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(gqa_model, caches_gap, lazy, pos_offset=3)
+
+        # E. Non-pure-GQA (hybrid SWA cache) rejects partial overlap fail closed.
+        swa_caches = [
+            KVCache() if lid in (5, 11, 17, 23) else RotatingKVCache(max_size=16)
+            for lid in range(24)
+        ]
+        bolt_blob = encode_mkkv_v1(
+            scope="fa_5_11_17_23",
+            quant=KvQuantKind.BF16,
+            n_tokens=4,
+            n_kv_heads=2,
+            layers_kv={
+                lid: (
+                    np.ones((4, 2, 64), dtype=np.float32),
+                    np.ones((4, 2, 64), dtype=np.float32),
+                )
+                for lid in (5, 11, 17, 23)
+            },
+        )
+        bolt_page = parse_mkkv(bolt_blob, decode_tensors=False)
+        for lid in (5, 11, 17, 23):
+            swa_caches[lid].update_and_fetch(
+                mx.zeros((1, 2, 2, 64), dtype=mx.float32),
+                mx.zeros((1, 2, 2, 64), dtype=mx.float32),
+            )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(None, swa_caches, bolt_page, pos_offset=0)
+
+        # F. Corrupt skipped prefix wire bytes STILL rejected fail-closed under partial overlap!
+        bad_bf16 = encode_mkkv_v1(
+            scope="generic_global",
+            quant=KvQuantKind.BF16,
+            n_tokens=n_tokens,
+            n_kv_heads=n_kv_heads,
+            layers_kv=layers_kv,
+        )
+        corrupt = bytearray(bad_bf16)
+        # Flip token 0's first BF16 element in layer 0 to NaN (0x7FC0).
+        corrupt[20 + 22 : 20 + 24] = b"\xc0\x7f"
+        unvalidated = parse_mkkv(
+            bytes(corrupt), decode_tensors=False, validate_numeric=False
+        )
+        caches_f = [KVCache() for _ in range(n_layers)]
+        for c in caches_f:
+            c.update_and_fetch(prefix_k, prefix_v)
+        with self.assertRaises(MongrelKVValidationError):
+            hydrate_prompt_cache(
+                gqa_model, caches_f, unvalidated, pos_offset=0, dtype=mx.float32
+            )
+
+    def test_wave1_mlx_compiled_dequant_parity_warmup_and_f7_dead_code(self):
+        # F7: dead _cast_checked_mx must be removed.
+        self.assertFalse(hasattr(_hydrate_mod, "_cast_checked_mx"))
+
+        # Issue 11: warmup_mongrelkv_mlx works and is idempotent.
+        w1 = warmup_mongrelkv_mlx(force=True)
+        self.assertTrue(w1["mlx_available"])
+        self.assertTrue(w1["warmed"])
+        w2 = warmup_mongrelkv_mlx()
+        self.assertTrue(w2["mlx_available"])
+        self.assertTrue(w2["already_warmed"])
+
+        rng = np.random.default_rng(707)
+        # MHSP v2 INT8_G32 recurrent state WITH non-multiple-of-32 tail (1*5*7 = 35 elems = 32 + 3 tail)
+        # and Q8_0 KV, hydrated directly from raw_state_bytes (decode_recurrent_states=False)!
+        n_pos = 4
+        qh = Qwen4Header(
+            hidden=16,
+            n_layers=2,
+            n_qsa=1,
+            n_gdn=1,
+            n_kv_heads=2,
+            head_dim=32,
+            idx_hd=8,
+            idx_kpool=2,
+            ple_index=1,
+            hc=1,
+            gdn_nk=1,
+            gdn_nv=1,
+            gdn_dk=7,
+            gdn_dv=5,
+            gdn_dconv=3,
+            ple_conv_k=2,
+            ple_ngram=2,
+            vocab=64,
+            kv_type=Qwen4KvType.Q8_0,
+            has_mtp=0,
+        )
+        tok_hist = np.array([3, 5, 7, 9], dtype=np.int32)
+        k_t = rng.normal(0.0, 0.5, size=(n_pos, 2, 32)).astype(np.float32)
+        v_t = rng.normal(0.0, 0.5, size=(n_pos, 2, 32)).astype(np.float32)
+        gdn_conv = rng.normal(0.0, 0.3, size=(2, qh.gdn_c())).astype(np.float32)
+        gdn_state = rng.normal(0.0, 0.5, size=(1, 5, 7)).astype(np.float32)
+        qpage = Qwen4StatePage(
+            envelope=HybridEnvelope(
+                magic=MHSP_MAGIC,
+                version=2,
+                flags=0x0002,
+                header_bytes=HYBRID_ENVELOPE_BYTES + 76,
+                payload_bytes=0,
+                n_pos=n_pos,
+                tmax=32,
+                model_fingerprint=_fp(1),
+                tokenizer_fingerprint=_fp(2),
+                adapter_fingerprint=_fp(3),
+                prefix_token_sha256=hashlib.sha256(
+                    np.ascontiguousarray(tok_hist, dtype="<i4").tobytes()
+                ).digest(),
+            ),
+            header=qh,
+            layers=(
+                Qwen4LayerState(
+                    row=Qwen4LayerRow(
+                        layer_id=0,
+                        layer_type=2,
+                        presence=MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+                        pool_stride=2,
+                        n_pool=2,
+                    ),
+                    k_bytes=encode_hybrid_kv_tensor(k_t, Qwen4KvType.Q8_0),
+                    v_bytes=encode_hybrid_kv_tensor(v_t, Qwen4KvType.Q8_0),
+                    indexer=Qwen4IndexerState(
+                        ring=np.zeros((MHSP_INDEXER_RING_ENTRIES, 8), dtype=np.float32),
+                        pooled_keys=np.zeros((2, 8), dtype=np.float32),
+                    ),
+                ),
+                Qwen4LayerState(
+                    row=Qwen4LayerRow(
+                        layer_id=1,
+                        layer_type=1,
+                        presence=MHSP_PRESENCE_GDN | MHSP_PRESENCE_CONV,
+                        pool_stride=2,
+                        n_pool=2,
+                    ),
+                    gdn=Qwen4GdnState(conv_state=gdn_conv, state=gdn_state),
+                ),
+            ),
+            ple_conv=np.zeros((1, 2, 1, 16), dtype=np.float32),
+            tok_hist=tok_hist,
+            last_h_nextn=np.zeros((1, 16), dtype=np.float32),
+        )
+        for rquant in (HybridRecurrentQuant.INT8_G32, HybridRecurrentQuant.BF16):
+            blob = encode_mhsp(qpage, rquant)
+            p_cpu = parse_mhsp(blob, decode_recurrent_states=True)
+            p_raw = parse_mhsp(blob, decode_recurrent_states=False)
+            self.assertIsNone(p_raw.layers[1].gdn.state)
+            self.assertIsNotNone(p_raw.layers[1].gdn.raw_state_bytes)
+
+            c_cpu = [CacheList(KVCache(), KVCache()), ArraysCache(4)]
+            c_raw = [CacheList(KVCache(), KVCache()), ArraysCache(4)]
+            hydrate_prompt_cache(None, c_cpu, p_cpu, dtype=mx.float32)
+            hydrate_prompt_cache(None, c_raw, p_raw, dtype=mx.float32)
+            k_c, v_c = c_cpu[0][0].keys_and_values()
+            k_r, v_r = c_raw[0][0].keys_and_values()
+            np.testing.assert_array_equal(
+                np.asarray(k_r, dtype=np.float32), np.asarray(k_c, dtype=np.float32)
+            )
+            np.testing.assert_array_equal(
+                np.asarray(v_r, dtype=np.float32), np.asarray(v_c, dtype=np.float32)
+            )
+            np.testing.assert_array_equal(
+                np.asarray(c_raw[1][1], dtype=np.float32),
+                np.asarray(c_cpu[1][1], dtype=np.float32),
+            )
+
+        # CHSP v2 INT8_G32 tail recurrent state + Q8_0 KV raw_state_bytes MLX dequant parity!
+        ch = CascadeHeader(
+            hidden=16,
+            n_mamba=1,
+            n_attn=1,
+            n_heads=2,
+            n_kv_heads=2,
+            head_dim=32,
+            rope_dim=0,
+            ssm_conv_kernel=3,
+            ssm_inner_size=5,
+            ssm_n_groups=1,
+            ssm_state_size=7,
+            ssm_n_heads=1,
+            ssm_head_dim=5,
+            kv_type=CascadeKvType.Q8_0,
+            position_contract=b"cascade_nope_v1",
+            layer_pattern=b"M*",
+        )
+        cpage = CascadeStatePage(
+            envelope=HybridEnvelope(
+                magic=CHSP_MAGIC,
+                version=2,
+                flags=0x0002,
+                header_bytes=HYBRID_ENVELOPE_BYTES + 58 + len(b"cascade_nope_v1") + 2,
+                payload_bytes=0,
+                n_pos=n_pos,
+                tmax=32,
+                model_fingerprint=_fp(1),
+                tokenizer_fingerprint=_fp(2),
+                adapter_fingerprint=_fp(3),
+                prefix_token_sha256=_fp(4),
+            ),
+            header=ch,
+            mamba_layers=(
+                CascadeMambaLayer(
+                    conv_state=rng.normal(0.0, 0.3, size=(2, ch.conv_dim())).astype(
+                        np.float32
+                    ),
+                    ssm_state=rng.normal(0.0, 0.5, size=(1, 5, 7)).astype(np.float32),
+                ),
+            ),
+            attn_layers=(
+                CascadeAttnLayer(
+                    k_bytes=encode_hybrid_kv_tensor(k_t, CascadeKvType.Q8_0),
+                    v_bytes=encode_hybrid_kv_tensor(v_t, CascadeKvType.Q8_0),
+                ),
+            ),
+            last_hidden=np.zeros((16,), dtype=np.float32),
+        )
+        cblob = encode_chsp(cpage, HybridRecurrentQuant.INT8_G32)
+        cp_cpu = parse_chsp(cblob, decode_recurrent_states=True)
+        cp_raw = parse_chsp(cblob, decode_recurrent_states=False)
+        self.assertIsNone(cp_raw.mamba_layers[0].ssm_state)
+        self.assertIsNotNone(cp_raw.mamba_layers[0].raw_state_bytes)
+        cc_cpu = [ArraysCache(2), KVCache()]
+        cc_raw = [ArraysCache(2), KVCache()]
+        hydrate_prompt_cache(None, cc_cpu, cp_cpu, dtype=mx.float32)
+        hydrate_prompt_cache(None, cc_raw, cp_raw, dtype=mx.float32)
+        np.testing.assert_array_equal(
+            np.asarray(cc_raw[0][1], dtype=np.float32),
+            np.asarray(cc_cpu[0][1], dtype=np.float32),
+        )
+
+        # Adversarial INT8_G32 wire bytes (-128) rejected directly by MLX compiled kernel!
+        i8_blob = encode_mkkv_v1(
+            scope="generic_global",
+            quant=KvQuantKind.INT8_G32,
+            n_tokens=2,
+            n_kv_heads=2,
+            layers_kv={
+                0: (
+                    rng.normal(0.0, 0.3, size=(2, 2, 32)).astype(np.float32),
+                    rng.normal(0.0, 0.3, size=(2, 2, 32)).astype(np.float32),
+                )
+            },
+        )
+        bad_i8 = bytearray(i8_blob)
+        bad_i8[20 + 22] = 0x80  # int8(-128)
+        p_bad_i8 = parse_mkkv(bytes(bad_i8), decode_tensors=False, validate_numeric=False)
+        c_bad = [KVCache()]
+        with self.assertRaises(MongrelKVValidationError):
+            hydrate_prompt_cache(None, c_bad, p_bad_i8, dtype=mx.float32)
+        self.assertTrue(c_bad[0].empty())
+
+    def test_wave1_page_cache_toctou_immutable_tenant_isolation_server_pins_and_f2_rollback(
+        self,
+    ):
+        rng = np.random.default_rng(808)
+        layers_a = {
+            lid: (
+                rng.normal(0.0, 0.2, size=(3, 2, 64)).astype(np.float32),
+                rng.normal(0.0, 0.2, size=(3, 2, 64)).astype(np.float32),
+            )
+            for lid in (5, 11, 17, 23)
+        }
+        layers_b = {
+            lid: (
+                rng.normal(0.5, 0.2, size=(3, 2, 64)).astype(np.float32),
+                rng.normal(0.5, 0.2, size=(3, 2, 64)).astype(np.float32),
+            )
+            for lid in (5, 11, 17, 23)
+        }
+        blob_a = encode_mkkv_v2(
+            scope="fa_5_11_17_23",
+            n_tokens=3,
+            n_kv_heads=2,
+            layers_kv=layers_a,
+            layer_quants={
+                5: KvQuantKind.INT4_G32,
+                11: KvQuantKind.INT4_G32,
+                17: KvQuantKind.INT4_G32,
+                23: KvQuantKind.INT8_G32,
+            },
+        )
+        blob_b = encode_mkkv_v2(
+            scope="fa_5_11_17_23",
+            n_tokens=3,
+            n_kv_heads=2,
+            layers_kv=layers_b,
+            layer_quants={
+                5: KvQuantKind.INT4_G32,
+                11: KvQuantKind.INT4_G32,
+                17: KvQuantKind.INT4_G32,
+                23: KvQuantKind.INT8_G32,
+            },
+        )
+
+        # 1. Default cache has immutable_page_cache=False (TOCTOU-safe).
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_path = root / "doc.mkkv"
+            p_path.write_bytes(blob_a)
+
+            pc_def = MongrelKVPageCache()
+            self.assertFalse(pc_def.immutable_page_cache)
+            s1, r1, pd1 = pc_def.load_verified_summary("doc.mkkv", allowed_dir=root)
+            self.assertIsNotNone(r1)
+            self.assertEqual(pc_def.stats["digest_misses"], 1)
+            s2, r2, _ = pc_def.load_verified_summary("doc.mkkv", allowed_dir=root)
+            self.assertEqual(pc_def.stats["digest_hits"], 1)
+            self.assertEqual(s1.sha256, s2.sha256)
+
+            # Mutate file in-place: default TOCTOU-safe cache MUST detect the change immediately!
+            p_path.write_bytes(blob_b)
+            s3, _, _ = pc_def.load_verified_summary("doc.mkkv", allowed_dir=root)
+            self.assertEqual(s3.sha256, compute_sha256_hex(blob_b))
+            self.assertNotEqual(s3.sha256, s1.sha256)
+            self.assertEqual(pc_def.stats["digest_misses"], 2)
+
+            # 2. Opt-in immutable_page_cache=True + tenant-isolated hydrated MLX cache.
+            pc_imm = MongrelKVPageCache(immutable_page_cache=True)
+            sum1, raw1, pol1 = pc_imm.load_verified_summary(
+                "doc.mkkv", allowed_dir=root, tenant_id="tenant-a"
+            )
+            self.assertIsNotNone(raw1)
+            c1 = [
+                KVCache() if is_global_layer(lid) else RotatingKVCache(max_size=16)
+                for lid in range(24)
+            ]
+            res1 = hydrate_prompt_cache(
+                None,
+                c1,
+                sum1.to_loaded_page(),
+                dtype=mx.bfloat16,
+                page_cache=pc_imm,
+                raw_blob=raw1,
+                tenant_id="tenant-a",
+                policy_digest=pol1,
+            )
+            self.assertFalse(res1.extra_metadata["hydrated_cache_hit"])
+            self.assertEqual(pc_imm.stats["hydrated_misses"], 1)
+            self.assertGreater(pc_imm.hydrated_cache.total_bytes, 0)
+
+            # Second call for same tenant hits BOTH immutable path cache (raw_blob=None) and hydrated cache!
+            sum2, raw2, pol2 = pc_imm.load_verified_summary(
+                "doc.mkkv", allowed_dir=root, tenant_id="tenant-a"
+            )
+            self.assertIsNone(raw2)
+            self.assertEqual(pc_imm.stats["immutable_hits"], 1)
+            c2 = [
+                KVCache() if is_global_layer(lid) else RotatingKVCache(max_size=16)
+                for lid in range(24)
+            ]
+            res2 = hydrate_prompt_cache(
+                None,
+                c2,
+                sum2.to_loaded_page(),
+                dtype=mx.bfloat16,
+                page_cache=pc_imm,
+                raw_blob=raw2,
+                tenant_id="tenant-a",
+                policy_digest=pol2,
+            )
+            self.assertTrue(res2.extra_metadata["hydrated_cache_hit"])
+            self.assertEqual(pc_imm.stats["hydrated_hits"], 1)
+
+            # Different tenant MUST NOT share hydrated MLX cache entry!
+            c3 = [
+                KVCache() if is_global_layer(lid) else RotatingKVCache(max_size=16)
+                for lid in range(24)
+            ]
+            res3 = hydrate_prompt_cache(
+                None,
+                c3,
+                sum2.to_loaded_page(),
+                dtype=mx.bfloat16,
+                page_cache=pc_imm,
+                raw_blob=raw2,
+                tenant_id="tenant-b",
+                policy_digest=pol2,
+            )
+            self.assertFalse(res3.extra_metadata["hydrated_cache_hit"])
+            self.assertEqual(pc_imm.stats["hydrated_misses"], 2)
+
+            # Invalidating immutable path cache forces disk re-read.
+            pc_imm.invalidate_immutable_page_cache()
+            _, raw_after, _ = pc_imm.load_verified_summary(
+                "doc.mkkv", allowed_dir=root, tenant_id="tenant-a"
+            )
+            self.assertIsNotNone(raw_after)
+
+            # 3. Server CLI flags & request-level expected_crc32 / expected_sha256 pins (Issue 3).
+            s_args = setup_server_arg_parser().parse_args([])
+            self.assertFalse(s_args.mongrel_kv_immutable_page_cache)
+            self.assertIsNone(s_args.mongrel_kv_crc32)
+            self.assertIsNone(s_args.mongrel_kv_sha256)
+            g_args = setup_generate_arg_parser().parse_args(
+                [
+                    "--mongrel-kv-page",
+                    "doc.mkkv",
+                    "--mongrel-kv-crc32",
+                    f"{compute_crc32(blob_b):08x}",
+                    "--mongrel-kv-sha256",
+                    compute_sha256_hex(blob_b),
+                ]
+            )
+            self.assertEqual(g_args.mongrel_kv_sha256, compute_sha256_hex(blob_b))
+
+            handler = MongrelKVAPIHandler.__new__(MongrelKVAPIHandler)
+            handler.response_generator = SimpleNamespace(
+                cli_args=SimpleNamespace(
+                    mongrel_kv_dir=str(root),
+                    mongrel_kv_page=None,
+                    mongrel_kv_system_prompt_sha256=None,
+                    mongrel_kv_base_fingerprint=None,
+                    mongrel_kv_crc32=f"{compute_crc32(blob_b):08x}",
+                    mongrel_kv_sha256=compute_sha256_hex(blob_b),
+                    chat_template_args={},
+                )
+            )
+            handler.body = {
+                "mongrel_kv_page": "doc.mkkv",
+                "mongrel_kv_crc32": f"{compute_crc32(blob_b):08x}",
+                "mongrel_kv_sha256": compute_sha256_hex(blob_b),
+                "mongrel_kv_tenant_id": "t1",
+            }
+            handler._validate_mongrel_kv_parameters()
+            self.assertEqual(handler.mongrel_kv_args.expected_crc32, compute_crc32(blob_b))
+            self.assertEqual(
+                handler.mongrel_kv_args.expected_sha256, compute_sha256_hex(blob_b)
+            )
+            self.assertEqual(handler.mongrel_kv_args.tenant_id, "t1")
+
+            # Conflicting request pin vs server policy fails closed.
+            handler.body["mongrel_kv_crc32"] = f"{compute_crc32(blob_b) ^ 1:08x}"
+            with self.assertRaises(ValueError):
+                handler._validate_mongrel_kv_parameters()
+            handler.body["mongrel_kv_crc32"] = f"{compute_crc32(blob_b):08x}"
+            handler.body["mongrel_kv_sha256"] = "0" * 64
+            with self.assertRaises(ValueError):
+                handler._validate_mongrel_kv_parameters()
+
+            # Wrong pin against actual bytes fails closed with MongrelKVIntegrityError.
+            with self.assertRaises(MongrelKVIntegrityError):
+                pc_def.load_verified_summary(
+                    "doc.mkkv",
+                    allowed_dir=root,
+                    expected_crc32=compute_crc32(blob_b) ^ 0xFF,
+                )
+            with self.assertRaises(MongrelKVIntegrityError):
+                pc_def.load_verified_summary(
+                    "doc.mkkv",
+                    allowed_dir=root,
+                    expected_sha256="0" * 64,
+                )
+
+        # 4. F2: per-entry rollback survives a throwing slot and STILL restores later slots!
+        class _ThrowingRollbackKV(KVCache):
+            def __init__(self):
+                super().__init__()
+                self._arm = False
+
+            @property
+            def keys(self):
+                return self._k if hasattr(self, "_k") else None
+
+            @keys.setter
+            def keys(self, val):
+                if getattr(self, "_arm", False):
+                    raise RuntimeError("simulated rollback failure on slot 0")
+                self._k = val
+
+        c_throw = _ThrowingRollbackKV()
+        c_ok = KVCache()
+        c_ok.update_and_fetch(
+            mx.ones((1, 2, 2, 64), dtype=mx.float32),
+            mx.ones((1, 2, 2, 64), dtype=mx.float32),
+        )
+        c_throw._arm = True
+        _hydrate_mod._rollback_kv_entries(
+            [
+                (c_throw, None, None, 0, None),
+                (c_ok, None, None, 0, None),
+            ]
+        )
+        self.assertIsNone(c_ok.keys)
+        self.assertEqual(c_ok.offset, 0)
+
+        class _ThrowingArraysCache(ArraysCache):
+            def __setitem__(self, idx, value):
+                if idx == 0:
+                    raise RuntimeError("simulated array rollback failure")
+                super().__setitem__(idx, value)
+
+        ac_bad = _ThrowingArraysCache(2)
+        ac_bad.cache[1] = mx.ones((1, 4), dtype=mx.float32)
+        _hydrate_mod._rollback_array_entries([(ac_bad, [None, None])])
+        self.assertIsNone(ac_bad.cache[1])
 
 
 if __name__ == "__main__":

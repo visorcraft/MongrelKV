@@ -70,6 +70,7 @@ from mongrelkv import (
     compute_combined_page_checksum,
     compute_crc32,
     compute_mongrelkv_cache_key,
+    compute_prefix_cache_isolation_salt,
     compute_sha256_hex,
     compute_system_prompt_sha256,
     decode_hybrid_kv_tensor,
@@ -80,16 +81,23 @@ from mongrelkv import (
     encode_mhsp,
     encode_mkkv_v1,
     encode_mkkv_v2,
+    escape_standard_cache_salt,
+    estimate_parsed_page_expanded_bytes,
     extract_chat_system_prompt,
     f16_u16_to_f32,
     f32_to_bf16_bytes,
     f32_to_f16_u16,
     is_global_layer,
     load_mongrelkv_page,
+    load_trusted_local_mongrelkv_page,
+    match_tok_hist_prefix_le32,
+    pack_tok_hist_le32,
     parse_chsp,
     parse_mhsp,
     parse_mkkv,
     parse_mongrelkv_page,
+    parse_mongrelkv_page_metadata,
+    parse_strict_json_object,
     quantize_mkkv_tensor,
     quantize_recurrent_state,
     read_base_fingerprint,
@@ -98,6 +106,10 @@ from mongrelkv import (
     resolve_mongrelkv_page_path,
     scope_has_local_layers,
     sign_manifest_hmac,
+    validate_hybrid_kv_bytes,
+    validate_mkkv_tensor_bytes,
+    validate_recurrent_state_bytes,
+    verify_blob_digests,
     verify_crc32,
     verify_effective_system_prompt,
     verify_local_model_base_fingerprint,
@@ -105,18 +117,28 @@ from mongrelkv import (
     verify_page_security,
 )
 
-from .cli import generate_with_mongrelkv
 from .hydrate import (
     MongrelKVHydrationResult,
+    MongrelKVPageCache,
     hydrate_prompt_cache,
     prepare_and_hydrate_prompt_cache,
+    warmup_mongrelkv_mlx,
 )
-from .server import (
-    MongrelKVAPIHandler,
-    MongrelKVArguments,
-    MongrelKVGenerationArguments,
-    MongrelKVResponseGenerator,
-)
+
+try:
+    from .cli import generate_with_mongrelkv
+    from .server import (
+        MongrelKVAPIHandler,
+        MongrelKVArguments,
+        MongrelKVGenerationArguments,
+        MongrelKVResponseGenerator,
+    )
+except ImportError:  # pragma: no cover - non-Apple CPU fallback without mlx/mlx-lm
+    generate_with_mongrelkv = None  # type: ignore[assignment]
+    MongrelKVAPIHandler = None  # type: ignore[assignment,misc]
+    MongrelKVArguments = None  # type: ignore[assignment,misc]
+    MongrelKVGenerationArguments = None  # type: ignore[assignment,misc]
+    MongrelKVResponseGenerator = None  # type: ignore[assignment,misc]
 
 __version__ = "1.0.1"
 
@@ -178,6 +200,7 @@ __all__ = [
     "MongrelKVIntegrityError",
     "MongrelKVLayer",
     "MongrelKVPage",
+    "MongrelKVPageCache",
     "MongrelKVResponseGenerator",
     "MongrelKVSecurityError",
     "MongrelKVValidationError",
@@ -194,6 +217,7 @@ __all__ = [
     "compute_combined_page_checksum",
     "compute_crc32",
     "compute_mongrelkv_cache_key",
+    "compute_prefix_cache_isolation_salt",
     "compute_sha256_hex",
     "compute_system_prompt_sha256",
     "decode_hybrid_kv_tensor",
@@ -204,6 +228,8 @@ __all__ = [
     "encode_mhsp",
     "encode_mkkv_v1",
     "encode_mkkv_v2",
+    "escape_standard_cache_salt",
+    "estimate_parsed_page_expanded_bytes",
     "extract_chat_system_prompt",
     "f16_u16_to_f32",
     "f32_to_bf16_bytes",
@@ -212,10 +238,15 @@ __all__ = [
     "hydrate_prompt_cache",
     "is_global_layer",
     "load_mongrelkv_page",
+    "load_trusted_local_mongrelkv_page",
+    "match_tok_hist_prefix_le32",
+    "pack_tok_hist_le32",
     "parse_chsp",
     "parse_mhsp",
     "parse_mkkv",
     "parse_mongrelkv_page",
+    "parse_mongrelkv_page_metadata",
+    "parse_strict_json_object",
     "prepare_and_hydrate_prompt_cache",
     "quantize_mkkv_tensor",
     "quantize_recurrent_state",
@@ -225,9 +256,14 @@ __all__ = [
     "resolve_mongrelkv_page_path",
     "scope_has_local_layers",
     "sign_manifest_hmac",
+    "validate_hybrid_kv_bytes",
+    "validate_mkkv_tensor_bytes",
+    "validate_recurrent_state_bytes",
+    "verify_blob_digests",
     "verify_crc32",
     "verify_effective_system_prompt",
     "verify_local_model_base_fingerprint",
     "verify_manifest_hmac",
     "verify_page_security",
+    "warmup_mongrelkv_mlx",
 ]

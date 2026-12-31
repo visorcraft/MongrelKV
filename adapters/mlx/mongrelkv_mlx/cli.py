@@ -23,14 +23,13 @@ from mlx_lm.sample_utils import make_sampler
 from mlx_lm.utils import load
 from mongrelkv import (
     MongrelKVValidationError,
-    load_mongrelkv_page,
-    load_trusted_local_mongrelkv_page,
     verify_effective_system_prompt,
     verify_local_model_base_fingerprint,
 )
 
 from .hydrate import (
     MongrelKVHydrationResult,
+    MongrelKVPageCache,
     hydrate_prompt_cache,
     prepare_and_hydrate_prompt_cache,
 )
@@ -68,6 +67,20 @@ def setup_arg_parser():
             default=None,
             help="Expected base/model fingerprint hex digest for --mongrel-kv-page (fail closed).",
         )
+    if "--mongrel-kv-crc32" not in existing:
+        parser.add_argument(
+            "--mongrel-kv-crc32",
+            type=str,
+            default=None,
+            help="Expected unsigned 32-bit CRC32 hex/int digest for --mongrel-kv-page (fail closed).",
+        )
+    if "--mongrel-kv-sha256" not in existing:
+        parser.add_argument(
+            "--mongrel-kv-sha256",
+            type=str,
+            default=None,
+            help="Expected 64-char hex SHA-256 digest for --mongrel-kv-page (fail closed).",
+        )
     return parser
 
 
@@ -86,11 +99,14 @@ def generate_with_mongrelkv(
     model_path: Optional[Union[str, Path]] = None,
     system_prompt: Optional[str] = None,
     expected_crc32: Optional[Union[int, str]] = None,
+    expected_sha256: Optional[str] = None,
     expected_system_prompt_sha256: Optional[str] = None,
     expected_base_fingerprint: Optional[Union[str, bytes]] = None,
     hmac_key: Optional[Union[bytes, str]] = None,
     strict_bolt_geometry: bool = False,
     return_hydration: bool = False,
+    page_cache: Optional[MongrelKVPageCache] = None,
+    tenant_id: str = "",
     **generate_kwargs: Any,
 ) -> Union[str, tuple[str, MongrelKVHydrationResult]]:
     """Hydrate a MongrelKV/MHSP/CHSP page into a stock mlx-lm cache and run `generate()`."""
@@ -102,15 +118,23 @@ def generate_with_mongrelkv(
         raise MongrelKVValidationError(
             f"pos_offset must be an integer >= 0, got {pos_offset!r}"
         )
-    loaded = load_mongrelkv_page(
+    active_cache = page_cache if page_cache is not None else MongrelKVPageCache()
+    summary, raw_blob, policy_digest = active_cache.load_verified_summary(
         page_path,
+        tenant_id=tenant_id,
         allowed_dir=allowed_dir,
         expected_crc32=expected_crc32,
+        expected_sha256=expected_sha256,
         expected_system_prompt_sha256=expected_system_prompt_sha256,
         expected_base_fingerprint=expected_base_fingerprint,
         hmac_key=hmac_key,
         strict_bolt_geometry=strict_bolt_geometry,
-        decode_tensors=False,
+    )
+    loaded = summary.to_loaded_page()
+    raw_blob_loader = (
+        (lambda: active_cache.load_pinned_blob(page_path, summary, allowed_dir=allowed_dir))
+        if raw_blob is None
+        else None
     )
     if system_prompt is not None or loaded.system_prompt_sha256 is not None:
         verify_effective_system_prompt(
@@ -137,6 +161,12 @@ def generate_with_mongrelkv(
                 captured_token_origin=captured_token_origin,
                 max_kv_size=max_kv_size,
                 prefill_step_size=prefill_step_size,
+                page_cache=page_cache,
+                raw_blob=raw_blob,
+                raw_blob_loader=raw_blob_loader,
+                tenant_id=tenant_id,
+                policy_digest=policy_digest,
+                strict_bolt_geometry=strict_bolt_geometry,
             )
         else:
             cache = make_prompt_cache(model, max_kv_size=max_kv_size)
@@ -146,6 +176,12 @@ def generate_with_mongrelkv(
                 loaded,
                 pos_offset=0,
                 captured_token_origin=captured_token_origin,
+                page_cache=page_cache,
+                raw_blob=raw_blob,
+                raw_blob_loader=raw_blob_loader,
+                tenant_id=tenant_id,
+                policy_digest=policy_digest,
+                strict_bolt_geometry=strict_bolt_geometry,
             )
             effective_prompt = prompt
     else:
@@ -156,6 +192,12 @@ def generate_with_mongrelkv(
             loaded,
             pos_offset=pos_offset,
             captured_token_origin=captured_token_origin,
+            page_cache=page_cache,
+            raw_blob=raw_blob,
+            raw_blob_loader=raw_blob_loader,
+            tenant_id=tenant_id,
+            policy_digest=policy_digest,
+            strict_bolt_geometry=strict_bolt_geometry,
         )
         effective_prompt = prompt
     output = generate(
@@ -191,10 +233,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         args.mongrel_kv_pos_offset != 0
         or args.mongrel_kv_system_prompt_sha256 is not None
         or args.mongrel_kv_base_fingerprint is not None
+        or args.mongrel_kv_crc32 is not None
+        or args.mongrel_kv_sha256 is not None
     ):
         raise ValueError(
-            "--mongrel-kv-pos-offset, --mongrel-kv-system-prompt-sha256, and "
-            "--mongrel-kv-base-fingerprint require --mongrel-kv-page."
+            "--mongrel-kv-pos-offset, --mongrel-kv-system-prompt-sha256, "
+            "--mongrel-kv-base-fingerprint, --mongrel-kv-crc32, and "
+            "--mongrel-kv-sha256 require --mongrel-kv-page."
         )
 
     template_kwargs = {}
@@ -204,6 +249,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             raise ValueError("--chat-template-config must decode to a JSON object.")
 
     loaded_mongrel_kv = None
+    loaded_mongrel_kv_raw_blob: Optional[bytes] = None
     if using_mongrel_kv:
         if args.mongrel_kv_pos_offset < 0:
             raise ValueError("--mongrel-kv-pos-offset must be >= 0.")
@@ -222,12 +268,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 "--chat-template-config reasoning_effort is forbidden with --mongrel-kv-page (spec/SECURITY.md §2.3)."
             )
         template_kwargs = {**template_kwargs, "enable_thinking": False}
-        loaded_mongrel_kv = load_trusted_local_mongrelkv_page(
+        summary, loaded_mongrel_kv_raw_blob, _ = MongrelKVPageCache().load_verified_summary(
             args.mongrel_kv_page,
+            expected_crc32=args.mongrel_kv_crc32,
+            expected_sha256=args.mongrel_kv_sha256,
             expected_system_prompt_sha256=args.mongrel_kv_system_prompt_sha256,
             expected_base_fingerprint=args.mongrel_kv_base_fingerprint,
-            decode_tensors=False,
         )
+        loaded_mongrel_kv = summary.to_loaded_page()
         verify_local_model_base_fingerprint(
             loaded_mongrel_kv,
             args.model,
@@ -361,6 +409,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             max_kv_size=args.max_kv_size,
             input_embeddings=input_embeddings,
             prefill_step_size=args.prefill_step_size,
+            raw_blob=loaded_mongrel_kv_raw_blob,
         )
 
     response = generate(

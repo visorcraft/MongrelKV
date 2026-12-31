@@ -404,6 +404,25 @@ class MongrelKVPage:
             layer.k is not None and layer.v is not None for layer in self.layers
         )
 
+    def validate_numeric(self) -> None:
+        """Validate canonical wire finiteness/Int8Group32 invariants across all layers."""
+        for layer in self.layers:
+            shape = (self.n_tokens, self.n_kv_heads, layer.head_dim)
+            if layer.k is not None and layer.v is not None:
+                if not np.all(np.isfinite(layer.k)) or not np.all(np.isfinite(layer.v)):
+                    raise MongrelKVValidationError(
+                        f"MKKV layer {layer.layer_id} decoded K/V contains non-finite value"
+                    )
+            elif layer.k_data is not None and layer.v_data is not None:
+                ks = layer.k_scales_f16 if layer.k_scales_f16 is not None else b""
+                vs = layer.v_scales_f16 if layer.v_scales_f16 is not None else b""
+                validate_mkkv_tensor_bytes(layer.k_data, ks, layer.quant, shape)
+                validate_mkkv_tensor_bytes(layer.v_data, vs, layer.quant, shape)
+            else:
+                raise MongrelKVValidationError(
+                    f"MKKV layer {layer.layer_id} has neither decoded tensors nor raw wire bytes"
+                )
+
 
 def encode_mkkv_v1(
     *,
@@ -640,18 +659,21 @@ def encode_mkkv_v2(
 
 
 def parse_mkkv(
-    blob: bytes,
+    blob: Union[bytes, bytearray, memoryview],
     *,
     strict_bolt_geometry: bool = False,
     decode_tensors: bool = True,
+    validate_numeric: bool = True,
 ) -> MongrelKVPage:
     """Strictly parse (and optionally dequantize) an MKKV v1 or v2 binary page (fail closed).
 
-    When `decode_tensors=False`, all header, descriptor, decompression-bomb, and wire
-    numeric invariants (finiteness, canonical Int8Group32 scales/weights) are still
-    strictly validated fail-closed, while layer K/V payloads are exposed as zero-copy
-    `memoryview` slices (`k_data`, `v_data`, `k_scales_f16`, `v_scales_f16`) without
-    allocating FP32 NumPy arrays.
+    When `decode_tensors=False`, all header, descriptor, and decompression-bomb
+    invariants are strictly validated fail-closed while exposing layer K/V payloads
+    as zero-copy `memoryview` slices (`k_data`, `v_data`, `k_scales_f16`,
+    `v_scales_f16`) without allocating FP32 NumPy arrays. When `validate_numeric=True`
+    (the default), wire finiteness and canonical `Int8Group32` invariants are also
+    validated; pass `validate_numeric=False` (with `decode_tensors=False`) only for
+    metadata-only inspection or already-validated immutable cache paths.
     """
     if not isinstance(blob, (bytes, bytearray, memoryview)):
         raise MongrelKVValidationError("MKKV payload must be bytes")
@@ -875,8 +897,9 @@ def parse_mkkv(
                 )
             )
         else:
-            validate_mkkv_tensor_bytes(k_view, ks_view, lq, shape)
-            validate_mkkv_tensor_bytes(v_view, vs_view, lq, shape)
+            if validate_numeric:
+                validate_mkkv_tensor_bytes(k_view, ks_view, lq, shape)
+                validate_mkkv_tensor_bytes(v_view, vs_view, lq, shape)
             layers.append(
                 MongrelKVLayer(
                     layer_id=lid,

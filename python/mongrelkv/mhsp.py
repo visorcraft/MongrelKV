@@ -9,7 +9,7 @@ import hmac
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -26,6 +26,7 @@ from .security import (
     dequantize_recurrent_state,
     quantize_recurrent_state,
     validate_hybrid_kv_bytes,
+    validate_recurrent_state_bytes,
 )
 
 MHSP_FIXED_HEADER_FMT = "<18IBBBB"
@@ -335,6 +336,7 @@ class Qwen4IndexerState:
 class Qwen4GdnState:
     conv_state: Optional[np.ndarray]  # [gdn_dconv - 1, gdn_c] FP32
     state: Optional[np.ndarray]  # [gdn_nv, gdn_dv, gdn_dk] FP32
+    raw_state_bytes: Optional[Union[bytes, memoryview]] = None
 
 
 @dataclass(frozen=True)
@@ -348,14 +350,15 @@ class Qwen4LayerState:
 
 @dataclass(frozen=True)
 class Qwen4StatePage:
-    """Validated MHSP v1/v2 page with GDN recurrent state always restored to FP32."""
+    """Validated MHSP v1/v2 page with GDN recurrent state restored to FP32 or raw wire bytes."""
 
     envelope: HybridEnvelope
     header: Qwen4Header
     layers: Tuple[Qwen4LayerState, ...]
-    ple_conv: np.ndarray  # [ple_conv_k - 1, ple_ngram, hc, hidden] FP32
+    ple_conv: np.ndarray  # [ple_conv_k - 1, ple_ngram, hc, hidden] FP32 (empty if tensors_decoded=False)
     tok_hist: np.ndarray  # [n_pos] int32
-    last_h_nextn: np.ndarray  # [hc, hidden] FP32
+    last_h_nextn: np.ndarray  # [hc, hidden] FP32 (empty if tensors_decoded=False)
+    tensors_decoded: bool = True
 
     @property
     def magic(self) -> bytes:
@@ -364,6 +367,20 @@ class Qwen4StatePage:
     @property
     def recurrent_quant(self) -> HybridRecurrentQuant:
         return self.envelope.recurrent_quant
+
+    @property
+    def has_decoded_tensors(self) -> bool:
+        return self.tensors_decoded
+
+    @property
+    def has_decoded_recurrent_states(self) -> bool:
+        if not self.tensors_decoded:
+            return False
+        for layer in self.layers:
+            if layer.row.presence & MHSP_PRESENCE_GDN:
+                if layer.gdn is None or layer.gdn.state is None:
+                    return False
+        return True
 
     def validate(self) -> None:
         self._validate_inner(check_header_and_rows=True, check_kv_bytes=True)
@@ -383,10 +400,11 @@ class Qwen4StatePage:
             )
         n_pos = self.envelope.n_pos
         kv_bytes = self.header.kv_tensor_bytes(n_pos)
+        rquant = self.envelope.recurrent_quant
+        state_el = self.header.gdn_state_elements()
         if check_header_and_rows:
             self.header.indexer_ring_elements()
             self.header.gdn_conv_elements()
-            self.header.gdn_state_elements()
 
         qsa_rows = 0
         gdn_rows = 0
@@ -406,79 +424,114 @@ class Qwen4StatePage:
                     raise MongrelKVValidationError(
                         f"MHSP layer {row.layer_id} indexer pool_stride {row.pool_stride} != header idx_kpool {self.header.idx_kpool}"
                     )
-            has_kv = bool(p & MHSP_PRESENCE_KV)
-            if has_kv != (layer.k_bytes is not None) or has_kv != (
-                layer.v_bytes is not None
-            ):
-                raise MongrelKVValidationError(
-                    f"MHSP layer {row.layer_id} KV presence mismatch (orphan K/V buffer forbidden)"
-                )
-            if has_kv:
-                assert layer.k_bytes is not None and layer.v_bytes is not None
-                if len(layer.k_bytes) != kv_bytes or len(layer.v_bytes) != kv_bytes:
-                    raise MongrelKVValidationError(
-                        f"MHSP layer {row.layer_id} K/V byte length mismatch"
-                    )
-                if check_kv_bytes:
-                    validate_hybrid_kv_bytes(
-                        layer.k_bytes,
-                        self.header.kv_type,
-                        (n_pos, self.header.n_kv_heads, self.header.head_dim),
-                    )
-                    validate_hybrid_kv_bytes(
-                        layer.v_bytes,
-                        self.header.kv_type,
-                        (n_pos, self.header.n_kv_heads, self.header.head_dim),
-                    )
-            if bool(p & MHSP_PRESENCE_INDEXER) != (layer.indexer is not None):
-                raise MongrelKVValidationError(
-                    f"MHSP layer {row.layer_id} indexer presence mismatch"
-                )
-            if layer.indexer is not None:
-                exp_ring_shape = (MHSP_INDEXER_RING_ENTRIES, self.header.idx_hd)
-                exp_pool_shape = (row.n_pool, self.header.idx_hd)
-                if layer.indexer.ring.shape != exp_ring_shape:
-                    raise MongrelKVValidationError(
-                        f"MHSP layer {row.layer_id} indexer ring shape {layer.indexer.ring.shape} != {exp_ring_shape}"
-                    )
-                if layer.indexer.pooled_keys.shape != exp_pool_shape:
-                    raise MongrelKVValidationError(
-                        f"MHSP layer {row.layer_id} indexer pooled_keys shape {layer.indexer.pooled_keys.shape} != {exp_pool_shape}"
-                    )
-            if bool(p & (MHSP_PRESENCE_GDN | MHSP_PRESENCE_CONV)) != (
-                layer.gdn is not None
-            ):
-                raise MongrelKVValidationError(
-                    f"MHSP layer {row.layer_id} GDN presence mismatch"
-                )
-            if layer.gdn is not None:
-                if bool(p & MHSP_PRESENCE_CONV) != (layer.gdn.conv_state is not None):
-                    raise MongrelKVValidationError(
-                        f"MHSP layer {row.layer_id} conv presence mismatch"
-                    )
-                if bool(p & MHSP_PRESENCE_GDN) != (layer.gdn.state is not None):
-                    raise MongrelKVValidationError(
-                        f"MHSP layer {row.layer_id} state presence mismatch"
-                    )
-                exp_conv_shape = (self.header.gdn_dconv - 1, self.header.gdn_c())
-                exp_state_shape = (
-                    self.header.gdn_nv,
-                    self.header.gdn_dv,
-                    self.header.gdn_dk,
-                )
-                if (
-                    layer.gdn.conv_state is not None
-                    and layer.gdn.conv_state.shape != exp_conv_shape
+            if self.tensors_decoded:
+                has_kv = bool(p & MHSP_PRESENCE_KV)
+                if has_kv != (layer.k_bytes is not None) or has_kv != (
+                    layer.v_bytes is not None
                 ):
                     raise MongrelKVValidationError(
-                        f"MHSP layer {row.layer_id} conv shape {layer.gdn.conv_state.shape} != {exp_conv_shape}"
+                        f"MHSP layer {row.layer_id} KV presence mismatch (orphan K/V buffer forbidden)"
                     )
-                if (
-                    layer.gdn.state is not None
-                    and layer.gdn.state.shape != exp_state_shape
+                if has_kv:
+                    assert layer.k_bytes is not None and layer.v_bytes is not None
+                    if len(layer.k_bytes) != kv_bytes or len(layer.v_bytes) != kv_bytes:
+                        raise MongrelKVValidationError(
+                            f"MHSP layer {row.layer_id} K/V byte length mismatch"
+                        )
+                    if check_kv_bytes:
+                        validate_hybrid_kv_bytes(
+                            layer.k_bytes,
+                            self.header.kv_type,
+                            (n_pos, self.header.n_kv_heads, self.header.head_dim),
+                        )
+                        validate_hybrid_kv_bytes(
+                            layer.v_bytes,
+                            self.header.kv_type,
+                            (n_pos, self.header.n_kv_heads, self.header.head_dim),
+                        )
+                if bool(p & MHSP_PRESENCE_INDEXER) != (layer.indexer is not None):
+                    raise MongrelKVValidationError(
+                        f"MHSP layer {row.layer_id} indexer presence mismatch"
+                    )
+                if layer.indexer is not None:
+                    exp_ring_shape = (MHSP_INDEXER_RING_ENTRIES, self.header.idx_hd)
+                    exp_pool_shape = (row.n_pool, self.header.idx_hd)
+                    if layer.indexer.ring.shape != exp_ring_shape:
+                        raise MongrelKVValidationError(
+                            f"MHSP layer {row.layer_id} indexer ring shape {layer.indexer.ring.shape} != {exp_ring_shape}"
+                        )
+                    if layer.indexer.pooled_keys.shape != exp_pool_shape:
+                        raise MongrelKVValidationError(
+                            f"MHSP layer {row.layer_id} indexer pooled_keys shape {layer.indexer.pooled_keys.shape} != {exp_pool_shape}"
+                        )
+                if bool(p & (MHSP_PRESENCE_GDN | MHSP_PRESENCE_CONV)) != (
+                    layer.gdn is not None
                 ):
                     raise MongrelKVValidationError(
-                        f"MHSP layer {row.layer_id} state shape {layer.gdn.state.shape} != canonical {exp_state_shape}"
+                        f"MHSP layer {row.layer_id} GDN presence mismatch"
+                    )
+                if layer.gdn is not None:
+                    if bool(p & MHSP_PRESENCE_CONV) != (
+                        layer.gdn.conv_state is not None
+                    ):
+                        raise MongrelKVValidationError(
+                            f"MHSP layer {row.layer_id} conv presence mismatch"
+                        )
+                    has_gdn_state = (layer.gdn.state is not None) or (
+                        layer.gdn.raw_state_bytes is not None
+                    )
+                    if bool(p & MHSP_PRESENCE_GDN) != has_gdn_state:
+                        raise MongrelKVValidationError(
+                            f"MHSP layer {row.layer_id} state presence mismatch"
+                        )
+                    exp_conv_shape = (self.header.gdn_dconv - 1, self.header.gdn_c())
+                    exp_state_shape = (
+                        self.header.gdn_nv,
+                        self.header.gdn_dv,
+                        self.header.gdn_dk,
+                    )
+                    if (
+                        layer.gdn.conv_state is not None
+                        and layer.gdn.conv_state.shape != exp_conv_shape
+                    ):
+                        raise MongrelKVValidationError(
+                            f"MHSP layer {row.layer_id} conv shape {layer.gdn.conv_state.shape} != {exp_conv_shape}"
+                        )
+                    if (
+                        layer.gdn.state is not None
+                        and layer.gdn.state.shape != exp_state_shape
+                    ):
+                        raise MongrelKVValidationError(
+                            f"MHSP layer {row.layer_id} state shape {layer.gdn.state.shape} != canonical {exp_state_shape}"
+                        )
+                    if (
+                        layer.gdn.state is None
+                        and layer.gdn.raw_state_bytes is not None
+                    ):
+                        exp_state_bytes = rquant.encoded_byte_len(
+                            state_el, f"MHSP layer {row.layer_id} GDN state"
+                        )
+                        if len(layer.gdn.raw_state_bytes) != exp_state_bytes:
+                            raise MongrelKVValidationError(
+                                f"MHSP layer {row.layer_id} raw_state_bytes length "
+                                f"{len(layer.gdn.raw_state_bytes)} != {exp_state_bytes}"
+                            )
+                        if check_kv_bytes:
+                            validate_recurrent_state_bytes(
+                                layer.gdn.raw_state_bytes,
+                                state_el,
+                                rquant,
+                                f"MHSP layer {row.layer_id} GDN state",
+                            )
+            else:
+                if (
+                    layer.k_bytes is not None
+                    or layer.v_bytes is not None
+                    or layer.indexer is not None
+                    or layer.gdn is not None
+                ):
+                    raise MongrelKVValidationError(
+                        f"MHSP metadata-only page layer {row.layer_id} must not retain decoded buffers"
                     )
             if row.layer_type in (MHSP_LAYER_TYPE_QSA, MHSP_LAYER_TYPE_GDN):
                 if row.layer_type == MHSP_LAYER_TYPE_QSA:
@@ -513,15 +566,20 @@ class Qwen4StatePage:
             raise MongrelKVValidationError(
                 f"MHSP MTP row count {mtp_rows} != has_mtp {self.header.has_mtp}"
             )
-        exp_ple_shape = (
-            self.header.ple_conv_k - 1,
-            self.header.ple_ngram,
-            self.header.hc,
-            self.header.hidden,
-        )
-        if self.ple_conv.shape != exp_ple_shape:
+        if self.tensors_decoded:
+            exp_ple_shape = (
+                self.header.ple_conv_k - 1,
+                self.header.ple_ngram,
+                self.header.hc,
+                self.header.hidden,
+            )
+            if self.ple_conv.shape != exp_ple_shape:
+                raise MongrelKVValidationError(
+                    f"MHSP PLE conv shape {self.ple_conv.shape} != {exp_ple_shape}"
+                )
+        elif self.ple_conv.size != 0 or self.last_h_nextn.size != 0:
             raise MongrelKVValidationError(
-                f"MHSP PLE conv shape {self.ple_conv.shape} != {exp_ple_shape}"
+                "MHSP metadata-only page must not retain ple_conv or last_h_nextn buffers"
             )
         if not isinstance(self.tok_hist, np.ndarray):
             raise MongrelKVValidationError(
@@ -538,23 +596,30 @@ class Qwen4StatePage:
                 f"MHSP tok_hist dtype must be exact integer, got {self.tok_hist.dtype}"
             )
         max_tok = min(int(self.header.vocab), 0x80000000)
-        tok_i64 = self.tok_hist.astype(np.int64, copy=False)
-        if np.any((tok_i64 < 0) | (tok_i64 >= max_tok)):
-            raise MongrelKVValidationError(
-                f"MHSP tok_hist contains token outside [0, {max_tok})"
-            )
-        computed_prefix = hashlib.sha256(
-            np.ascontiguousarray(tok_i64, dtype="<u4").tobytes()
-        ).digest()
+        if np.issubdtype(self.tok_hist.dtype, np.unsignedinteger):
+            if np.any(self.tok_hist >= np.uint64(max_tok)):
+                raise MongrelKVValidationError(
+                    f"MHSP tok_hist contains token outside [0, {max_tok})"
+                )
+            tok_u4 = np.ascontiguousarray(self.tok_hist, dtype="<u4")
+        else:
+            tok_i64 = self.tok_hist.astype(np.int64, copy=False)
+            if np.any((tok_i64 < 0) | (tok_i64 >= max_tok)):
+                raise MongrelKVValidationError(
+                    f"MHSP tok_hist contains token outside [0, {max_tok})"
+                )
+            tok_u4 = np.ascontiguousarray(tok_i64, dtype="<u4")
+        computed_prefix = hashlib.sha256(tok_u4.tobytes()).digest()
         if not hmac.compare_digest(computed_prefix, self.envelope.prefix_token_sha256):
             raise MongrelKVValidationError(
                 "MHSP envelope prefix_token_sha256 does not match SHA-256(le32(tok_hist))"
             )
-        exp_nextn_shape = (self.header.hc, self.header.hidden)
-        if self.last_h_nextn.shape != exp_nextn_shape:
-            raise MongrelKVValidationError(
-                f"MHSP last_h_nextn shape {self.last_h_nextn.shape} != {exp_nextn_shape}"
-            )
+        if self.tensors_decoded:
+            exp_nextn_shape = (self.header.hc, self.header.hidden)
+            if self.last_h_nextn.shape != exp_nextn_shape:
+                raise MongrelKVValidationError(
+                    f"MHSP last_h_nextn shape {self.last_h_nextn.shape} != {exp_nextn_shape}"
+                )
 
 
 def encode_mhsp(
@@ -562,6 +627,10 @@ def encode_mhsp(
     quant: HybridRecurrentQuant = HybridRecurrentQuant.FP32,
 ) -> bytes:
     """Serialize a validated `Qwen4StatePage` to MHSP v1 (`FP32`) or v2 (`INT8_G32`/`BF16`)."""
+    if not page.tensors_decoded:
+        raise MongrelKVValidationError(
+            "Cannot encode metadata-only MHSP page parsed with decode_tensors=False"
+        )
     page.validate()
     family_header = page.header.encode()
     header_bytes = HYBRID_ENVELOPE_BYTES + len(family_header)
@@ -647,6 +716,17 @@ def encode_mhsp(
                 )
             if layer.gdn.state is not None:
                 payload.extend(quantize_recurrent_state(layer.gdn.state, quant))
+            elif layer.gdn.raw_state_bytes is not None:
+                if quant == page.recurrent_quant:
+                    payload.extend(layer.gdn.raw_state_bytes)
+                else:
+                    restored = dequantize_recurrent_state(
+                        layer.gdn.raw_state_bytes,
+                        state_el,
+                        page.recurrent_quant,
+                        f"MHSP layer {layer.row.layer_id} GDN state",
+                    )
+                    payload.extend(quantize_recurrent_state(restored, quant))
     payload.extend(_pack_finite_f32(page.ple_conv, "MHSP PLE conv state"))
     payload.extend(np.ascontiguousarray(page.tok_hist, dtype="<i4").tobytes())
     payload.extend(_pack_finite_f32(page.last_h_nextn, "MHSP last_h_nextn"))
@@ -667,15 +747,44 @@ def encode_mhsp(
     return env.encode() + family_header + bytes(payload)
 
 
-def parse_mhsp(blob: bytes) -> Qwen4StatePage:
-    """Strictly parse an MHSP v1 or v2 page, restoring GDN state once to FP32."""
-    data = bytes(blob)
-    if len(data) < 4 or data[:4] != MHSP_MAGIC:
-        raise MongrelKVValidationError(f"Expected MHSP magic, got {data[:4]!r}")
-    envelope = HybridEnvelope.decode(data)
+def parse_mhsp(
+    blob: Union[bytes, bytearray, memoryview],
+    *,
+    decode_tensors: bool = True,
+    decode_recurrent_states: bool = True,
+    validate_numeric: bool = True,
+) -> Qwen4StatePage:
+    """Strictly parse an MHSP v1 or v2 page.
+
+    - Default (`decode_tensors=True, decode_recurrent_states=True`): restores GDN
+      recurrent states once to FP32 and parses all tensors.
+    - `decode_tensors=False`: validates envelope, header, layer table, exact payload
+      framing, 256 MiB expanded FP32 decompression-bomb ceiling, `tok_hist` range +
+      SHA-256, and (when `validate_numeric=True`) in-place zero-alloc wire finiteness
+      across all KV/indexer/GDN/PLE/`last_h_nextn` bytes with ZERO FP32 recurrent/KV
+      tensor allocation. Pass `validate_numeric=False` for O(1) framing+`tok_hist`
+      metadata admission.
+    - `decode_recurrent_states=False` (with `decode_tensors=True`): exposes zero-copy
+      `raw_state_bytes` on each `Qwen4GdnState` (validated in-place when
+      `validate_numeric=True`) so GPU engines can upload INT8-G32/BF16 recurrent
+      state straight to device without CPU FP32 expansion.
+    """
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise MongrelKVValidationError("MHSP payload must be bytes")
+    if isinstance(blob, bytes):
+        mv = memoryview(blob)
+    elif isinstance(blob, memoryview) and blob.readonly:
+        mv = blob.cast("B") if (blob.format != "B" or blob.ndim != 1) else blob
+    else:
+        mv = memoryview(bytes(blob))
+    if len(mv) < 4 or mv[:4].tobytes() != MHSP_MAGIC:
+        raise MongrelKVValidationError(
+            f"Expected MHSP magic, got {mv[:4].tobytes()!r}"
+        )
+    envelope = HybridEnvelope.decode(mv)
     rquant = envelope.recurrent_quant
-    family_header_bytes = data[HYBRID_ENVELOPE_BYTES : envelope.header_bytes]
-    payload_bytes = data[envelope.header_bytes :]
+    family_header_bytes = mv[HYBRID_ENVELOPE_BYTES : envelope.header_bytes]
+    payload_bytes = mv[envelope.header_bytes :]
     header = Qwen4Header.decode(family_header_bytes)
 
     n_pos = envelope.n_pos
@@ -683,6 +792,7 @@ def parse_mhsp(blob: bytes) -> Qwen4StatePage:
     ring_el = header.indexer_ring_elements()
     conv_el = header.gdn_conv_elements()
     state_el = header.gdn_state_elements()
+    state_wire_bytes = rquant.encoded_byte_len(state_el, "MHSP GDN state bytes")
     ple_el = header.ple_conv_elements()
     nextn_el = header.nextn_elements()
 
@@ -734,11 +844,10 @@ def parse_mhsp(blob: bytes) -> Qwen4StatePage:
             expected_body += conv_b
             expanded_body += conv_b
         if row.presence & MHSP_PRESENCE_GDN:
-            state_b = rquant.encoded_byte_len(state_el, "MHSP GDN state bytes")
             fp32_b = _checked_hybrid_byte_len(
                 (state_el, 4), "MHSP expanded FP32 GDN state bytes"
             )
-            expected_body += state_b
+            expected_body += state_wire_bytes
             expanded_body += fp32_b
     expected_body += ple_bytes + tok_hist_bytes + nextn_bytes
     if expected_body != r.remaining:
@@ -758,14 +867,65 @@ def parse_mhsp(blob: bytes) -> Qwen4StatePage:
             f"MHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
         )
 
-    kv_list: List[Optional[Tuple[bytes, bytes]]] = [None] * expected_rows
     kv_shape = (n_pos, header.n_kv_heads, header.head_dim)
+    if not decode_tensors:
+        if validate_numeric:
+            for idx, row in enumerate(rows):
+                if row.presence & MHSP_PRESENCE_KV:
+                    k_v = r.take_view(kv_bytes, f"MHSP layer {idx} K")
+                    v_v = r.take_view(kv_bytes, f"MHSP layer {idx} V")
+                    validate_hybrid_kv_bytes(k_v, header.kv_type, kv_shape)
+                    validate_hybrid_kv_bytes(v_v, header.kv_type, kv_shape)
+            for idx, row in enumerate(rows):
+                if row.presence & MHSP_PRESENCE_INDEXER:
+                    r.validate_f32(ring_el, f"MHSP layer {idx} indexer ring")
+                    r.validate_f32(
+                        row.n_pool * header.idx_hd, f"MHSP layer {idx} pooled keys"
+                    )
+            for idx, row in enumerate(rows):
+                if row.presence & MHSP_PRESENCE_CONV:
+                    r.validate_f32(conv_el, f"MHSP layer {idx} GDN conv")
+                if row.presence & MHSP_PRESENCE_GDN:
+                    s_view = r.take_view(
+                        state_wire_bytes, f"MHSP layer {idx} GDN state"
+                    )
+                    validate_recurrent_state_bytes(
+                        s_view, state_el, rquant, f"MHSP layer {idx} GDN state"
+                    )
+            r.validate_f32(ple_el, "MHSP PLE conv state")
+            tok_view = r.take_view(tok_hist_bytes, "MHSP tok_hist")
+            tok_hist = np.frombuffer(tok_view, dtype="<i4").astype(np.int32, copy=True)
+            r.validate_f32(nextn_el, "MHSP last_h_nextn")
+        else:
+            r.skip(
+                expected_body - tok_hist_bytes - nextn_bytes,
+                "MHSP tensor payload",
+            )
+            tok_view = r.take_view(tok_hist_bytes, "MHSP tok_hist")
+            tok_hist = np.frombuffer(tok_view, dtype="<i4").astype(np.int32, copy=True)
+            r.skip(nextn_bytes, "MHSP last_h_nextn")
+        r.expect_end("MHSP payload")
+        meta_layers = tuple(Qwen4LayerState(row=rows[i]) for i in range(expected_rows))
+        page = Qwen4StatePage(
+            envelope=envelope,
+            header=header,
+            layers=meta_layers,
+            ple_conv=np.empty(0, dtype=np.float32),
+            tok_hist=tok_hist,
+            last_h_nextn=np.empty(0, dtype=np.float32),
+            tensors_decoded=False,
+        )
+        page._validate_inner(check_header_and_rows=False, check_kv_bytes=False)
+        return page
+
+    kv_list: List[Optional[Tuple[bytes, bytes]]] = [None] * expected_rows
     for idx, row in enumerate(rows):
         if row.presence & MHSP_PRESENCE_KV:
             k_b = r.take(kv_bytes, f"MHSP layer {idx} K")
             v_b = r.take(kv_bytes, f"MHSP layer {idx} V")
-            validate_hybrid_kv_bytes(k_b, header.kv_type, kv_shape)
-            validate_hybrid_kv_bytes(v_b, header.kv_type, kv_shape)
+            if validate_numeric:
+                validate_hybrid_kv_bytes(k_b, header.kv_type, kv_shape)
+                validate_hybrid_kv_bytes(v_b, header.kv_type, kv_shape)
             kv_list[idx] = (k_b, v_b)
 
     idx_list: List[Optional[Qwen4IndexerState]] = [None] * expected_rows
@@ -785,24 +945,31 @@ def parse_mhsp(blob: bytes) -> Qwen4StatePage:
         if row.presence & (MHSP_PRESENCE_GDN | MHSP_PRESENCE_CONV):
             conv = None
             state = None
+            raw_state: Optional[Union[bytes, memoryview]] = None
             if row.presence & MHSP_PRESENCE_CONV:
                 conv = r.f32_array(conv_el, f"MHSP layer {idx} GDN conv").reshape(
                     header.gdn_dconv - 1, gdn_c
                 )
             if row.presence & MHSP_PRESENCE_GDN:
-                s_bytes = r.take(
-                    rquant.encoded_byte_len(state_el, f"MHSP layer {idx} GDN state"),
-                    f"MHSP layer {idx} GDN state",
-                )
-                state = dequantize_recurrent_state(
-                    s_bytes, state_el, rquant, f"MHSP layer {idx} GDN state"
-                ).reshape(header.gdn_nv, header.gdn_dv, header.gdn_dk)
-            gdn_list[idx] = Qwen4GdnState(conv_state=conv, state=state)
+                s_view = r.take_view(state_wire_bytes, f"MHSP layer {idx} GDN state")
+                if decode_recurrent_states:
+                    state = dequantize_recurrent_state(
+                        s_view, state_el, rquant, f"MHSP layer {idx} GDN state"
+                    ).reshape(header.gdn_nv, header.gdn_dv, header.gdn_dk)
+                else:
+                    if validate_numeric:
+                        validate_recurrent_state_bytes(
+                            s_view, state_el, rquant, f"MHSP layer {idx} GDN state"
+                        )
+                    raw_state = s_view
+            gdn_list[idx] = Qwen4GdnState(
+                conv_state=conv, state=state, raw_state_bytes=raw_state
+            )
 
     ple_conv = r.f32_array(ple_el, "MHSP PLE conv state").reshape(
         header.ple_conv_k - 1, header.ple_ngram, header.hc, header.hidden
     )
-    tok_raw = r.take(tok_hist_bytes, "MHSP tok_hist")
+    tok_raw = r.take_view(tok_hist_bytes, "MHSP tok_hist")
     tok_hist = np.frombuffer(tok_raw, dtype="<i4").astype(np.int32, copy=True)
     last_h_nextn = r.f32_array(nextn_el, "MHSP last_h_nextn").reshape(
         header.hc, header.hidden
@@ -826,6 +993,7 @@ def parse_mhsp(blob: bytes) -> Qwen4StatePage:
         ple_conv=ple_conv,
         tok_hist=tok_hist,
         last_h_nextn=last_h_nextn,
+        tensors_decoded=True,
     )
     page._validate_inner(check_header_and_rows=False, check_kv_bytes=False)
     return page

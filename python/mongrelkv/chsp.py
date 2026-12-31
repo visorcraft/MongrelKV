@@ -7,7 +7,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import List, Tuple
+from typing import List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -24,6 +24,7 @@ from .security import (
     dequantize_recurrent_state,
     quantize_recurrent_state,
     validate_hybrid_kv_bytes,
+    validate_recurrent_state_bytes,
 )
 
 CHSP_FIXED_HEADER_FMT = "<13IBBHH"
@@ -241,7 +242,8 @@ class CascadeHeader:
 @dataclass(frozen=True)
 class CascadeMambaLayer:
     conv_state: np.ndarray  # [ssm_conv_kernel - 1, conv_dim] FP32
-    ssm_state: np.ndarray  # [ssm_n_heads, ssm_head_dim, ssm_state_size] FP32
+    ssm_state: Optional[np.ndarray]  # [ssm_n_heads, ssm_head_dim, ssm_state_size] FP32
+    raw_state_bytes: Optional[Union[bytes, memoryview]] = None
 
 
 @dataclass(frozen=True)
@@ -252,13 +254,14 @@ class CascadeAttnLayer:
 
 @dataclass(frozen=True)
 class CascadeStatePage:
-    """Validated CHSP v1/v2 page with Mamba-2 SSM state always restored to FP32."""
+    """Validated CHSP v1/v2 page with Mamba-2 SSM state restored to FP32 or raw wire bytes."""
 
     envelope: HybridEnvelope
     header: CascadeHeader
     mamba_layers: Tuple[CascadeMambaLayer, ...]
     attn_layers: Tuple[CascadeAttnLayer, ...]
-    last_hidden: np.ndarray  # [hidden] FP32
+    last_hidden: np.ndarray  # [hidden] FP32 (empty if tensors_decoded=False)
+    tensors_decoded: bool = True
 
     @property
     def magic(self) -> bytes:
@@ -267,6 +270,16 @@ class CascadeStatePage:
     @property
     def recurrent_quant(self) -> HybridRecurrentQuant:
         return self.envelope.recurrent_quant
+
+    @property
+    def has_decoded_tensors(self) -> bool:
+        return self.tensors_decoded
+
+    @property
+    def has_decoded_recurrent_states(self) -> bool:
+        if not self.tensors_decoded:
+            return False
+        return all(ml.ssm_state is not None for ml in self.mamba_layers)
 
     def validate(self) -> None:
         self._validate_inner(check_header=True, check_kv_bytes=True)
@@ -277,6 +290,12 @@ class CascadeStatePage:
             if self.envelope.magic != CHSP_MAGIC:
                 raise MongrelKVValidationError("CHSP envelope magic mismatch")
             self.header.validate()
+        if not self.tensors_decoded:
+            if self.mamba_layers or self.attn_layers or self.last_hidden.size != 0:
+                raise MongrelKVValidationError(
+                    "CHSP metadata-only page must not retain decoded layer/hidden buffers"
+                )
+            return
         if len(self.mamba_layers) != self.header.n_mamba:
             raise MongrelKVValidationError(
                 f"CHSP mamba layer count {len(self.mamba_layers)} != n_mamba {self.header.n_mamba}"
@@ -291,14 +310,35 @@ class CascadeStatePage:
             self.header.ssm_head_dim,
             self.header.ssm_state_size,
         )
+        rquant = self.envelope.recurrent_quant
+        ssm_el = self.header.ssm_elements()
+        exp_ssm_bytes = rquant.encoded_byte_len(ssm_el, "CHSP SSM state bytes")
         for idx, layer in enumerate(self.mamba_layers):
             if layer.conv_state.shape != exp_conv_shape:
                 raise MongrelKVValidationError(
                     f"CHSP mamba layer {idx} conv shape {layer.conv_state.shape} != {exp_conv_shape}"
                 )
-            if layer.ssm_state.shape != exp_ssm_shape:
+            if layer.ssm_state is not None:
+                if layer.ssm_state.shape != exp_ssm_shape:
+                    raise MongrelKVValidationError(
+                        f"CHSP mamba layer {idx} ssm shape {layer.ssm_state.shape} != {exp_ssm_shape}"
+                    )
+            elif layer.raw_state_bytes is not None:
+                if len(layer.raw_state_bytes) != exp_ssm_bytes:
+                    raise MongrelKVValidationError(
+                        f"CHSP mamba layer {idx} raw_state_bytes length "
+                        f"{len(layer.raw_state_bytes)} != {exp_ssm_bytes}"
+                    )
+                if check_kv_bytes:
+                    validate_recurrent_state_bytes(
+                        layer.raw_state_bytes,
+                        ssm_el,
+                        rquant,
+                        f"CHSP mamba layer {idx} ssm",
+                    )
+            else:
                 raise MongrelKVValidationError(
-                    f"CHSP mamba layer {idx} ssm shape {layer.ssm_state.shape} != {exp_ssm_shape}"
+                    f"CHSP mamba layer {idx} missing both ssm_state and raw_state_bytes"
                 )
         n_pos = self.envelope.n_pos
         tensor_bytes = self.header.attn_tensor_bytes(n_pos)
@@ -329,6 +369,10 @@ def encode_chsp(
     quant: HybridRecurrentQuant = HybridRecurrentQuant.FP32,
 ) -> bytes:
     """Serialize a validated `CascadeStatePage` to CHSP v1 (`FP32`) or v2 (`INT8_G32`/`BF16`)."""
+    if not page.tensors_decoded:
+        raise MongrelKVValidationError(
+            "Cannot encode metadata-only CHSP page parsed with decode_tensors=False"
+        )
     page.validate()
     family_header = page.header.encode()
     header_bytes = HYBRID_ENVELOPE_BYTES + len(family_header)
@@ -377,9 +421,22 @@ def encode_chsp(
         )
 
     payload = bytearray()
-    for layer in page.mamba_layers:
+    for idx, layer in enumerate(page.mamba_layers):
         payload.extend(_pack_finite_f32(layer.conv_state, "CHSP conv state"))
-        payload.extend(quantize_recurrent_state(layer.ssm_state, quant))
+        if layer.ssm_state is not None:
+            payload.extend(quantize_recurrent_state(layer.ssm_state, quant))
+        else:
+            assert layer.raw_state_bytes is not None
+            if quant == page.recurrent_quant:
+                payload.extend(layer.raw_state_bytes)
+            else:
+                restored = dequantize_recurrent_state(
+                    layer.raw_state_bytes,
+                    ssm_el,
+                    page.recurrent_quant,
+                    f"CHSP mamba layer {idx} ssm",
+                )
+                payload.extend(quantize_recurrent_state(restored, quant))
     for layer in page.attn_layers:
         payload.extend(layer.k_bytes)
         payload.extend(layer.v_bytes)
@@ -401,15 +458,43 @@ def encode_chsp(
     return env.encode() + family_header + bytes(payload)
 
 
-def parse_chsp(blob: bytes) -> CascadeStatePage:
-    """Strictly parse a CHSP v1 or v2 page, restoring Mamba-2 SSM state once to FP32."""
-    data = bytes(blob)
-    if len(data) < 4 or data[:4] != CHSP_MAGIC:
-        raise MongrelKVValidationError(f"Expected CHSP magic, got {data[:4]!r}")
-    envelope = HybridEnvelope.decode(data)
+def parse_chsp(
+    blob: Union[bytes, bytearray, memoryview],
+    *,
+    decode_tensors: bool = True,
+    decode_recurrent_states: bool = True,
+    validate_numeric: bool = True,
+) -> CascadeStatePage:
+    """Strictly parse a CHSP v1 or v2 page.
+
+    - Default (`decode_tensors=True, decode_recurrent_states=True`): restores Mamba-2
+      SSM state once to FP32.
+    - `decode_tensors=False`: validates envelope, header, layer pattern, exact payload
+      framing, 256 MiB expanded FP32 decompression-bomb ceiling, and (when
+      `validate_numeric=True`) in-place zero-alloc wire finiteness across all Mamba
+      conv/SSM, attention KV, and `last_hidden` bytes with ZERO FP32 recurrent/KV
+      tensor allocation. Pass `validate_numeric=False` for O(1) framing metadata parse.
+    - `decode_recurrent_states=False` (with `decode_tensors=True`): exposes zero-copy
+      `raw_state_bytes` on each `CascadeMambaLayer` (validated in-place when
+      `validate_numeric=True`) so GPU engines can upload INT8-G32/BF16 recurrent
+      state straight to device without CPU FP32 expansion.
+    """
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise MongrelKVValidationError("CHSP payload must be bytes")
+    if isinstance(blob, bytes):
+        mv = memoryview(blob)
+    elif isinstance(blob, memoryview) and blob.readonly:
+        mv = blob.cast("B") if (blob.format != "B" or blob.ndim != 1) else blob
+    else:
+        mv = memoryview(bytes(blob))
+    if len(mv) < 4 or mv[:4].tobytes() != CHSP_MAGIC:
+        raise MongrelKVValidationError(
+            f"Expected CHSP magic, got {mv[:4].tobytes()!r}"
+        )
+    envelope = HybridEnvelope.decode(mv)
     rquant = envelope.recurrent_quant
-    family_header_bytes = data[HYBRID_ENVELOPE_BYTES : envelope.header_bytes]
-    payload_bytes = data[envelope.header_bytes :]
+    family_header_bytes = mv[HYBRID_ENVELOPE_BYTES : envelope.header_bytes]
+    payload_bytes = mv[envelope.header_bytes :]
     header = CascadeHeader.decode(family_header_bytes)
 
     conv_el = header.conv_elements()
@@ -452,26 +537,66 @@ def parse_chsp(blob: bytes) -> CascadeStatePage:
         )
 
     r = _BinaryReader(payload_bytes)
+    kv_shape = (envelope.n_pos, header.n_kv_heads, header.head_dim)
+    if not decode_tensors:
+        if validate_numeric:
+            for idx in range(header.n_mamba):
+                r.validate_f32(conv_el, f"CHSP mamba layer {idx} conv")
+                ssm_view = r.take_view(ssm_bytes, f"CHSP mamba layer {idx} ssm")
+                validate_recurrent_state_bytes(
+                    ssm_view, ssm_el, rquant, f"CHSP mamba layer {idx} ssm"
+                )
+            for idx in range(header.n_attn):
+                k_v = r.take_view(tensor_bytes, f"CHSP attn layer {idx} K")
+                v_v = r.take_view(tensor_bytes, f"CHSP attn layer {idx} V")
+                validate_hybrid_kv_bytes(k_v, header.kv_type, kv_shape)
+                validate_hybrid_kv_bytes(v_v, header.kv_type, kv_shape)
+            r.validate_f32(header.hidden, "CHSP last_hidden")
+            r.expect_end("CHSP payload")
+        page = CascadeStatePage(
+            envelope=envelope,
+            header=header,
+            mamba_layers=(),
+            attn_layers=(),
+            last_hidden=np.empty(0, dtype=np.float32),
+            tensors_decoded=False,
+        )
+        page._validate_inner(check_header=False, check_kv_bytes=False)
+        return page
+
     conv_dim = header.conv_dim()
     mamba_layers: List[CascadeMambaLayer] = []
     for idx in range(header.n_mamba):
         conv_state = r.f32_array(conv_el, f"CHSP mamba layer {idx} conv").reshape(
             header.ssm_conv_kernel - 1, conv_dim
         )
-        ssm_raw = r.take(ssm_bytes, f"CHSP mamba layer {idx} ssm")
-        ssm_state = dequantize_recurrent_state(
-            ssm_raw, ssm_el, rquant, f"CHSP mamba layer {idx} ssm"
-        ).reshape(header.ssm_n_heads, header.ssm_head_dim, header.ssm_state_size)
+        ssm_view = r.take_view(ssm_bytes, f"CHSP mamba layer {idx} ssm")
+        if decode_recurrent_states:
+            ssm_state: Optional[np.ndarray] = dequantize_recurrent_state(
+                ssm_view, ssm_el, rquant, f"CHSP mamba layer {idx} ssm"
+            ).reshape(header.ssm_n_heads, header.ssm_head_dim, header.ssm_state_size)
+            raw_ssm: Optional[Union[bytes, memoryview]] = None
+        else:
+            if validate_numeric:
+                validate_recurrent_state_bytes(
+                    ssm_view, ssm_el, rquant, f"CHSP mamba layer {idx} ssm"
+                )
+            ssm_state = None
+            raw_ssm = ssm_view
         mamba_layers.append(
-            CascadeMambaLayer(conv_state=conv_state, ssm_state=ssm_state)
+            CascadeMambaLayer(
+                conv_state=conv_state,
+                ssm_state=ssm_state,
+                raw_state_bytes=raw_ssm,
+            )
         )
     attn_layers: List[CascadeAttnLayer] = []
-    kv_shape = (envelope.n_pos, header.n_kv_heads, header.head_dim)
     for idx in range(header.n_attn):
         k_b = r.take(tensor_bytes, f"CHSP attn layer {idx} K")
         v_b = r.take(tensor_bytes, f"CHSP attn layer {idx} V")
-        validate_hybrid_kv_bytes(k_b, header.kv_type, kv_shape)
-        validate_hybrid_kv_bytes(v_b, header.kv_type, kv_shape)
+        if validate_numeric:
+            validate_hybrid_kv_bytes(k_b, header.kv_type, kv_shape)
+            validate_hybrid_kv_bytes(v_b, header.kv_type, kv_shape)
         attn_layers.append(CascadeAttnLayer(k_bytes=k_b, v_bytes=v_b))
     last_hidden = r.f32_array(header.hidden, "CHSP last_hidden")
     r.expect_end("CHSP payload")
@@ -482,6 +607,7 @@ def parse_chsp(blob: bytes) -> CascadeStatePage:
         mamba_layers=tuple(mamba_layers),
         attn_layers=tuple(attn_layers),
         last_hidden=last_hidden,
+        tensors_decoded=True,
     )
     page._validate_inner(check_header=False, check_kv_bytes=False)
     return page
