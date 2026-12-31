@@ -2,6 +2,16 @@
 
 All notable changes to **MongrelKV™** are documented in this file.
 
+## [1.0.2] - 2026-12-31
+
+### Added & Fixed
+- **Cross-Language `generic_global` Scope (`scope_id=8`, `spec/MKKV-v2.md`, `c/`, `rust/`, `python/`, `adapters/mlx/`):**
+  - Standardized `generic_global` (`scope_id=8`) with mandatory global-layer coverage validation for Gemma 4 30L/60L/E2B across the C11/C++17 header, Rust reference crate, Python SDK, and MLX adapter.
+- **Python Codec & Security (`python/`):**
+  - Added zero-dequant metadata validation, raw recurrent state paths across MHSP/CHSP, and pure-GQA partial-overlap handling.
+- **MLX Adapter (`adapters/mlx/`):**
+  - Added page/hydration caching, pure-GQA partial-overlap support, and `scope_id=8` compatibility.
+
 ## [1.0.1] - 2026-12-31
 
 ### Performance & Fixed

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mongrelkv-mlx"
-version = "1.0.1"
+version = "1.0.2"
 description = "Standalone Apple Silicon mlx-lm adapter for the MongrelKV (.mkkv v1/v2, MHSP, CHSP) open standard"
 readme = "README.md"
 license = { text = "MIT OR Apache-2.0" }
