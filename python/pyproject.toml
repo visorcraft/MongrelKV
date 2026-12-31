@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mongrelkv"
-version = "1.0.2"
+version = "1.0.3"
 description = "Reference Python codec, verifier, and conformance suite for the MongrelKV (.mkkv v1/v2, MHSP, CHSP) open standard"
 license = { text = "MIT OR Apache-2.0" }
 requires-python = ">=3.10"

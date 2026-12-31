@@ -2,6 +2,15 @@
 
 All notable changes to **MongrelKV™** are documented in this file.
 
+## [1.0.3] - 2026-12-31
+
+### Added
+- **Cross-Language `generic_mla` Scope (`scope_id=9`, `spec/MKKV-v2.md`, `c/`, `rust/`, `python/`):**
+  - Standardized `generic_mla` (`scope_id=9`) as a dynamic (`1..=64` strictly ascending) K-only 1-plane MLA latent scope (`v_data_len == 0`, `v_scales_len == 0`, 1-plane FP32 memory accounting, rejected in strict Bolt E4B geometry).
+  - Updated C11/C++17 (`c/mongrelkv.h`), Rust (`rust/src/mkkv.rs`), and Python (`python/mongrelkv/mkkv.py`, `python/mongrelkv/__init__.py` exporting `is_mla_scope`) codecs and direct FP32/BF16/FP16 dequantizers to omit V payloads and enforce K-only invariants fail-closed.
+  - Added optional `allow_mla_int4` policy flag to Python `verify_page_security` and `load_mongrelkv_page` (`python/mongrelkv/security.py`) to reject `int4_g32` on `generic_mla` pages when production policy requires `bf16` / `int8_g32`.
+  - Added roundtrip and negative conformance tests in `c/tests/test_mongrelkv_c.c`, `c/tests/test_mongrelkv_cpp.cpp`, `rust/tests/conformance_tests.rs`, and `python/tests/test_mongrelkv_ref.py`.
+
 ## [1.0.2] - 2026-12-31
 
 ### Added & Fixed
