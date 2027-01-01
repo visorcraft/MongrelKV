@@ -3024,6 +3024,81 @@ static void test_parallel_direct_buffer_encode_determinism_and_rounding(void) {
     }
 }
 
+static void test_mkkv_byte_caps_and_env_overrides(void) {
+    size_t lim = 0u;
+    MK_ASSERT(MK_MAX_PAGE_BYTES == (size_t)(1024u * 1024u * 1024u));
+#if SIZE_MAX > 0xFFFFFFFFu
+    MK_ASSERT(MK_MAX_DECODED_BYTES == (size_t)(4ULL * 1024ULL * 1024ULL * 1024ULL));
+#endif
+    MK_ASSERT_STATUS(mk_resolve_max_page_bytes(&lim), MK_OK);
+    MK_ASSERT(lim == MK_MAX_PAGE_BYTES);
+    MK_ASSERT_STATUS(mk_resolve_max_decoded_bytes(&lim), MK_OK);
+    MK_ASSERT(lim == MK_MAX_DECODED_BYTES);
+    MK_ASSERT_STATUS(mk_resolve_max_page_bytes(NULL), MK_ERR_INVALID_ARG);
+    MK_ASSERT_STATUS(mk_resolve_max_decoded_bytes(NULL), MK_ERR_INVALID_ARG);
+
+#if !defined(_WIN32)
+    /* Build 8,193-token fa_5_11_17_23 INT4 page (~35.6 MiB wire, 268,468,224 B FP32 > 256 MiB). */
+    {
+        const uint32_t n_tok = 8193u;
+        const size_t elems = (size_t)n_tok * 2u * 512u;
+        const size_t dlen = elems / 2u;
+        const size_t slen = (elems / 32u) * 2u;
+        const size_t total = MK_MKKV_HEADER_BYTES + 4u * (MK_MKKV_V2_LAYER_DESC_BYTES + 2u * dlen + 2u * slen);
+        uint8_t *blob = (uint8_t *)calloc(1u, total);
+        static const uint16_t lids[4] = { 5u, 11u, 17u, 23u };
+        size_t pos = MK_MKKV_HEADER_BYTES;
+        size_t li;
+        mk_mkkv_page_t view;
+        MK_ASSERT(blob != NULL);
+        memcpy(blob, "MKKV", 4u);
+        mk_write_u16_le(blob + 4u, MK_MKKV_VERSION_V2);
+        blob[6u] = (uint8_t)MK_SCOPE_FA_5_11_17_23;
+        blob[7u] = MK_MKKV_QUANT_MIXED_V2;
+        mk_write_u16_le(blob + 10u, 2u);
+        mk_write_u32_le(blob + 12u, n_tok);
+        mk_write_u16_le(blob + 16u, 4u);
+        for (li = 0u; li < 4u; ++li) {
+            uint8_t *d = blob + pos;
+            mk_write_u16_le(d + 0u, lids[li]);
+            mk_write_u16_le(d + 2u, 512u);
+            d[4u] = 3u;
+            d[5u] = 32u;
+            mk_write_u32_le(d + 8u, (uint32_t)dlen);
+            mk_write_u32_le(d + 12u, (uint32_t)dlen);
+            mk_write_u32_le(d + 16u, (uint32_t)slen);
+            mk_write_u32_le(d + 20u, (uint32_t)slen);
+            pos += MK_MKKV_V2_LAYER_DESC_BYTES + 2u * dlen + 2u * slen;
+        }
+        MK_ASSERT_STATUS(mk_mkkv_parse(blob, total, 1, &view), MK_OK);
+        MK_ASSERT(view.n_tokens == n_tok);
+        mk_mkkv_page_free(&view);
+
+        MK_ASSERT(setenv("MONGRELKV_MAX_DECODED_BYTES", "268435456", 1) == 0);
+        MK_ASSERT_STATUS(mk_mkkv_parse(blob, total, 1, &view), MK_ERR_SIZE_LIMIT);
+        MK_ASSERT(unsetenv("MONGRELKV_MAX_DECODED_BYTES") == 0);
+
+        MK_ASSERT(setenv("MONGRELKV_MAX_BLOB_BYTES", "1048576", 1) == 0);
+        MK_ASSERT_STATUS(mk_mkkv_parse(blob, total, 1, &view), MK_ERR_SIZE_LIMIT);
+        MK_ASSERT(unsetenv("MONGRELKV_MAX_BLOB_BYTES") == 0);
+
+        /* Fail-closed malformed / zero / overflow env vars */
+        MK_ASSERT(setenv("MONGRELKV_MAX_BLOB_BYTES", "", 1) == 0);
+        MK_ASSERT_STATUS(mk_resolve_max_page_bytes(&lim), MK_ERR_INVALID_ARG);
+        MK_ASSERT(setenv("MONGRELKV_MAX_BLOB_BYTES", "0", 1) == 0);
+        MK_ASSERT_STATUS(mk_resolve_max_page_bytes(&lim), MK_ERR_SIZE_LIMIT);
+        MK_ASSERT(setenv("MONGRELKV_MAX_BLOB_BYTES", "-1", 1) == 0);
+        MK_ASSERT_STATUS(mk_resolve_max_page_bytes(&lim), MK_ERR_INVALID_ARG);
+        MK_ASSERT(setenv("MONGRELKV_MAX_BLOB_BYTES", "100MB", 1) == 0);
+        MK_ASSERT_STATUS(mk_resolve_max_page_bytes(&lim), MK_ERR_INVALID_ARG);
+        MK_ASSERT(setenv("MONGRELKV_MAX_BLOB_BYTES", "99999999999999999999", 1) == 0);
+        MK_ASSERT_STATUS(mk_resolve_max_page_bytes(&lim), MK_ERR_SIZE_LIMIT);
+        MK_ASSERT(unsetenv("MONGRELKV_MAX_BLOB_BYTES") == 0);
+        free(blob);
+    }
+#endif
+}
+
 int main(int argc, char **argv) {
     const char *env_dir = getenv("MONGRELKV_CONFORMANCE_DIR");
     int i;
@@ -3051,6 +3126,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_mkkv_generic_global_scope8);
     RUN_TEST(test_mkkv_generic_mla_scope9);
     RUN_TEST(test_parallel_direct_buffer_encode_determinism_and_rounding);
+    RUN_TEST(test_mkkv_byte_caps_and_env_overrides);
 
     printf("C11 tests: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;

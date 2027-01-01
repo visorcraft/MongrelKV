@@ -16,8 +16,13 @@ from .security import (
     MAX_HEAD_DIM,
     MAX_MONGREL_KV_BLOB_BYTES,
     MongrelKVValidationError,
+    _BLOB_LIMIT_OVERRIDE_HINT,
+    _DECODED_LIMIT_OVERRIDE_HINT,
+    _format_ceiling_error,
     bf16_bytes_to_f32,
     f32_to_bf16_bytes,
+    resolve_max_blob_bytes,
+    resolve_max_decoded_bytes,
 )
 
 MKKV_MAGIC = b"MKKV"
@@ -471,8 +476,12 @@ def encode_mkkv_v1(
     layers_kv: Mapping[int, Tuple[np.ndarray, Optional[np.ndarray]]],
     n_kv_heads: int = BOLT_KV_HEADS,
     strict_bolt_geometry: bool = False,
+    max_blob_bytes: Optional[int] = None,
+    max_decoded_bytes: Optional[int] = None,
 ) -> bytes:
     """Encode layer KV tensors `{layer_id: (k, v)}` (or `(k, None)` for `generic_mla`) into canonical MKKV v1 bytes."""
+    eff_max_blob = resolve_max_blob_bytes(max_blob_bytes)
+    eff_max_decoded = resolve_max_decoded_bytes(max_decoded_bytes)
     if scope not in SCOPE_TO_WIRE_ID:
         raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
     is_mla = scope == "generic_mla"
@@ -542,14 +551,20 @@ def encode_mkkv_v1(
                 )
         dlen, slen = _expected_mkkv_layer_lengths(qkind, n_tokens, n_kv_heads, hd)
         total_decoded_bytes += n_tokens * n_kv_heads * hd * planes * 4
-        if total_decoded_bytes > MAX_DECODED_BYTES:
+        if total_decoded_bytes > eff_max_decoded:
             raise MongrelKVValidationError(
-                f"MKKV v1 decoded FP32 size {total_decoded_bytes} exceeds {MAX_DECODED_BYTES} bytes"
+                _format_ceiling_error(
+                    f"MKKV v1 decoded FP32 size {total_decoded_bytes} exceeds {eff_max_decoded} bytes",
+                    _DECODED_LIMIT_OVERRIDE_HINT,
+                )
             )
         total_wire_bytes += MKKV_V1_LAYER_DESC_BYTES + planes * dlen + planes * slen
-        if total_wire_bytes > MAX_MONGREL_KV_BLOB_BYTES:
+        if total_wire_bytes > eff_max_blob:
             raise MongrelKVValidationError(
-                f"MKKV v1 blob size {total_wire_bytes} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
+                _format_ceiling_error(
+                    f"MKKV v1 blob size {total_wire_bytes} exceeds {eff_max_blob} bytes",
+                    _BLOB_LIMIT_OVERRIDE_HINT,
+                )
             )
         prepared.append((lid, hd, is_glob, k_f32, v_f32))
 
@@ -603,8 +618,12 @@ def encode_mkkv_v2(
     layer_quants: Mapping[int, Union[KvQuantKind, str]],
     n_kv_heads: int = BOLT_KV_HEADS,
     strict_bolt_geometry: bool = False,
+    max_blob_bytes: Optional[int] = None,
+    max_decoded_bytes: Optional[int] = None,
 ) -> bytes:
     """Encode mixed per-layer precision KV tensors (or `(k, None)` for `generic_mla`) into canonical MKKV v2 bytes."""
+    eff_max_blob = resolve_max_blob_bytes(max_blob_bytes)
+    eff_max_decoded = resolve_max_decoded_bytes(max_decoded_bytes)
     if scope not in SCOPE_TO_WIRE_ID:
         raise MongrelKVValidationError(f"Unknown MKKV scope {scope!r}")
     is_mla = scope == "generic_mla"
@@ -684,14 +703,20 @@ def encode_mkkv_v2(
                 )
         dlen, slen = _expected_mkkv_layer_lengths(lq, n_tokens, n_kv_heads, hd)
         total_decoded_bytes += n_tokens * n_kv_heads * hd * planes * 4
-        if total_decoded_bytes > MAX_DECODED_BYTES:
+        if total_decoded_bytes > eff_max_decoded:
             raise MongrelKVValidationError(
-                f"MKKV v2 decoded FP32 size {total_decoded_bytes} exceeds {MAX_DECODED_BYTES} bytes"
+                _format_ceiling_error(
+                    f"MKKV v2 decoded FP32 size {total_decoded_bytes} exceeds {eff_max_decoded} bytes",
+                    _DECODED_LIMIT_OVERRIDE_HINT,
+                )
             )
         total_wire_bytes += MKKV_V2_LAYER_DESC_BYTES + planes * dlen + planes * slen
-        if total_wire_bytes > MAX_MONGREL_KV_BLOB_BYTES:
+        if total_wire_bytes > eff_max_blob:
             raise MongrelKVValidationError(
-                f"MKKV v2 blob size {total_wire_bytes} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
+                _format_ceiling_error(
+                    f"MKKV v2 blob size {total_wire_bytes} exceeds {eff_max_blob} bytes",
+                    _BLOB_LIMIT_OVERRIDE_HINT,
+                )
             )
         prepared.append((lid, hd, lq, k_f32, v_f32))
 
@@ -745,6 +770,8 @@ def parse_mkkv(
     strict_bolt_geometry: bool = False,
     decode_tensors: bool = True,
     validate_numeric: bool = True,
+    max_blob_bytes: Optional[int] = None,
+    max_decoded_bytes: Optional[int] = None,
 ) -> MongrelKVPage:
     """Strictly parse (and optionally dequantize) an MKKV v1 or v2 binary page (fail closed).
 
@@ -756,6 +783,8 @@ def parse_mkkv(
     validated; pass `validate_numeric=False` (with `decode_tensors=False`) only for
     metadata-only inspection or already-validated immutable cache paths.
     """
+    eff_max_blob = resolve_max_blob_bytes(max_blob_bytes)
+    eff_max_decoded = resolve_max_decoded_bytes(max_decoded_bytes)
     if not isinstance(blob, (bytes, bytearray, memoryview)):
         raise MongrelKVValidationError("MKKV payload must be bytes")
     if isinstance(blob, bytes):
@@ -765,9 +794,12 @@ def parse_mkkv(
     else:
         mv = memoryview(bytes(blob))
     data = mv
-    if len(data) > MAX_MONGREL_KV_BLOB_BYTES:
+    if len(data) > eff_max_blob:
         raise MongrelKVValidationError(
-            f"MKKV blob length {len(data)} exceeds {MAX_MONGREL_KV_BLOB_BYTES} bytes"
+            _format_ceiling_error(
+                f"MKKV blob length {len(data)} exceeds {eff_max_blob} bytes",
+                _BLOB_LIMIT_OVERRIDE_HINT,
+            )
         )
     if len(data) < MKKV_HEADER_BYTES:
         raise MongrelKVValidationError(
@@ -929,9 +961,12 @@ def parse_mkkv(
             )
         layer_decoded = n_tokens * n_kv_heads * hd * planes * 4
         total_decoded_bytes += layer_decoded
-        if total_decoded_bytes > MAX_DECODED_BYTES:
+        if total_decoded_bytes > eff_max_decoded:
             raise MongrelKVValidationError(
-                f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {MAX_DECODED_BYTES} bytes"
+                _format_ceiling_error(
+                    f"MKKV decoded FP32 size {total_decoded_bytes} exceeds {eff_max_decoded} bytes",
+                    _DECODED_LIMIT_OVERRIDE_HINT,
+                )
             )
         k_start = pos
         v_start = k_start + k_len

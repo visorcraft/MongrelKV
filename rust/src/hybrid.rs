@@ -19,8 +19,8 @@ pub const MHSP_MAGIC: [u8; 4] = *b"MHSP";
 pub const HYBRID_STATE_PAGE_VERSION_V1: u16 = 1;
 /// Wire version 2 (disk-only quantized recurrent state, restored to FP32 once on load).
 pub const HYBRID_STATE_PAGE_VERSION_V2: u16 = 2;
-/// Hard ceiling on one hybrid-state page (256 MiB, both wire and expanded FP32).
-pub const MAX_HYBRID_PAGE_BYTES: usize = 256 * 1024 * 1024;
+/// Default ceiling on one hybrid-state page (1 GiB, both wire and expanded FP32).
+pub const MAX_HYBRID_PAGE_BYTES: usize = 1024 * 1024 * 1024;
 /// Fixed common-envelope size in bytes.
 pub const HYBRID_ENVELOPE_BYTES: usize = 152;
 /// Raw SHA-256 fingerprint width in bytes.

@@ -1153,13 +1153,13 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
             with self.assertRaises(MongrelKVSecurityError):
                 compute_base_vo_fingerprint(corrupt_dir)
 
-            # (f) P1.4: Indexed multi-shard .safetensors > 256 MiB (sparse 300 MiB) succeeds
-            # while resolve_mongrelkv_page_path still rejects > 256 MiB page blobs!
+            # (f) P1.4: Indexed multi-shard .safetensors > 1 GiB (sparse 1025 MiB) succeeds
+            # while resolve_mongrelkv_page_path still rejects > 1 GiB page blobs!
             big_dir = root / "big_sharded"
             big_dir.mkdir()
             big_shard = big_dir / "model-00001-of-00001.safetensors"
             big_shard.write_bytes(outside_st.read_bytes())
-            os.truncate(big_shard, 300 * 1024 * 1024)
+            os.truncate(big_shard, 1025 * 1024 * 1024)
             (big_dir / "model.safetensors.index.json").write_text(
                 json.dumps(
                     {
@@ -2171,6 +2171,95 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
                 n_kv_heads=n_kv_heads,
                 strict_bolt_geometry=True,
             )
+
+    def test_mkkv_byte_caps_gemma4_31b_and_configurable_overrides(self):
+        from unittest.mock import patch
+
+        from mongrelkv import (
+            MAX_DECODED_BYTES,
+            MAX_MONGREL_KV_BLOB_BYTES,
+            MKKV_MAGIC,
+            MKKV_QUANT_MIXED_V2,
+            MKKV_VERSION_V2,
+            SCOPE_TO_WIRE_ID,
+            resolve_max_blob_bytes,
+            resolve_max_decoded_bytes,
+        )
+        from mongrelkv.mkkv import MKKV_HEADER_FMT, MKKV_V2_LAYER_DESC_FMT
+
+        self.assertEqual(MAX_MONGREL_KV_BLOB_BYTES, 1 * 1024 * 1024 * 1024)
+        self.assertEqual(MAX_DECODED_BYTES, 4 * 1024 * 1024 * 1024)
+        self.assertEqual(resolve_max_blob_bytes(), 1 * 1024 * 1024 * 1024)
+        self.assertEqual(resolve_max_decoded_bytes(), 4 * 1024 * 1024 * 1024)
+
+        # Gemma-4-31B 4,004-token page (~95.8 MiB wire, 656,015,360 B FP32 decoded)
+        lids = (5, 11, 17, 23, 29, 35, 41, 47, 53, 59)
+        n_tokens, n_kv_heads, hd = 4004, 4, 512
+        n_el = n_tokens * n_kv_heads * hd
+        scales_len = (n_el // 32) * 2
+        scales_one = b"\x00\x3c" * (scales_len // 2)
+        q4_zeros = bytes(n_el // 2)
+        q8_zeros = bytes(n_el)
+        buf = bytearray()
+        buf.extend(
+            struct.pack(
+                MKKV_HEADER_FMT,
+                MKKV_MAGIC,
+                MKKV_VERSION_V2,
+                SCOPE_TO_WIRE_ID["generic_global"],
+                MKKV_QUANT_MIXED_V2,
+                0,
+                n_kv_heads,
+                n_tokens,
+                len(lids),
+                0,
+            )
+        )
+        for lid in lids:
+            is_last = lid == lids[-1]
+            lq = KvQuantKind.INT8_G32 if is_last else KvQuantKind.INT4_G32
+            d_bytes = q8_zeros if is_last else q4_zeros
+            buf.extend(
+                struct.pack(
+                    MKKV_V2_LAYER_DESC_FMT,
+                    lid,
+                    hd,
+                    lq.as_v2_u8(),
+                    lq.group_size,
+                    0,
+                    0,
+                    len(d_bytes),
+                    len(d_bytes),
+                    scales_len,
+                    scales_len,
+                )
+            )
+            buf.extend(d_bytes)
+            buf.extend(d_bytes)
+            buf.extend(scales_one)
+            buf.extend(scales_one)
+        blob = bytes(buf)
+
+        parsed = parse_mkkv(blob, decode_tensors=False, validate_numeric=True)
+        self.assertEqual(parsed.n_tokens, 4004)
+        with self.assertRaises(MongrelKVValidationError) as ctx_dec:
+            parse_mkkv(blob, decode_tensors=False, max_decoded_bytes=256 * 1024 * 1024)
+        self.assertIn("MONGRELKV_MAX_DECODED_BYTES", str(ctx_dec.exception))
+        with patch.dict(
+            os.environ, {"MONGRELKV_MAX_DECODED_BYTES": str(256 * 1024 * 1024)}
+        ):
+            with self.assertRaises(MongrelKVValidationError):
+                parse_mkkv(blob, decode_tensors=False)
+        with self.assertRaises(MongrelKVValidationError) as ctx_blob:
+            parse_mkkv(blob, decode_tensors=False, max_blob_bytes=len(blob) - 1)
+        self.assertIn("MONGRELKV_MAX_BLOB_BYTES", str(ctx_blob.exception))
+        for bad in ("", "0", "-1", "+1024", " 1024 ", "100MB", "abc", str((1 << 40) + 1)):
+            with patch.dict(os.environ, {"MONGRELKV_MAX_BLOB_BYTES": bad}):
+                with self.assertRaises(MongrelKVValidationError):
+                    resolve_max_blob_bytes()
+            with patch.dict(os.environ, {"MONGRELKV_MAX_DECODED_BYTES": bad}):
+                with self.assertRaises(MongrelKVValidationError):
+                    resolve_max_decoded_bytes()
 
 
 if __name__ == "__main__":

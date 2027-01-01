@@ -87,7 +87,16 @@ extern "C" {
  * Constants
  * ========================================================================== */
 
-#define MK_MAX_PAGE_BYTES           ((size_t)(256u * 1024u * 1024u))
+#define MK_MAX_PAGE_BYTES           ((size_t)(1024u * 1024u * 1024u))
+#if SIZE_MAX > 0xFFFFFFFFu
+#define MK_MAX_DECODED_BYTES        ((size_t)(4ULL * 1024ULL * 1024ULL * 1024ULL))
+#define MK_HARD_MAX_PAGE_BYTES      ((size_t)(4ULL * 1024ULL * 1024ULL * 1024ULL))
+#define MK_HARD_MAX_DECODED_BYTES   ((size_t)(16ULL * 1024ULL * 1024ULL * 1024ULL))
+#else
+#define MK_MAX_DECODED_BYTES        ((size_t)(1024u * 1024u * 1024u))
+#define MK_HARD_MAX_PAGE_BYTES      MK_MAX_PAGE_BYTES
+#define MK_HARD_MAX_DECODED_BYTES   MK_MAX_DECODED_BYTES
+#endif
 #define MK_MAX_MANIFEST_BYTES       ((size_t)(4u * 1024u * 1024u))
 #define MK_FINGERPRINT_BYTES        ((size_t)32u)
 #define MK_SHA256_BYTES             ((size_t)32u)
@@ -646,6 +655,9 @@ MK_API mk_status_t mk_f32_to_f16_finite(float val, uint16_t *out);
 MK_API int         mk_mkkv_is_global_layer(uint16_t layer_id);
 MK_API mk_status_t mk_mkkv_scope_layers(
     mk_mkkv_scope_t scope, const uint16_t **out_layers, size_t *out_count);
+MK_API mk_status_t mk_resolve_max_page_bytes(size_t *out_bytes);
+MK_API mk_status_t mk_resolve_max_decoded_bytes(size_t *out_bytes);
+
 MK_API mk_status_t mk_mkkv_parse(
     const uint8_t *data, size_t len, int strict_bolt_geometry, mk_mkkv_page_t *out);
 MK_API void        mk_mkkv_page_free(mk_mkkv_page_t *page);
@@ -4807,8 +4819,53 @@ static uint8_t mk_mkkv_quant_to_v2_u8(mk_mkkv_quant_t q) {
     return 3u;
 }
 
-static mk_status_t mk_mkkv_expected_layer_lens(
+static mk_status_t mk_resolve_positive_env_limit(
+    const char *env_name, size_t default_bytes, size_t hard_max, size_t *out_bytes) {
+    const char *raw;
+    uint64_t acc = 0u;
+    const unsigned char *p;
+    if (out_bytes == NULL) {
+        return MK_ERR_INVALID_ARG;
+    }
+    raw = getenv(env_name);
+    if (raw == NULL) {
+        *out_bytes = default_bytes;
+        return MK_OK;
+    }
+    if (raw[0] == '\0') {
+        return MK_ERR_INVALID_ARG;
+    }
+    for (p = (const unsigned char *)raw; *p != '\0'; ++p) {
+        uint64_t d;
+        if (*p < '0' || *p > '9') {
+            return MK_ERR_INVALID_ARG;
+        }
+        d = (uint64_t)(*p - '0');
+        if (acc > ((uint64_t)hard_max - d) / 10u) {
+            return MK_ERR_SIZE_LIMIT;
+        }
+        acc = acc * 10u + d;
+    }
+    if (acc == 0u || acc > (uint64_t)hard_max) {
+        return MK_ERR_SIZE_LIMIT;
+    }
+    *out_bytes = (size_t)acc;
+    return MK_OK;
+}
+
+MK_API mk_status_t mk_resolve_max_page_bytes(size_t *out_bytes) {
+    return mk_resolve_positive_env_limit(
+        "MONGRELKV_MAX_BLOB_BYTES", MK_MAX_PAGE_BYTES, MK_HARD_MAX_PAGE_BYTES, out_bytes);
+}
+
+MK_API mk_status_t mk_resolve_max_decoded_bytes(size_t *out_bytes) {
+    return mk_resolve_positive_env_limit(
+        "MONGRELKV_MAX_DECODED_BYTES", MK_MAX_DECODED_BYTES, MK_HARD_MAX_DECODED_BYTES, out_bytes);
+}
+
+static mk_status_t mk_mkkv_expected_layer_lens_bounded(
     mk_mkkv_quant_t quant, uint32_t n_tokens, uint16_t n_kv_heads, uint16_t head_dim,
+    size_t max_page_bytes,
     size_t *out_n_el, size_t *out_data_len, size_t *out_scales_len) {
     uint64_t n_el = 0u;
     uint64_t tmp = 0u;
@@ -4823,7 +4880,7 @@ static mk_status_t mk_mkkv_expected_layer_lens(
     *out_n_el = (size_t)n_el;
     if (quant == MK_MKKV_QUANT_BF16) {
         uint64_t dlen = 0u;
-        if (!mk_mul_u64(n_el, 2u, &dlen) || dlen > (uint64_t)MK_MAX_PAGE_BYTES) {
+        if (!mk_mul_u64(n_el, 2u, &dlen) || dlen > (uint64_t)max_page_bytes) {
             return MK_ERR_SIZE_LIMIT;
         }
         *out_data_len = (size_t)dlen;
@@ -4836,8 +4893,8 @@ static mk_status_t mk_mkkv_expected_layer_lens(
     if (quant == MK_MKKV_QUANT_INT8_G32) {
         uint64_t slen = 0u;
         if (!mk_mul_u64(n_el / 32u, 2u, &slen) ||
-            n_el > (uint64_t)MK_MAX_PAGE_BYTES ||
-            slen > (uint64_t)MK_MAX_PAGE_BYTES) {
+            n_el > (uint64_t)max_page_bytes ||
+            slen > (uint64_t)max_page_bytes) {
             return MK_ERR_SIZE_LIMIT;
         }
         *out_data_len = (size_t)n_el;
@@ -4851,8 +4908,8 @@ static mk_status_t mk_mkkv_expected_layer_lens(
             return MK_ERR_BAD_HEADER;
         }
         if (!mk_mul_u64(n_el / 32u, 2u, &slen) ||
-            dlen > (uint64_t)MK_MAX_PAGE_BYTES ||
-            slen > (uint64_t)MK_MAX_PAGE_BYTES) {
+            dlen > (uint64_t)max_page_bytes ||
+            slen > (uint64_t)max_page_bytes) {
             return MK_ERR_SIZE_LIMIT;
         }
         *out_data_len = (size_t)dlen;
@@ -4928,6 +4985,9 @@ MK_API void mk_mkkv_page_free(mk_mkkv_page_t *page) {
     memset(page, 0, sizeof(*page));
 }
 
+MK_API mk_status_t mk_resolve_max_page_bytes(size_t *out_bytes);
+MK_API mk_status_t mk_resolve_max_decoded_bytes(size_t *out_bytes);
+
 MK_API mk_status_t mk_mkkv_parse(
     const uint8_t *data, size_t len, int strict_bolt_geometry, mk_mkkv_page_t *out) {
     uint16_t version, group_size, n_kv_heads, n_layers, flags;
@@ -4943,6 +5003,8 @@ MK_API mk_status_t mk_mkkv_parse(
     mk_mkkv_layer_view_t *layers = NULL;
     size_t pos = MK_MKKV_HEADER_BYTES;
     uint64_t expanded_fp32_bytes = 0u;
+    size_t max_page_bytes = 0u;
+    size_t max_decoded_bytes = 0u;
     size_t i;
     mk_status_t st;
 
@@ -4952,7 +5014,15 @@ MK_API mk_status_t mk_mkkv_parse(
     if (data == NULL || out == NULL) {
         return MK_ERR_INVALID_ARG;
     }
-    if (len > MK_MAX_PAGE_BYTES) {
+    st = mk_resolve_max_page_bytes(&max_page_bytes);
+    if (st != MK_OK) {
+        return st;
+    }
+    st = mk_resolve_max_decoded_bytes(&max_decoded_bytes);
+    if (st != MK_OK) {
+        return st;
+    }
+    if (len > max_page_bytes) {
         return MK_ERR_SIZE_LIMIT;
     }
     if (len < MK_MKKV_HEADER_BYTES) {
@@ -5116,8 +5186,9 @@ MK_API mk_status_t mk_mkkv_parse(
             }
         }
 
-        st = mk_mkkv_expected_layer_lens(lq, n_tokens, n_kv_heads, head_dim,
-                                         &n_el, &exp_dlen, &exp_slen);
+        st = mk_mkkv_expected_layer_lens_bounded(lq, n_tokens, n_kv_heads, head_dim,
+                                                 max_page_bytes,
+                                                 &n_el, &exp_dlen, &exp_slen);
         if (st != MK_OK) {
             free(layers);
             return st;
@@ -5132,10 +5203,10 @@ MK_API mk_status_t mk_mkkv_parse(
                 return MK_ERR_BAD_HEADER;
             }
 
-            /* Decompression-bomb guard: unified 256 MiB ceiling across wire and expanded FP32 KV (or K-only MLA). */
+            /* Decompression-bomb guard: bounded expanded FP32 KV (or K-only MLA) ceiling. */
             if (!mk_mul_u64((uint64_t)n_el, plane_bytes, &layer_fp32) ||
                 !mk_add_u64(expanded_fp32_bytes, layer_fp32, &expanded_fp32_bytes) ||
-                expanded_fp32_bytes > (uint64_t)MK_MAX_PAGE_BYTES) {
+                expanded_fp32_bytes > (uint64_t)max_decoded_bytes) {
                 free(layers);
                 return MK_ERR_SIZE_LIMIT;
             }
@@ -5891,6 +5962,8 @@ static mk_status_t mk_mkkv_encode_impl(
     uint8_t *buf = NULL;
     uint64_t expanded_fp32_bytes = 0u;
     uint64_t total_wire_bytes = (uint64_t)MK_MKKV_HEADER_BYTES;
+    size_t max_page_bytes = 0u;
+    size_t max_decoded_bytes = 0u;
     size_t layer_off[MK_MKKV_MAX_GENERIC_LAYERS];
     size_t layer_n_el[MK_MKKV_MAX_GENERIC_LAYERS];
     size_t layer_dlen[MK_MKKV_MAX_GENERIC_LAYERS];
@@ -5903,6 +5976,14 @@ static mk_status_t mk_mkkv_encode_impl(
     if (out_len != NULL) { *out_len = 0u; }
     if (layers == NULL || out_bytes == NULL || out_len == NULL) {
         return MK_ERR_INVALID_ARG;
+    }
+    st = mk_resolve_max_page_bytes(&max_page_bytes);
+    if (st != MK_OK) {
+        return st;
+    }
+    st = mk_resolve_max_decoded_bytes(&max_decoded_bytes);
+    if (st != MK_OK) {
+        return st;
     }
 
     is_mla = (scope == MK_SCOPE_GENERIC_MLA) ? 1 : 0;
@@ -5966,14 +6047,15 @@ static mk_status_t mk_mkkv_encode_impl(
                     return MK_ERR_BAD_HEADER;
                 }
             }
-            st = mk_mkkv_expected_layer_lens(lq, n_tokens, n_kv_heads, li->head_dim,
-                                             &n_el, &exp_dlen, &exp_slen);
+            st = mk_mkkv_expected_layer_lens_bounded(lq, n_tokens, n_kv_heads, li->head_dim,
+                                                     max_page_bytes,
+                                                     &n_el, &exp_dlen, &exp_slen);
             if (st != MK_OK) {
                 return st;
             }
             if (!mk_mul_u64((uint64_t)n_el, plane_bytes, &layer_fp32) ||
                 !mk_add_u64(expanded_fp32_bytes, layer_fp32, &expanded_fp32_bytes) ||
-                expanded_fp32_bytes > (uint64_t)MK_MAX_PAGE_BYTES) {
+                expanded_fp32_bytes > (uint64_t)max_decoded_bytes) {
                 return MK_ERR_SIZE_LIMIT;
             }
             layer_off[i] = (size_t)total_wire_bytes;
@@ -5985,7 +6067,7 @@ static mk_status_t mk_mkkv_encode_impl(
                 !mk_add_u64(layer_wire, (uint64_t)exp_slen, &layer_wire) ||
                 (!is_mla && !mk_add_u64(layer_wire, (uint64_t)exp_slen, &layer_wire)) ||
                 !mk_add_u64(total_wire_bytes, layer_wire, &total_wire_bytes) ||
-                total_wire_bytes > (uint64_t)MK_MAX_PAGE_BYTES) {
+                total_wire_bytes > (uint64_t)max_page_bytes) {
                 return MK_ERR_SIZE_LIMIT;
             }
         }

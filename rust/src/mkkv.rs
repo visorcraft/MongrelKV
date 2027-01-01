@@ -32,8 +32,76 @@ pub const MKKV_VERSION_V1: u16 = 1;
 pub const MKKV_VERSION_V2: u16 = 2;
 /// Header `quant_id` sentinel for mixed per-layer v2 pages.
 pub const MKKV_QUANT_MIXED_V2: u8 = 0xFF;
-/// Hard ceiling on one encoded or decoded `MKKV` blob (256 MiB).
-pub const MAX_MKKV_BLOB_BYTES: usize = 256 * 1024 * 1024;
+/// Default ceiling on one encoded or decoded `MKKV` wire blob (1 GiB).
+/// Override via `MONGRELKV_MAX_BLOB_BYTES` (bounded by `HARD_MAX_MKKV_BLOB_BYTES`)
+/// or `decode_mkkv_with_limits` / `encode_mkkv_*_with_limits`.
+pub const MAX_MKKV_BLOB_BYTES: usize = 1024 * 1024 * 1024;
+/// Default ceiling on worst-case expanded FP32 decoded K+V bytes (4 GiB on 64-bit).
+/// Override via `MONGRELKV_MAX_DECODED_BYTES` (bounded by `HARD_MAX_MKKV_DECODED_BYTES`)
+/// or `decode_mkkv_with_limits` / `encode_mkkv_*_with_limits`.
+#[cfg(target_pointer_width = "64")]
+pub const MAX_MKKV_DECODED_BYTES: usize = 4 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+pub const MAX_MKKV_DECODED_BYTES: usize = 1024 * 1024 * 1024;
+/// Hard upper bound for configurable `MKKV` blob limits (4 GiB on 64-bit).
+#[cfg(target_pointer_width = "64")]
+pub const HARD_MAX_MKKV_BLOB_BYTES: usize = 4 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+pub const HARD_MAX_MKKV_BLOB_BYTES: usize = MAX_MKKV_BLOB_BYTES;
+/// Hard upper bound for configurable `MKKV` decoded FP32 limits (16 GiB on 64-bit).
+#[cfg(target_pointer_width = "64")]
+pub const HARD_MAX_MKKV_DECODED_BYTES: usize = 16 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+pub const HARD_MAX_MKKV_DECODED_BYTES: usize = MAX_MKKV_DECODED_BYTES;
+
+fn resolve_positive_env_byte_limit(
+    env_name: &str,
+    default_val: usize,
+    hard_max: usize,
+) -> Result<usize> {
+    match std::env::var(env_name) {
+        Err(std::env::VarError::NotPresent) => Ok(default_val),
+        Err(std::env::VarError::NotUnicode(_)) => Err(Error::Validation(format!(
+            "invalid non-UTF8 {env_name}: expected positive integer byte count"
+        ))),
+        Ok(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::Validation(format!(
+                    "invalid {env_name}={raw:?}: expected positive decimal integer byte count"
+                )));
+            }
+            let val = raw.parse::<usize>().map_err(|_| {
+                Error::Validation(format!(
+                    "invalid {env_name}={raw:?}: integer overflow (max {hard_max} bytes)"
+                ))
+            })?;
+            if val == 0 || val > hard_max {
+                return Err(Error::Validation(format!(
+                    "invalid {env_name}={raw:?}: must be in 1..={hard_max} bytes"
+                )));
+            }
+            Ok(val)
+        }
+    }
+}
+
+/// Resolve the effective `MKKV` blob ceiling (`MONGRELKV_MAX_BLOB_BYTES` > `MAX_MKKV_BLOB_BYTES`, fail closed).
+pub fn resolve_max_mkkv_blob_bytes() -> Result<usize> {
+    resolve_positive_env_byte_limit(
+        "MONGRELKV_MAX_BLOB_BYTES",
+        MAX_MKKV_BLOB_BYTES,
+        HARD_MAX_MKKV_BLOB_BYTES,
+    )
+}
+
+/// Resolve the effective `MKKV` expanded FP32 ceiling (`MONGRELKV_MAX_DECODED_BYTES` > `MAX_MKKV_DECODED_BYTES`, fail closed).
+pub fn resolve_max_mkkv_decoded_bytes() -> Result<usize> {
+    resolve_positive_env_byte_limit(
+        "MONGRELKV_MAX_DECODED_BYTES",
+        MAX_MKKV_DECODED_BYTES,
+        HARD_MAX_MKKV_DECODED_BYTES,
+    )
+}
 /// Fixed header size in bytes (`<4sHBBHHIHH`).
 pub const MKKV_HEADER_BYTES: usize = 20;
 /// Fixed v1 per-layer descriptor size in bytes (`<HHBBIIII`).
@@ -463,6 +531,15 @@ fn validate_tensor_numeric(
 }
 
 fn validate_mkkv_page(page: &MkkvPage, strict_bolt_geometry: bool) -> Result<()> {
+    let max_decoded = resolve_max_mkkv_decoded_bytes()?;
+    validate_mkkv_page_with_max_decoded(page, strict_bolt_geometry, max_decoded)
+}
+
+fn validate_mkkv_page_with_max_decoded(
+    page: &MkkvPage,
+    strict_bolt_geometry: bool,
+    max_decoded_bytes: usize,
+) -> Result<()> {
     let geom = BoltKvGeometry::bolt_e4b();
     let is_mla = page.scope.is_k_only_mla();
     let is_generic_global = page.scope.is_dynamic_layer_set();
@@ -524,9 +601,9 @@ fn validate_mkkv_page(page: &MkkvPage, strict_bolt_geometry: bool) -> Result<()>
     }
 
     let decoded_bytes = page.decoded_f32_bytes()?;
-    if decoded_bytes > MAX_MKKV_BLOB_BYTES {
+    if decoded_bytes > max_decoded_bytes {
         return Err(Error::Validation(format!(
-            "MKKV expanded FP32 size {decoded_bytes} bytes exceeds limit {MAX_MKKV_BLOB_BYTES}"
+            "MKKV expanded FP32 size {decoded_bytes} bytes exceeds limit {max_decoded_bytes} (set MONGRELKV_MAX_DECODED_BYTES or use *_with_limits to override)"
         )));
     }
 
@@ -868,12 +945,34 @@ pub fn encode_mkkv_v1(page: &MkkvPage) -> Result<Vec<u8>> {
 
 /// Encode a uniform-precision `MKKV` v1 page with optional Bolt E4B geometry enforcement.
 pub fn encode_mkkv_v1_with_options(page: &MkkvPage, strict_bolt_geometry: bool) -> Result<Vec<u8>> {
+    let max_blob = resolve_max_mkkv_blob_bytes()?;
+    let max_decoded = resolve_max_mkkv_decoded_bytes()?;
+    encode_mkkv_v1_with_limits(page, strict_bolt_geometry, max_blob, max_decoded)
+}
+
+/// Encode a uniform `MKKV` v1 page with explicit blob and expanded-FP32 byte ceilings.
+pub fn encode_mkkv_v1_with_limits(
+    page: &MkkvPage,
+    strict_bolt_geometry: bool,
+    max_blob_bytes: usize,
+    max_decoded_bytes: usize,
+) -> Result<Vec<u8>> {
+    if max_blob_bytes == 0 || max_blob_bytes > HARD_MAX_MKKV_BLOB_BYTES {
+        return Err(Error::Validation(format!(
+            "max_blob_bytes ({max_blob_bytes}) must be in 1..={HARD_MAX_MKKV_BLOB_BYTES}"
+        )));
+    }
+    if max_decoded_bytes == 0 || max_decoded_bytes > HARD_MAX_MKKV_DECODED_BYTES {
+        return Err(Error::Validation(format!(
+            "max_decoded_bytes ({max_decoded_bytes}) must be in 1..={HARD_MAX_MKKV_DECODED_BYTES}"
+        )));
+    }
     if page.is_mixed_v2 {
         return Err(Error::Validation(
             "use encode_mkkv_v2 for mixed-precision MKKV v2 pages".into(),
         ));
     }
-    validate_mkkv_page(page, strict_bolt_geometry)?;
+    validate_mkkv_page_with_max_decoded(page, strict_bolt_geometry, max_decoded_bytes)?;
     let mut total = MKKV_HEADER_BYTES;
     for l in &page.layers {
         total = total
@@ -884,9 +983,9 @@ pub fn encode_mkkv_v1_with_options(page: &MkkvPage, strict_bolt_geometry: bool) 
             .and_then(|v| v.checked_add(l.v_scales_f16.len()))
             .ok_or_else(|| Error::Validation("MKKV v1 encoded size overflow".into()))?;
     }
-    if total > MAX_MKKV_BLOB_BYTES {
+    if total > max_blob_bytes {
         return Err(Error::Validation(format!(
-            "MKKV v1 blob size {total} exceeds limit {MAX_MKKV_BLOB_BYTES}"
+            "MKKV v1 blob size {total} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES or use encode_mkkv_v1_with_limits to override)"
         )));
     }
     let mut out = Vec::with_capacity(total);
@@ -932,12 +1031,34 @@ pub fn encode_mkkv_v2(page: &MkkvPage) -> Result<Vec<u8>> {
 
 /// Encode a mixed-precision `MKKV` v2 page with optional Bolt E4B geometry enforcement.
 pub fn encode_mkkv_v2_with_options(page: &MkkvPage, strict_bolt_geometry: bool) -> Result<Vec<u8>> {
+    let max_blob = resolve_max_mkkv_blob_bytes()?;
+    let max_decoded = resolve_max_mkkv_decoded_bytes()?;
+    encode_mkkv_v2_with_limits(page, strict_bolt_geometry, max_blob, max_decoded)
+}
+
+/// Encode a mixed-precision `MKKV` v2 page with explicit blob and expanded-FP32 byte ceilings.
+pub fn encode_mkkv_v2_with_limits(
+    page: &MkkvPage,
+    strict_bolt_geometry: bool,
+    max_blob_bytes: usize,
+    max_decoded_bytes: usize,
+) -> Result<Vec<u8>> {
+    if max_blob_bytes == 0 || max_blob_bytes > HARD_MAX_MKKV_BLOB_BYTES {
+        return Err(Error::Validation(format!(
+            "max_blob_bytes ({max_blob_bytes}) must be in 1..={HARD_MAX_MKKV_BLOB_BYTES}"
+        )));
+    }
+    if max_decoded_bytes == 0 || max_decoded_bytes > HARD_MAX_MKKV_DECODED_BYTES {
+        return Err(Error::Validation(format!(
+            "max_decoded_bytes ({max_decoded_bytes}) must be in 1..={HARD_MAX_MKKV_DECODED_BYTES}"
+        )));
+    }
     if !page.is_mixed_v2 {
         return Err(Error::Validation(
             "MKKV v2 page must have is_mixed_v2=true".into(),
         ));
     }
-    validate_mkkv_page(page, strict_bolt_geometry)?;
+    validate_mkkv_page_with_max_decoded(page, strict_bolt_geometry, max_decoded_bytes)?;
     let mut total = MKKV_HEADER_BYTES;
     for l in &page.layers {
         total = total
@@ -948,9 +1069,9 @@ pub fn encode_mkkv_v2_with_options(page: &MkkvPage, strict_bolt_geometry: bool) 
             .and_then(|v| v.checked_add(l.v_scales_f16.len()))
             .ok_or_else(|| Error::Validation("MKKV v2 encoded size overflow".into()))?;
     }
-    if total > MAX_MKKV_BLOB_BYTES {
+    if total > max_blob_bytes {
         return Err(Error::Validation(format!(
-            "MKKV v2 blob size {total} exceeds limit {MAX_MKKV_BLOB_BYTES}"
+            "MKKV v2 blob size {total} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES or use encode_mkkv_v2_with_limits to override)"
         )));
     }
     let mut out = Vec::with_capacity(total);
@@ -1001,9 +1122,31 @@ pub fn decode_mkkv(bytes: &[u8]) -> Result<MkkvPage> {
 
 /// Decode and validate an `MKKV` v1 or v2 binary page, with optional Bolt E4B geometry enforcement.
 pub fn decode_mkkv_with_options(bytes: &[u8], strict_bolt_geometry: bool) -> Result<MkkvPage> {
-    if bytes.len() > MAX_MKKV_BLOB_BYTES {
+    let max_blob = resolve_max_mkkv_blob_bytes()?;
+    let max_decoded = resolve_max_mkkv_decoded_bytes()?;
+    decode_mkkv_with_limits(bytes, strict_bolt_geometry, max_blob, max_decoded)
+}
+
+/// Decode and validate an `MKKV` v1 or v2 binary page with explicit blob and expanded-FP32 ceilings.
+pub fn decode_mkkv_with_limits(
+    bytes: &[u8],
+    strict_bolt_geometry: bool,
+    max_blob_bytes: usize,
+    max_decoded_bytes: usize,
+) -> Result<MkkvPage> {
+    if max_blob_bytes == 0 || max_blob_bytes > HARD_MAX_MKKV_BLOB_BYTES {
         return Err(Error::Validation(format!(
-            "MKKV blob length {} exceeds limit {MAX_MKKV_BLOB_BYTES}",
+            "max_blob_bytes ({max_blob_bytes}) must be in 1..={HARD_MAX_MKKV_BLOB_BYTES}"
+        )));
+    }
+    if max_decoded_bytes == 0 || max_decoded_bytes > HARD_MAX_MKKV_DECODED_BYTES {
+        return Err(Error::Validation(format!(
+            "max_decoded_bytes ({max_decoded_bytes}) must be in 1..={HARD_MAX_MKKV_DECODED_BYTES}"
+        )));
+    }
+    if bytes.len() > max_blob_bytes {
+        return Err(Error::Validation(format!(
+            "MKKV blob length {} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES or use decode_mkkv_with_limits to override)",
             bytes.len()
         )));
     }
@@ -1093,9 +1236,9 @@ pub fn decode_mkkv_with_options(bytes: &[u8], strict_bolt_geometry: bool) -> Res
         *expanded_fp32_bytes = expanded_fp32_bytes
             .checked_add(layer_fp32)
             .ok_or_else(|| Error::Validation("MKKV total expanded FP32 overflow".into()))?;
-        if *expanded_fp32_bytes > MAX_MKKV_BLOB_BYTES {
+        if *expanded_fp32_bytes > max_decoded_bytes {
             return Err(Error::Validation(format!(
-                "MKKV expanded FP32 size {} exceeds limit {MAX_MKKV_BLOB_BYTES}",
+                "MKKV expanded FP32 size {} exceeds limit {max_decoded_bytes} (set MONGRELKV_MAX_DECODED_BYTES or use decode_mkkv_with_limits to override)",
                 *expanded_fp32_bytes
             )));
         }

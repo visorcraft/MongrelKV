@@ -206,13 +206,16 @@ pub use mhsp::{
     MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
 };
 pub use mkkv::{
-    decode_mkkv, decode_mkkv_with_options, dequantize_mkkv_layer_to_bf16,
-    dequantize_mkkv_layer_to_f16, dequantize_mkkv_layer_to_f32, dequantize_mkkv_page_to_f32,
-    dequantize_mkkv_tensor_to_bf16, dequantize_mkkv_tensor_to_f16, dequantize_mkkv_tensor_to_f32,
-    encode_mkkv_v1, encode_mkkv_v1_with_options, encode_mkkv_v2, encode_mkkv_v2_with_options,
-    quantize_mkkv_tensor, BoltKvGeometry, KvQuantKind, MkkvLayer, MkkvPage, MongrelKvScope,
-    BOLT_GLOBAL_HEAD_DIM, BOLT_GLOBAL_ROPE_BASE, BOLT_GLOBAL_ROPE_DIM, BOLT_KV_HEADS,
-    BOLT_LOCAL_HEAD_DIM, BOLT_SLIDING_WINDOW_TOKENS, MAX_MKKV_BLOB_BYTES, MKKV_HEADER_BYTES,
+    decode_mkkv, decode_mkkv_with_limits, decode_mkkv_with_options,
+    dequantize_mkkv_layer_to_bf16, dequantize_mkkv_layer_to_f16, dequantize_mkkv_layer_to_f32,
+    dequantize_mkkv_page_to_f32, dequantize_mkkv_tensor_to_bf16, dequantize_mkkv_tensor_to_f16,
+    dequantize_mkkv_tensor_to_f32, encode_mkkv_v1, encode_mkkv_v1_with_limits,
+    encode_mkkv_v1_with_options, encode_mkkv_v2, encode_mkkv_v2_with_limits,
+    encode_mkkv_v2_with_options, quantize_mkkv_tensor, resolve_max_mkkv_blob_bytes,
+    resolve_max_mkkv_decoded_bytes, BoltKvGeometry, KvQuantKind, MkkvLayer, MkkvPage,
+    MongrelKvScope, BOLT_GLOBAL_HEAD_DIM, BOLT_GLOBAL_ROPE_BASE, BOLT_GLOBAL_ROPE_DIM,
+    BOLT_KV_HEADS, BOLT_LOCAL_HEAD_DIM, BOLT_SLIDING_WINDOW_TOKENS, HARD_MAX_MKKV_BLOB_BYTES,
+    HARD_MAX_MKKV_DECODED_BYTES, MAX_MKKV_BLOB_BYTES, MAX_MKKV_DECODED_BYTES, MKKV_HEADER_BYTES,
     MKKV_MAGIC, MKKV_MAX_GENERIC_LAYERS, MKKV_QUANT_MIXED_V2, MKKV_V1_LAYER_DESC_BYTES,
     MKKV_V2_LAYER_DESC_BYTES, MKKV_VERSION_V1, MKKV_VERSION_V2,
 };

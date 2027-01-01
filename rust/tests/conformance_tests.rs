@@ -1993,3 +1993,89 @@ fn parallel_direct_buffer_mhsp_chsp_encode_determinism_and_errors() {
         }
     }
 }
+
+#[test]
+fn mkkv_byte_caps_gemma4_31b_and_limits_enforcement() {
+    use mongrelkv::{
+        decode_mkkv_with_limits, KvQuantKind, MkkvLayer, MkkvPage, MongrelKvScope,
+        HARD_MAX_MKKV_BLOB_BYTES, HARD_MAX_MKKV_DECODED_BYTES, MAX_MKKV_BLOB_BYTES,
+        MAX_MKKV_DECODED_BYTES,
+    };
+
+    assert_eq!(MAX_MKKV_BLOB_BYTES, 1024 * 1024 * 1024);
+    assert_eq!(MAX_MKKV_DECODED_BYTES, 4 * 1024 * 1024 * 1024);
+
+    // Gemma-4-31B 4,004-token page (~95.8 MiB wire, 656,015,360 B expanded FP32):
+    // succeeds under default 1 GiB blob / 4 GiB decoded caps, fails under 256 MiB cap.
+    let lids: [u16; 10] = [5, 11, 17, 23, 29, 35, 41, 47, 53, 59];
+    let n_tokens: u32 = 4004;
+    let n_kv_heads: u16 = 4;
+    let hd: u16 = 512;
+    let n_el = (n_tokens as usize) * (n_kv_heads as usize) * (hd as usize);
+    let scales_len = (n_el / 32) * 2;
+    let mut scales_one = Vec::with_capacity(scales_len);
+    for _ in 0..(scales_len / 2) {
+        scales_one.extend_from_slice(&0x3C00u16.to_le_bytes());
+    }
+    let q4_zeros = vec![0u8; n_el / 2];
+    let q8_zeros = vec![0u8; n_el];
+    let mut layers = Vec::with_capacity(lids.len());
+    for (idx, &lid) in lids.iter().enumerate() {
+        let is_last = idx + 1 == lids.len();
+        let (q, data) = if is_last {
+            (KvQuantKind::Int8Group32, q8_zeros.clone())
+        } else {
+            (KvQuantKind::Int4Group32, q4_zeros.clone())
+        };
+        layers.push(MkkvLayer {
+            layer_id: lid,
+            head_dim: hd,
+            is_global: true,
+            quant: Some(q),
+            k_data: data.clone(),
+            v_data: data,
+            k_scales_f16: scales_one.clone(),
+            v_scales_f16: scales_one.clone(),
+        });
+    }
+    let page = MkkvPage {
+        is_mixed_v2: true,
+        scope: MongrelKvScope::GenericGlobal,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_kv_heads,
+        n_tokens,
+        layers,
+    };
+    let blob = mongrelkv::encode_mkkv_v2_with_options(&page, false).unwrap();
+    let decoded = mongrelkv::decode_mkkv_with_options(&blob, false).unwrap();
+    assert_eq!(decoded.n_tokens, 4004);
+    assert_eq!(decoded.layers.len(), 10);
+
+    // Enforcing legacy 256 MiB decoded limit fails closed with override hint.
+    let err = decode_mkkv_with_limits(&blob, false, MAX_MKKV_BLOB_BYTES, 256 * 1024 * 1024)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("MONGRELKV_MAX_DECODED_BYTES"), "err={err}");
+
+    // Enforcing tighter blob limit fails closed with override hint.
+    let err_b = decode_mkkv_with_limits(&blob, false, blob.len() - 1, MAX_MKKV_DECODED_BYTES)
+        .unwrap_err()
+        .to_string();
+    assert!(err_b.contains("MONGRELKV_MAX_BLOB_BYTES"), "err={err_b}");
+
+    // Zero or above hard ceiling fails closed.
+    assert!(decode_mkkv_with_limits(&blob, false, 0, MAX_MKKV_DECODED_BYTES).is_err());
+    assert!(decode_mkkv_with_limits(&blob, false, MAX_MKKV_BLOB_BYTES, 0).is_err());
+    assert!(
+        decode_mkkv_with_limits(&blob, false, HARD_MAX_MKKV_BLOB_BYTES + 1, MAX_MKKV_DECODED_BYTES)
+            .is_err()
+    );
+    assert!(decode_mkkv_with_limits(
+        &blob,
+        false,
+        MAX_MKKV_BLOB_BYTES,
+        HARD_MAX_MKKV_DECODED_BYTES + 1
+    )
+    .is_err());
+}
