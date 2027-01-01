@@ -2,6 +2,17 @@
 
 All notable changes to **MongrelKV™** are documented in this file.
 
+## [1.1.0] - 2027-01-01
+
+### Performance & Added
+- **Parallel Direct-Buffer MKKV / MHSP / CHSP Encoding & Fast Quantization (`c/mongrelkv.h`, `rust/src/{mkkv,mhsp,chsp,hybrid}.rs`):**
+  - Added parallel direct-buffer encoders (`mk_mkkv_encode_v1_parallel`, `mk_mkkv_encode_v2_parallel`, `mk_mhsp_encode_parallel`, `mk_chsp_encode_parallel`) and fast direct quantization/envelope writers in the C11/C++17 header, along with parallel quantization and zero-copy direct-buffer encoding (`encode_with_quant_threads`, `write_direct`, `encode_into`) in the Rust reference crate.
+  - Added cross-codec roundtrip, parallel equivalence, and conformance test coverage in `c/tests/test_mongrelkv_c.c`, `c/tests/test_mongrelkv_cpp.cpp`, and `rust/tests/conformance_tests.rs`.
+
+### Fixed
+- **Portable x86 SHA-NI Detection (`c/mongrelkv.h`):**
+  - Replaced `__builtin_cpu_supports` with inline `<cpuid.h>` detection for x86 SHA-NI feature probing.
+
 ## [1.0.3] - 2026-12-31
 
 ### Added
