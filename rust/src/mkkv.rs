@@ -713,13 +713,13 @@ pub fn quantize_mkkv_tensor(values: &[f32], quant: KvQuantKind) -> Result<(Vec<u
                 let s_eff = if s_eff_raw > 0.0 { s_eff_raw } else { 1.0 };
                 if quant == KvQuantKind::Int8Group32 {
                     for &x in grp {
-                        let q = (x / s_eff).round_ties_even().clamp(-127.0, 127.0) as i8;
+                        let q = crate::hybrid::round_ties_even_clamped_i8(x / s_eff, -127, 127);
                         data.push(q as u8);
                     }
                 } else {
                     for pair in grp.chunks_exact(2) {
-                        let q0 = (pair[0] / s_eff).round_ties_even().clamp(-8.0, 7.0) as i8;
-                        let q1 = (pair[1] / s_eff).round_ties_even().clamp(-8.0, 7.0) as i8;
+                        let q0 = crate::hybrid::round_ties_even_clamped_i8(pair[0] / s_eff, -8, 7);
+                        let q1 = crate::hybrid::round_ties_even_clamped_i8(pair[1] / s_eff, -8, 7);
                         let packed = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
                         data.push(packed);
                     }

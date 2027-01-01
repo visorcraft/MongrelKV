@@ -3,6 +3,9 @@
 //! recurrent-state quantization (`Int8Group32` / `Bf16` restored once to FP32),
 //! and FP16 / Q8_0 attention KV validation and dequantization.
 
+use std::mem::MaybeUninit;
+use std::sync::Mutex;
+
 use crate::{
     bf16_is_non_finite, bf16_to_f32, f16_is_non_finite, f16_to_f32, f32_to_bf16, f32_to_f16,
     security::constant_time_eq, Error, Result,
@@ -293,19 +296,32 @@ impl HybridEnvelope {
         Ok(())
     }
 
-    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+    pub fn write_direct(&self, dst: &mut [u8]) -> Result<()> {
         self.validate()?;
-        out.extend_from_slice(&self.magic);
-        out.extend_from_slice(&self.version.to_le_bytes());
-        out.extend_from_slice(&self.flags.to_le_bytes());
-        out.extend_from_slice(&self.header_bytes.to_le_bytes());
-        out.extend_from_slice(&self.payload_bytes.to_le_bytes());
-        out.extend_from_slice(&self.n_pos.to_le_bytes());
-        out.extend_from_slice(&self.tmax.to_le_bytes());
-        out.extend_from_slice(&self.model_fingerprint);
-        out.extend_from_slice(&self.tokenizer_fingerprint);
-        out.extend_from_slice(&self.adapter_fingerprint);
-        out.extend_from_slice(&self.prefix_token_sha256);
+        if dst.len() != HYBRID_ENVELOPE_BYTES {
+            return Err(Error::Validation(format!(
+                "hybrid-state envelope destination buffer {} != {HYBRID_ENVELOPE_BYTES}",
+                dst.len()
+            )));
+        }
+        dst[0..4].copy_from_slice(&self.magic);
+        dst[4..6].copy_from_slice(&self.version.to_le_bytes());
+        dst[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        dst[8..12].copy_from_slice(&self.header_bytes.to_le_bytes());
+        dst[12..16].copy_from_slice(&self.payload_bytes.to_le_bytes());
+        dst[16..20].copy_from_slice(&self.n_pos.to_le_bytes());
+        dst[20..24].copy_from_slice(&self.tmax.to_le_bytes());
+        dst[24..56].copy_from_slice(&self.model_fingerprint);
+        dst[56..88].copy_from_slice(&self.tokenizer_fingerprint);
+        dst[88..120].copy_from_slice(&self.adapter_fingerprint);
+        dst[120..152].copy_from_slice(&self.prefix_token_sha256);
+        Ok(())
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let mut buf = [0u8; HYBRID_ENVELOPE_BYTES];
+        self.write_direct(&mut buf)?;
+        out.extend_from_slice(&buf);
         Ok(())
     }
 
@@ -640,31 +656,217 @@ impl<'a> HybridReader<'a> {
     }
 }
 
-pub(crate) fn push_f32_slice(out: &mut Vec<u8>, values: &[f32], what: &str) -> Result<()> {
-    for &v in values {
-        if !v.is_finite() {
-            return Err(Error::Validation(format!(
-                "{what} contains a non-finite FP32 value"
-            )));
+/// Exact IEEE-754 round-to-nearest-even clamped to `[lo, hi]` without calling libm `rintf`.
+#[inline]
+pub(crate) fn round_ties_even_clamped_i8(x: f32, lo: i8, hi: i8) -> i8 {
+    let lo_f = lo as f32;
+    let hi_f = hi as f32;
+    if x <= lo_f {
+        return lo;
+    }
+    if x >= hi_f {
+        return hi;
+    }
+    let t = x as i32;
+    let frac = x - (t as f32);
+    let rounded = if frac > 0.5 {
+        t + 1
+    } else if frac < -0.5 {
+        t - 1
+    } else if frac == 0.5 {
+        if (t & 1) != 0 {
+            t + 1
+        } else {
+            t
         }
-        out.extend_from_slice(&v.to_le_bytes());
+    } else if frac == -0.5 {
+        if (t & 1) != 0 {
+            t - 1
+        } else {
+            t
+        }
+    } else {
+        t
+    };
+    rounded as i8
+}
+
+/// Deterministic parallel task runner operating on disjoint pre-allocated output slices.
+///
+/// `requested_threads == 0` auto-selects parallelism when `tasks.len() >= 4` and
+/// `work_bytes >= 256 KiB` (capped at `min(available_parallelism, 16, tasks.len())`).
+/// `requested_threads == 1` executes strictly sequentially.
+/// `requested_threads > 1` forces up to `min(requested_threads, 32, tasks.len())` threads.
+/// Errors are always returned in lowest-task-index deterministic order.
+pub(crate) fn run_tasks_parallel<T, F>(
+    tasks: Vec<T>,
+    requested_threads: usize,
+    work_bytes: usize,
+    f: F,
+) -> Result<()>
+where
+    T: Send,
+    F: Fn(T) -> Result<()> + Sync,
+{
+    const MIN_TASKS: usize = 4;
+    const MIN_WORK_BYTES: usize = 256 * 1024;
+    const MAX_AUTO_WORKERS: usize = 16;
+    const MAX_WORKERS: usize = 32;
+
+    let n_tasks = tasks.len();
+    if n_tasks == 0 {
+        return Ok(());
+    }
+    let workers = if requested_threads == 0 {
+        if n_tasks >= MIN_TASKS && work_bytes >= MIN_WORK_BYTES {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, MAX_AUTO_WORKERS)
+                .min(n_tasks)
+        } else {
+            1
+        }
+    } else if requested_threads > 1 && n_tasks > 1 {
+        requested_threads.clamp(1, MAX_WORKERS).min(n_tasks)
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        for task in tasks {
+            f(task)?;
+        }
+        return Ok(());
+    }
+
+    let queue = Mutex::new(tasks.into_iter().enumerate());
+    let first_err: Mutex<Option<(usize, Error)>> = Mutex::new(None);
+    let worker_fn = || {
+        let mut local_err: Option<(usize, Error)> = None;
+        loop {
+            let next = match queue.lock() {
+                Ok(mut guard) => guard.next(),
+                Err(_) => break,
+            };
+            let Some((idx, task)) = next else {
+                break;
+            };
+            if let Err(err) = f(task) {
+                match &local_err {
+                    Some((prev_idx, _)) if *prev_idx <= idx => {}
+                    _ => local_err = Some((idx, err)),
+                }
+            }
+        }
+        if let Some((idx, err)) = local_err {
+            if let Ok(mut guard) = first_err.lock() {
+                match guard.as_ref() {
+                    Some((prev_idx, _)) if *prev_idx <= idx => {}
+                    _ => *guard = Some((idx, err)),
+                }
+            }
+        }
+    };
+
+    std::thread::scope(|s| {
+        for _ in 0..(workers - 1) {
+            s.spawn(worker_fn);
+        }
+        worker_fn();
+    });
+
+    if let Some((_, err)) = first_err.into_inner().ok().flatten() {
+        return Err(err);
     }
     Ok(())
 }
 
-/// Append recurrent-state FP32 values encoded under `quant`, matching Mindfall
-/// `hybrid_state_page::push_recurrent_state` bit-for-bit.
-pub(crate) fn push_recurrent_state(
-    out: &mut Vec<u8>,
+/// Copy `src` bytes into an equal-length uninitialized byte slice.
+#[inline]
+pub(crate) fn copy_bytes_to_uninit(dst: &mut [MaybeUninit<u8>], src: &[u8]) {
+    assert_eq!(dst.len(), src.len());
+    // SAFETY: `dst` and `src` are valid, non-overlapping slices of identical length `src.len()`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
+    }
+}
+
+/// Zero-fill an uninitialized byte slice.
+#[inline]
+pub(crate) fn fill_zero_uninit(dst: &mut [MaybeUninit<u8>]) {
+    // SAFETY: `dst` is valid for `dst.len()` writable bytes and `0u8` is valid for `u8`.
+    unsafe {
+        std::ptr::write_bytes(dst.as_mut_ptr(), 0, dst.len());
+    }
+}
+
+/// Validate finite FP32 values and write little-endian bytes directly into uninitialized `dst`.
+pub(crate) fn write_f32_slice_uninit(
+    dst: &mut [MaybeUninit<u8>],
+    values: &[f32],
+    what: &str,
+) -> Result<()> {
+    let expected = values
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| Error::Validation(format!("{what} length overflow")))?;
+    if dst.len() != expected {
+        return Err(Error::Validation(format!(
+            "{what} destination slice length {} != expected {expected}",
+            dst.len()
+        )));
+    }
+    for &v in values {
+        if (v.to_bits() & 0x7F80_0000) == 0x7F80_0000 {
+            return Err(Error::Validation(format!(
+                "{what} contains a non-finite FP32 value"
+            )));
+        }
+    }
+    #[cfg(target_endian = "little")]
+    {
+        if expected > 0 {
+            // SAFETY: `values` is valid for `expected = values.len() * 4` readable bytes on
+            // little-endian targets, and `dst` is a disjoint writable slice of `expected` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    values.as_ptr().cast::<u8>(),
+                    dst.as_mut_ptr().cast::<u8>(),
+                    expected,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (chunk, &v) in dst.chunks_exact_mut(4).zip(values.iter()) {
+            copy_bytes_to_uninit(chunk, &v.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// Write recurrent-state FP32 values directly into pre-allocated uninitialized `dst` under
+/// `quant`, initializing every byte of `dst` and matching Mindfall bit-for-bit.
+pub(crate) fn write_recurrent_state_uninit(
+    dst: &mut [MaybeUninit<u8>],
     values: &[f32],
     quant: HybridRecurrentQuant,
     what: &str,
 ) -> Result<()> {
+    let expected = quant.encoded_byte_len(values.len(), what)?;
+    if dst.len() != expected {
+        return Err(Error::Validation(format!(
+            "{what} destination slice length {} != expected {expected}",
+            dst.len()
+        )));
+    }
     match quant {
-        HybridRecurrentQuant::Fp32 => push_f32_slice(out, values, what),
+        HybridRecurrentQuant::Fp32 => write_f32_slice_uninit(dst, values, what),
         HybridRecurrentQuant::Bf16 => {
-            for &v in values {
-                if !v.is_finite() {
+            for (chunk, &v) in dst.chunks_exact_mut(2).zip(values.iter()) {
+                if (v.to_bits() & 0x7F80_0000) == 0x7F80_0000 {
                     return Err(Error::Validation(format!(
                         "{what} contains a non-finite FP32 value"
                     )));
@@ -675,25 +877,28 @@ pub(crate) fn push_recurrent_state(
                         "{what} BF16 value overflowed to non-finite (value={v})"
                     )));
                 }
-                out.extend_from_slice(&bits.to_le_bytes());
+                copy_bytes_to_uninit(chunk, &bits.to_le_bytes());
             }
             Ok(())
         }
         HybridRecurrentQuant::Int8Group32 => {
-            let mut q_buf = [0u8; HYBRID_RECURRENT_GROUP_SIZE];
+            let mut cursor = 0usize;
+            let mut blk = [0u8; 2 + HYBRID_RECURRENT_GROUP_SIZE];
             for chunk in values.chunks(HYBRID_RECURRENT_GROUP_SIZE) {
+                let group_len = chunk.len();
                 let mut amax = 0.0f32;
                 for &x in chunk {
-                    if !x.is_finite() {
+                    if (x.to_bits() & 0x7F80_0000) == 0x7F80_0000 {
                         return Err(Error::Validation(format!(
                             "{what} contains a non-finite FP32 value"
                         )));
                     }
                     amax = amax.max(x.abs());
                 }
+                let out_blk = &mut dst[cursor..cursor + 2 + group_len];
                 if amax == 0.0 {
-                    out.extend_from_slice(&0u16.to_le_bytes());
-                    out.extend(std::iter::repeat_n(0u8, chunk.len()));
+                    fill_zero_uninit(out_blk);
+                    cursor += 2 + group_len;
                     continue;
                 }
                 let raw_scale = amax / 127.0;
@@ -709,21 +914,19 @@ pub(crate) fn push_recurrent_state(
                     s_eff = f16_to_f32(s_bits);
                 }
                 let mut any_nonzero = false;
-                for (dst, &x) in q_buf.iter_mut().zip(chunk.iter()) {
-                    let q = (x / s_eff).round_ties_even().clamp(-127.0, 127.0) as i8;
+                for (q_dst, &x) in blk[2..2 + group_len].iter_mut().zip(chunk.iter()) {
+                    let q = round_ties_even_clamped_i8(x / s_eff, -127, 127);
                     if q != 0 {
                         any_nonzero = true;
                     }
-                    *dst = q as u8;
+                    *q_dst = q as u8;
                 }
-                if !any_nonzero {
-                    out.extend_from_slice(&0u16.to_le_bytes());
-                    out.extend(std::iter::repeat_n(0u8, chunk.len()));
-                } else {
-                    out.extend_from_slice(&s_bits.to_le_bytes());
-                    out.extend_from_slice(&q_buf[..chunk.len()]);
-                }
+                let scale_wire = if any_nonzero { s_bits } else { 0u16 };
+                blk[0..2].copy_from_slice(&scale_wire.to_le_bytes());
+                copy_bytes_to_uninit(out_blk, &blk[..2 + group_len]);
+                cursor += 2 + group_len;
             }
+            debug_assert_eq!(cursor, dst.len());
             Ok(())
         }
     }
@@ -903,7 +1106,7 @@ pub fn quantize_f32_to_q8_0_bytes(values: &[f32], what: &str) -> Result<Vec<u8>>
         }
         out.extend_from_slice(&s_bits.to_le_bytes());
         for &x in blk {
-            let q = (x / s_eff).round_ties_even().clamp(-127.0, 127.0) as i8;
+            let q = round_ties_even_clamped_i8(x / s_eff, -127, 127);
             out.push(q as u8);
         }
     }

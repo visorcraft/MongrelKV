@@ -6,10 +6,13 @@
 //! pure-NoPE `rope_dim = 0`), and `last_hidden` exact, restoring `ssm_state` once
 //! back to FP32 on decode.
 
+use std::mem::MaybeUninit;
+
 use crate::{
     hybrid::{
-        checked_byte_len, detect_hybrid_family, push_f32_slice, push_recurrent_state,
-        split_header_payload, validate_hybrid_kv_bytes, HybridEnvelope, HybridFamily, HybridReader,
+        checked_byte_len, copy_bytes_to_uninit, detect_hybrid_family, run_tasks_parallel,
+        split_header_payload, validate_hybrid_kv_bytes, write_f32_slice_uninit,
+        write_recurrent_state_uninit, HybridEnvelope, HybridFamily, HybridReader,
         HybridRecurrentQuant, CHSP_MAGIC, HYBRID_ENVELOPE_BYTES, MAX_HYBRID_PAGE_BYTES,
     },
     Error, Result,
@@ -258,9 +261,16 @@ impl CascadeHeader {
         Ok(())
     }
 
-    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn write_direct(&self, dst: &mut [u8]) -> Result<()> {
         self.validate()?;
-        for v in [
+        let expected = self.encoded_len()?;
+        if dst.len() != expected {
+            return Err(Error::Validation(format!(
+                "CHSP family header destination length {} != {expected}",
+                dst.len()
+            )));
+        }
+        let u32s = [
             self.hidden,
             self.n_mamba,
             self.n_attn,
@@ -274,15 +284,17 @@ impl CascadeHeader {
             self.ssm_state_size,
             self.ssm_n_heads,
             self.ssm_head_dim,
-        ] {
-            out.extend_from_slice(&v.to_le_bytes());
+        ];
+        for (i, v) in u32s.iter().enumerate() {
+            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
-        out.push(self.kv_type.as_u8());
-        out.push(self.last_hidden_valid);
-        out.extend_from_slice(&(self.position_contract.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(self.layer_pattern.len() as u16).to_le_bytes());
-        out.extend_from_slice(&self.position_contract);
-        out.extend_from_slice(&self.layer_pattern);
+        dst[52] = self.kv_type.as_u8();
+        dst[53] = self.last_hidden_valid;
+        dst[54..56].copy_from_slice(&(self.position_contract.len() as u16).to_le_bytes());
+        dst[56..58].copy_from_slice(&(self.layer_pattern.len() as u16).to_le_bytes());
+        let pc_end = CHSP_FIXED_HEADER_BYTES + self.position_contract.len();
+        dst[CHSP_FIXED_HEADER_BYTES..pc_end].copy_from_slice(&self.position_contract);
+        dst[pc_end..].copy_from_slice(&self.layer_pattern);
         Ok(())
     }
 
@@ -437,17 +449,29 @@ impl CascadeStatePage {
     }
 
     pub fn encode_with_quant(&self, quant: HybridRecurrentQuant) -> Result<Vec<u8>> {
-        self.validate()?;
-        let mut family_header = Vec::with_capacity(self.header.encoded_len()?);
-        self.header.encode_into(&mut family_header)?;
+        self.encode_with_quant_threads(quant, 0)
+    }
+
+    /// Encode this `CHSP` page directly into a single pre-allocated output buffer,
+    /// parallelizing across Mamba and attention layers deterministically when
+    /// `n_threads == 0` (auto) or `n_threads > 1` (`n_threads == 1` forces sequential).
+    pub fn encode_with_quant_threads(
+        &self,
+        quant: HybridRecurrentQuant,
+        n_threads: usize,
+    ) -> Result<Vec<u8>> {
+        self.validate_inner(false)?;
+        let fh_len = self.header.encoded_len()?;
 
         let header_bytes = HYBRID_ENVELOPE_BYTES
-            .checked_add(family_header.len())
+            .checked_add(fh_len)
             .ok_or_else(|| Error::Validation("CHSP header size overflow".into()))?;
 
-        // Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating payload buffers.
+        // Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating the output buffer.
         let conv_el = self.header.conv_elements()?;
         let ssm_el = self.header.ssm_elements()?;
+        let attn_bytes = self.header.attn_tensor_bytes(self.envelope.n_pos)?;
+        let attn_pair_bytes = checked_byte_len(&[2, attn_bytes as u64], "CHSP attn pair bytes")?;
         let conv_bytes = checked_byte_len(&[conv_el as u64, 4], "CHSP conv bytes")?;
         let ssm_bytes = quant.encoded_byte_len(ssm_el, "CHSP SSM state bytes")?;
         let mamba_layer_wire = conv_bytes
@@ -458,11 +482,7 @@ impl CascadeStatePage {
             "CHSP total mamba wire",
         )?;
         let total_attn_wire = checked_byte_len(
-            &[
-                self.header.n_attn as u64,
-                2,
-                self.header.attn_tensor_bytes(self.envelope.n_pos)? as u64,
-            ],
+            &[self.header.n_attn as u64, attn_pair_bytes as u64],
             "CHSP total attn wire",
         )?;
         let expanded_last = checked_byte_len(&[self.header.hidden as u64, 4], "CHSP last_hidden")?;
@@ -511,28 +531,97 @@ impl CascadeStatePage {
             )));
         }
 
-        let mut payload = Vec::with_capacity(payload_len);
-        for layer in &self.mamba_layers {
-            push_f32_slice(&mut payload, &layer.conv_state, "CHSP conv state")?;
-            push_recurrent_state(&mut payload, &layer.ssm_state, quant, "CHSP SSM state")?;
-        }
-        for layer in &self.attn_layers {
-            payload.extend_from_slice(&layer.k_bytes);
-            payload.extend_from_slice(&layer.v_bytes);
-        }
-        push_f32_slice(&mut payload, &self.last_hidden, "CHSP last_hidden")?;
+        // Single upfront uninitialized allocation so worker threads page-fault their own
+        // disjoint output slices in parallel instead of single-threaded zero-filling.
+        let mut out: Vec<u8> = Vec::new();
+        out.try_reserve_exact(total)
+            .map_err(|e| Error::Validation(format!("CHSP output allocation failed: {e}")))?;
 
         let mut env = self.envelope;
         env.magic = CHSP_MAGIC;
         env.version = quant.wire_version();
         env.flags = quant.wire_flags();
         env.header_bytes = header_bytes as u32;
-        env.payload_bytes = payload.len() as u32;
+        env.payload_bytes = payload_len as u32;
 
-        let mut out = Vec::with_capacity(total);
-        env.encode_into(&mut out)?;
-        out.extend_from_slice(&family_header);
-        out.extend_from_slice(&payload);
+        let spare = &mut out.spare_capacity_mut()[..total];
+        let (env_dst, rest) = spare.split_at_mut(HYBRID_ENVELOPE_BYTES);
+        let mut env_buf = [0u8; HYBRID_ENVELOPE_BYTES];
+        env.write_direct(&mut env_buf)?;
+        copy_bytes_to_uninit(env_dst, &env_buf);
+
+        let (fh_dst, rest) = rest.split_at_mut(fh_len);
+        let mut fh_buf = vec![0u8; fh_len];
+        self.header.write_direct(&mut fh_buf)?;
+        copy_bytes_to_uninit(fh_dst, &fh_buf);
+
+        let (mut mamba_rem, rest) = rest.split_at_mut(total_mamba_wire);
+        let (mut attn_rem, last_dst) = rest.split_at_mut(total_attn_wire);
+
+        enum LayerTask<'a> {
+            Mamba(&'a CascadeMambaLayer, &'a mut [MaybeUninit<u8>]),
+            Attn(usize, &'a CascadeAttnLayer, &'a mut [MaybeUninit<u8>]),
+        }
+
+        let mut tasks = Vec::with_capacity(self.mamba_layers.len() + self.attn_layers.len());
+        for layer in &self.mamba_layers {
+            let (slice, next) = mamba_rem.split_at_mut(mamba_layer_wire);
+            mamba_rem = next;
+            tasks.push(LayerTask::Mamba(layer, slice));
+        }
+        for (idx, layer) in self.attn_layers.iter().enumerate() {
+            let (slice, next) = attn_rem.split_at_mut(attn_pair_bytes);
+            attn_rem = next;
+            tasks.push(LayerTask::Attn(idx, layer, slice));
+        }
+        debug_assert!(mamba_rem.is_empty() && attn_rem.is_empty());
+
+        let is_q8_0 = self.header.kv_type.is_q8_0();
+        let n_pos = self.envelope.n_pos;
+        let n_kv_heads = self.header.n_kv_heads;
+        let head_dim = self.header.head_dim;
+
+        run_tasks_parallel(
+            tasks,
+            n_threads,
+            total_mamba_wire + total_attn_wire,
+            |task| match task {
+                LayerTask::Mamba(layer, dst) => {
+                    let (conv_dst, ssm_dst) = dst.split_at_mut(conv_bytes);
+                    write_f32_slice_uninit(conv_dst, &layer.conv_state, "CHSP conv state")?;
+                    write_recurrent_state_uninit(ssm_dst, &layer.ssm_state, quant, "CHSP SSM state")
+                }
+                LayerTask::Attn(idx, layer, dst) => {
+                    validate_hybrid_kv_bytes(
+                        &layer.k_bytes,
+                        is_q8_0,
+                        n_pos,
+                        n_kv_heads,
+                        head_dim,
+                        &format!("CHSP attention layer {idx} K"),
+                    )?;
+                    validate_hybrid_kv_bytes(
+                        &layer.v_bytes,
+                        is_q8_0,
+                        n_pos,
+                        n_kv_heads,
+                        head_dim,
+                        &format!("CHSP attention layer {idx} V"),
+                    )?;
+                    let (k_dst, v_dst) = dst.split_at_mut(attn_bytes);
+                    copy_bytes_to_uninit(k_dst, &layer.k_bytes);
+                    copy_bytes_to_uninit(v_dst, &layer.v_bytes);
+                    Ok(())
+                }
+            },
+        )?;
+
+        write_f32_slice_uninit(last_dst, &self.last_hidden, "CHSP last_hidden")?;
+        // SAFETY: Every byte of `spare[..total]` was initialized across the exact exhaustive
+        // partition (envelope + header + mamba + attn + last_hidden) and all tasks succeeded.
+        unsafe {
+            out.set_len(total);
+        }
         Ok(out)
     }
 

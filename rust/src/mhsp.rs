@@ -7,11 +7,13 @@
 //! `gdn.state` once back to FP32 on decode.
 
 use std::collections::BTreeSet;
+use std::mem::MaybeUninit;
 
 use crate::{
     hybrid::{
-        checked_byte_len, detect_hybrid_family, push_f32_slice, push_recurrent_state,
-        split_header_payload, validate_hybrid_kv_bytes, HybridEnvelope, HybridFamily, HybridReader,
+        checked_byte_len, copy_bytes_to_uninit, detect_hybrid_family, run_tasks_parallel,
+        split_header_payload, validate_hybrid_kv_bytes, write_f32_slice_uninit,
+        write_recurrent_state_uninit, HybridEnvelope, HybridFamily, HybridReader,
         HybridRecurrentQuant, HYBRID_ENVELOPE_BYTES, MAX_HYBRID_PAGE_BYTES, MHSP_MAGIC,
     },
     security::{constant_time_eq, sha256_bytes},
@@ -267,9 +269,15 @@ impl Qwen4Header {
         Ok(())
     }
 
-    fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn write_direct(&self, dst: &mut [u8]) -> Result<()> {
         self.validate()?;
-        for v in [
+        if dst.len() != MHSP_FIXED_HEADER_BYTES {
+            return Err(Error::Validation(format!(
+                "MHSP family header destination length {} != {MHSP_FIXED_HEADER_BYTES}",
+                dst.len()
+            )));
+        }
+        let u32s = [
             self.hidden,
             self.n_layers,
             self.n_qsa,
@@ -288,13 +296,14 @@ impl Qwen4Header {
             self.ple_conv_k,
             self.ple_ngram,
             self.vocab,
-        ] {
-            out.extend_from_slice(&v.to_le_bytes());
+        ];
+        for (i, v) in u32s.iter().enumerate() {
+            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
         }
-        out.push(self.kv_type.as_u8());
-        out.push(self.has_mtp);
-        out.push(self.enable_thinking);
-        out.push(self.reserved);
+        dst[72] = self.kv_type.as_u8();
+        dst[73] = self.has_mtp;
+        dst[74] = self.enable_thinking;
+        dst[75] = self.reserved;
         Ok(())
     }
 
@@ -414,13 +423,14 @@ impl Qwen4LayerRow {
         Ok(())
     }
 
-    fn encode_into(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.layer_id.to_le_bytes());
-        out.push(self.layer_type);
-        out.push(self.presence);
-        out.extend_from_slice(&self.pool_stride.to_le_bytes());
-        out.extend_from_slice(&self.n_pool.to_le_bytes());
-        out.extend_from_slice(&self.reserved.to_le_bytes());
+    fn write_direct(&self, dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), MHSP_LAYER_ROW_BYTES);
+        dst[0..2].copy_from_slice(&self.layer_id.to_le_bytes());
+        dst[2] = self.layer_type;
+        dst[3] = self.presence;
+        dst[4..8].copy_from_slice(&self.pool_stride.to_le_bytes());
+        dst[8..12].copy_from_slice(&self.n_pool.to_le_bytes());
+        dst[12..16].copy_from_slice(&self.reserved.to_le_bytes());
     }
 
     fn decode(r: &mut HybridReader<'_>) -> Result<Self> {
@@ -719,20 +729,29 @@ impl Qwen4StatePage {
     }
 
     pub fn encode_with_quant(&self, quant: HybridRecurrentQuant) -> Result<Vec<u8>> {
-        self.validate()?;
-        let mut family_header = Vec::with_capacity(MHSP_FIXED_HEADER_BYTES);
-        self.header.encode_into(&mut family_header)?;
+        self.encode_with_quant_threads(quant, 0)
+    }
+
+    /// Encode this `MHSP` page directly into a single pre-allocated output buffer,
+    /// parallelizing across layers deterministically when `n_threads == 0` (auto)
+    /// or `n_threads > 1` (`n_threads == 1` forces strictly sequential encoding).
+    pub fn encode_with_quant_threads(
+        &self,
+        quant: HybridRecurrentQuant,
+        n_threads: usize,
+    ) -> Result<Vec<u8>> {
+        // Validate metadata, geometry, lengths, row table, and prefix_token_sha256 upfront;
+        // KV finite validation runs in parallel inside the per-layer encode tasks below.
+        self.validate_inner(false)?;
 
         let header_bytes = HYBRID_ENVELOPE_BYTES
-            .checked_add(family_header.len())
+            .checked_add(MHSP_FIXED_HEADER_BYTES)
             .ok_or_else(|| Error::Validation("MHSP header size overflow".into()))?;
 
-        // Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating payload buffers.
+        // Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating the output buffer.
         let n_pos = self.envelope.n_pos;
-        let kv_wire_pair = checked_byte_len(
-            &[2, self.header.kv_tensor_bytes(n_pos)? as u64],
-            "MHSP KV wire pair bytes",
-        )?;
+        let kv_bytes = self.header.kv_tensor_bytes(n_pos)?;
+        let kv_wire_pair = checked_byte_len(&[2, kv_bytes as u64], "MHSP KV wire pair bytes")?;
         let kv_f32_pair = checked_byte_len(
             &[2, self.header.kv_f32_bytes(n_pos)? as u64],
             "MHSP KV FP32 pair bytes",
@@ -762,12 +781,14 @@ impl Qwen4StatePage {
             &[self.layers.len() as u64, MHSP_LAYER_ROW_BYTES as u64],
             "MHSP layer row table",
         )?;
-        let mut wire_body = 0usize;
+        let mut wire_kv_total = 0usize;
+        let mut wire_idx_total = 0usize;
+        let mut wire_gdn_total = 0usize;
         let mut expanded_body = 0usize;
         for layer in &self.layers {
             let p = layer.row.presence;
             if p & MHSP_PRESENCE_KV != 0 {
-                wire_body = wire_body
+                wire_kv_total = wire_kv_total
                     .checked_add(kv_wire_pair)
                     .ok_or_else(|| Error::Validation("MHSP wire size overflow".into()))?;
                 expanded_body = expanded_body
@@ -779,7 +800,7 @@ impl Qwen4StatePage {
                     &[layer.row.n_pool as u64, self.header.idx_hd as u64, 4],
                     "MHSP pooled indexer bytes",
                 )?;
-                wire_body = wire_body
+                wire_idx_total = wire_idx_total
                     .checked_add(ring_bytes)
                     .and_then(|v| v.checked_add(pool_bytes))
                     .ok_or_else(|| Error::Validation("MHSP wire size overflow".into()))?;
@@ -789,7 +810,7 @@ impl Qwen4StatePage {
                     .ok_or_else(|| Error::Validation("MHSP expanded size overflow".into()))?;
             }
             if p & MHSP_PRESENCE_CONV != 0 {
-                wire_body = wire_body
+                wire_gdn_total = wire_gdn_total
                     .checked_add(conv_bytes)
                     .ok_or_else(|| Error::Validation("MHSP wire size overflow".into()))?;
                 expanded_body = expanded_body
@@ -797,7 +818,7 @@ impl Qwen4StatePage {
                     .ok_or_else(|| Error::Validation("MHSP expanded size overflow".into()))?;
             }
             if p & MHSP_PRESENCE_GDN != 0 {
-                wire_body = wire_body
+                wire_gdn_total = wire_gdn_total
                     .checked_add(wire_state_bytes)
                     .ok_or_else(|| Error::Validation("MHSP wire size overflow".into()))?;
                 expanded_body = expanded_body
@@ -805,6 +826,10 @@ impl Qwen4StatePage {
                     .ok_or_else(|| Error::Validation("MHSP expanded size overflow".into()))?;
             }
         }
+        let wire_body = wire_kv_total
+            .checked_add(wire_idx_total)
+            .and_then(|v| v.checked_add(wire_gdn_total))
+            .ok_or_else(|| Error::Validation("MHSP wire size overflow".into()))?;
         let tail_bytes = ple_bytes
             .checked_add(tok_bytes)
             .and_then(|v| v.checked_add(nextn_bytes))
@@ -832,49 +857,160 @@ impl Qwen4StatePage {
             )));
         }
 
-        let mut payload = Vec::with_capacity(payload_len);
-        for layer in &self.layers {
-            layer.row.encode_into(&mut payload);
-        }
-        for layer in &self.layers {
-            if let (Some(k), Some(v)) = (&layer.k_bytes, &layer.v_bytes) {
-                payload.extend_from_slice(k);
-                payload.extend_from_slice(v);
-            }
-        }
-        for layer in &self.layers {
-            if let Some(idx) = &layer.indexer {
-                push_f32_slice(&mut payload, &idx.ring, "MHSP indexer ring")?;
-                push_f32_slice(&mut payload, &idx.pooled_keys, "MHSP pooled indexer keys")?;
-            }
-        }
-        for layer in &self.layers {
-            if let Some(gdn) = &layer.gdn {
-                if let Some(c) = &gdn.conv_state {
-                    push_f32_slice(&mut payload, c, "MHSP GDN conv state")?;
-                }
-                if let Some(s) = &gdn.state {
-                    push_recurrent_state(&mut payload, s, quant, "MHSP GDN state")?;
-                }
-            }
-        }
-        push_f32_slice(&mut payload, &self.ple_conv, "MHSP PLE conv state")?;
-        for &tok in &self.tok_hist {
-            payload.extend_from_slice(&tok.to_le_bytes());
-        }
-        push_f32_slice(&mut payload, &self.last_h_nextn, "MHSP last_h_nextn")?;
+        // Single upfront uninitialized allocation so worker threads page-fault their own
+        // disjoint output slices in parallel instead of single-threaded zero-filling.
+        let mut out: Vec<u8> = Vec::new();
+        out.try_reserve_exact(total)
+            .map_err(|e| Error::Validation(format!("MHSP output allocation failed: {e}")))?;
 
         let mut env = self.envelope;
         env.magic = MHSP_MAGIC;
         env.version = quant.wire_version();
         env.flags = quant.wire_flags();
         env.header_bytes = header_bytes as u32;
-        env.payload_bytes = payload.len() as u32;
+        env.payload_bytes = payload_len as u32;
 
-        let mut out = Vec::with_capacity(total);
-        env.encode_into(&mut out)?;
-        out.extend_from_slice(&family_header);
-        out.extend_from_slice(&payload);
+        let spare = &mut out.spare_capacity_mut()[..total];
+        let (env_dst, rest) = spare.split_at_mut(HYBRID_ENVELOPE_BYTES);
+        let mut env_buf = [0u8; HYBRID_ENVELOPE_BYTES];
+        env.write_direct(&mut env_buf)?;
+        copy_bytes_to_uninit(env_dst, &env_buf);
+
+        let (fh_dst, rest) = rest.split_at_mut(MHSP_FIXED_HEADER_BYTES);
+        let mut fh_buf = [0u8; MHSP_FIXED_HEADER_BYTES];
+        self.header.write_direct(&mut fh_buf)?;
+        copy_bytes_to_uninit(fh_dst, &fh_buf);
+
+        let (row_dst, rest) = rest.split_at_mut(row_table_bytes);
+        let mut row_buf = [0u8; MHSP_LAYER_ROW_BYTES];
+        for (layer, slot) in self
+            .layers
+            .iter()
+            .zip(row_dst.chunks_exact_mut(MHSP_LAYER_ROW_BYTES))
+        {
+            layer.row.write_direct(&mut row_buf);
+            copy_bytes_to_uninit(slot, &row_buf);
+        }
+
+        let (mut kv_rem, rest) = rest.split_at_mut(wire_kv_total);
+        let (mut idx_rem, rest) = rest.split_at_mut(wire_idx_total);
+        let (mut gdn_rem, tail_dst) = rest.split_at_mut(wire_gdn_total);
+
+        struct IndexerDst<'a> {
+            ring: &'a mut [MaybeUninit<u8>],
+            pool: &'a mut [MaybeUninit<u8>],
+        }
+
+        struct LayerTask<'a> {
+            layer: &'a Qwen4LayerState,
+            kv_dst: Option<&'a mut [MaybeUninit<u8>]>,
+            idx_dst: Option<IndexerDst<'a>>,
+            conv_dst: Option<&'a mut [MaybeUninit<u8>]>,
+            gdn_dst: Option<&'a mut [MaybeUninit<u8>]>,
+        }
+
+        let mut tasks = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let p = layer.row.presence;
+            let kv_dst = if p & MHSP_PRESENCE_KV != 0 {
+                let (slice, next) = kv_rem.split_at_mut(kv_wire_pair);
+                kv_rem = next;
+                Some(slice)
+            } else {
+                None
+            };
+            let idx_dst = if p & MHSP_PRESENCE_INDEXER != 0 {
+                let pool_bytes = (layer.row.n_pool as usize) * (self.header.idx_hd as usize) * 4;
+                let (ring_s, next) = idx_rem.split_at_mut(ring_bytes);
+                let (pool_s, next) = next.split_at_mut(pool_bytes);
+                idx_rem = next;
+                Some(IndexerDst {
+                    ring: ring_s,
+                    pool: pool_s,
+                })
+            } else {
+                None
+            };
+            let conv_dst = if p & MHSP_PRESENCE_CONV != 0 {
+                let (slice, next) = gdn_rem.split_at_mut(conv_bytes);
+                gdn_rem = next;
+                Some(slice)
+            } else {
+                None
+            };
+            let gdn_dst = if p & MHSP_PRESENCE_GDN != 0 {
+                let (slice, next) = gdn_rem.split_at_mut(wire_state_bytes);
+                gdn_rem = next;
+                Some(slice)
+            } else {
+                None
+            };
+            tasks.push(LayerTask {
+                layer,
+                kv_dst,
+                idx_dst,
+                conv_dst,
+                gdn_dst,
+            });
+        }
+        debug_assert!(kv_rem.is_empty() && idx_rem.is_empty() && gdn_rem.is_empty());
+
+        let is_q8_0 = self.header.kv_type.is_q8_0();
+        let n_kv_heads = self.header.n_kv_heads;
+        let head_dim = self.header.head_dim;
+
+        run_tasks_parallel(tasks, n_threads, wire_body, |task| {
+            let lid = task.layer.row.layer_id;
+            if let (Some(dst), Some(k), Some(v)) =
+                (task.kv_dst, &task.layer.k_bytes, &task.layer.v_bytes)
+            {
+                validate_hybrid_kv_bytes(
+                    k,
+                    is_q8_0,
+                    n_pos,
+                    n_kv_heads,
+                    head_dim,
+                    &format!("MHSP layer {lid} K"),
+                )?;
+                validate_hybrid_kv_bytes(
+                    v,
+                    is_q8_0,
+                    n_pos,
+                    n_kv_heads,
+                    head_dim,
+                    &format!("MHSP layer {lid} V"),
+                )?;
+                let (k_dst, v_dst) = dst.split_at_mut(kv_bytes);
+                copy_bytes_to_uninit(k_dst, k);
+                copy_bytes_to_uninit(v_dst, v);
+            }
+            if let (Some(idx_dst), Some(idx)) = (task.idx_dst, &task.layer.indexer) {
+                write_f32_slice_uninit(idx_dst.ring, &idx.ring, "MHSP indexer ring")?;
+                write_f32_slice_uninit(idx_dst.pool, &idx.pooled_keys, "MHSP pooled indexer keys")?;
+            }
+            if let Some(gdn) = &task.layer.gdn {
+                if let (Some(dst), Some(c)) = (task.conv_dst, &gdn.conv_state) {
+                    write_f32_slice_uninit(dst, c, "MHSP GDN conv state")?;
+                }
+                if let (Some(dst), Some(s)) = (task.gdn_dst, &gdn.state) {
+                    write_recurrent_state_uninit(dst, s, quant, "MHSP GDN state")?;
+                }
+            }
+            Ok(())
+        })?;
+
+        let (ple_dst, rest) = tail_dst.split_at_mut(ple_bytes);
+        let (tok_dst, nextn_dst) = rest.split_at_mut(tok_bytes);
+        write_f32_slice_uninit(ple_dst, &self.ple_conv, "MHSP PLE conv state")?;
+        for (slot, &tok) in tok_dst.chunks_exact_mut(4).zip(self.tok_hist.iter()) {
+            copy_bytes_to_uninit(slot, &tok.to_le_bytes());
+        }
+        write_f32_slice_uninit(nextn_dst, &self.last_h_nextn, "MHSP last_h_nextn")?;
+        // SAFETY: Every byte of `spare[..total]` was initialized across the exact exhaustive
+        // partition (envelope + header + rows + KV + indexer + GDN + tail) and all tasks succeeded.
+        unsafe {
+            out.set_len(total);
+        }
         Ok(out)
     }
 

@@ -2693,6 +2693,337 @@ static void test_mkkv_generic_mla_scope9(void) {
     free(dk_f16);
 }
 
+static void test_parallel_direct_buffer_encode_determinism_and_rounding(void) {
+    /* 1. Exhaustive round-ties-even clamped i8 parity across half-integers & boundary ULPs. */
+    {
+        int k;
+        for (k = -128; k <= 128; ++k) {
+            float half = (float)k + 0.5f;
+            int got = mk_round_ties_even_clamped_i8(half, -127, 127);
+            int exp = ((k % 2) != 0) ? (k + 1) : k;
+            if (exp < -127) { exp = -127; }
+            if (exp >  127) { exp =  127; }
+            MK_ASSERT(got == exp);
+            /* Also check int4 [-8, 7] range */
+            {
+                int got4 = mk_round_ties_even_clamped_i8(half, -8, 7);
+                int exp4 = ((k % 2) != 0) ? (k + 1) : k;
+                if (exp4 < -8) { exp4 = -8; }
+                if (exp4 >  7) { exp4 =  7; }
+                MK_ASSERT(got4 == exp4);
+            }
+            /* Slightly above and below half-integer */
+            {
+                float above = half + 1e-4f;
+                float below = half - 1e-4f;
+                int exp_a = k + 1;
+                int exp_b = k;
+                if (exp_a < -127) { exp_a = -127; }
+                if (exp_a >  127) { exp_a =  127; }
+                if (exp_b < -127) { exp_b = -127; }
+                if (exp_b >  127) { exp_b =  127; }
+                MK_ASSERT(mk_round_ties_even_clamped_i8(above, -127, 127) == exp_a);
+                MK_ASSERT(mk_round_ties_even_clamped_i8(below, -127, 127) == exp_b);
+            }
+        }
+        MK_ASSERT(mk_round_ties_even_clamped_i8(-0.0f, -127, 127) == 0);
+        MK_ASSERT(mk_round_ties_even_clamped_i8( 0.0f, -127, 127) == 0);
+        MK_ASSERT(mk_round_ties_even_clamped_i8( 1e9f, -127, 127) == 127);
+        MK_ASSERT(mk_round_ties_even_clamped_i8(-1e9f, -127, 127) == -127);
+    }
+
+    /* 2. Multi-layer MHSP (12 layers, > 2 MiB wire -> triggers auto-parallel threshold):
+     *    Verify 1-thread, 2-thread, 4-thread, 8-thread, and auto (0) produce BIT-IDENTICAL
+     *    bytes and SHA-256 across v1 FP32, v2 Int8Group32, and v2 Bf16, plus fail-closed NaN! */
+    {
+        mk_mhsp_page_t page;
+        const uint32_t n_pos = 128u;
+        const size_t n_layers = 12u;
+        const size_t kv_bytes = (size_t)n_pos * 2u * (64u / 32u) * 34u;
+        const size_t ring_el = 64u * 16u;
+        const size_t n_pool = n_pos / 16u;
+        const size_t pooled_el = n_pool * 16u;
+        const size_t gdn_c = 2u * 4u * 32u + 8u * 32u;
+        const size_t conv_el = 3u * gdn_c;
+        const size_t state_el = 8u * 64u * 64u; /* 32,768 floats/layer -> 9 GDN layers = 1.18 MiB FP32 */
+        const mk_hybrid_recurrent_quant_t quants[3] = {
+            MK_RECURRENT_FP32, MK_RECURRENT_INT8_G32, MK_RECURRENT_BF16
+        };
+        const size_t thread_counts[5] = { 1u, 2u, 4u, 8u, 0u };
+        size_t i, j, qi, ti;
+        uint8_t *le_tok;
+
+        memset(&page, 0, sizeof(page));
+        page.header.hidden = 64u;
+        page.header.n_layers = (uint32_t)n_layers;
+        page.header.n_qsa = 3u;
+        page.header.n_gdn = 9u;
+        page.header.n_kv_heads = 2u;
+        page.header.head_dim = 64u;
+        page.header.idx_hd = 16u;
+        page.header.idx_kpool = 16u;
+        page.header.ple_index = 0u;
+        page.header.hc = 1u;
+        page.header.gdn_nk = 4u;
+        page.header.gdn_nv = 8u;
+        page.header.gdn_dk = 64u;
+        page.header.gdn_dv = 64u;
+        page.header.gdn_dconv = 4u;
+        page.header.ple_conv_k = 4u;
+        page.header.ple_ngram = 1u;
+        page.header.vocab = 32000u;
+        page.header.kv_type = MK_HYBRID_KV_Q8_0;
+        page.header.has_mtp = 0u;
+
+        memcpy(page.envelope.magic, "MHSP", 4u);
+        page.envelope.version = MK_HYBRID_VERSION_V2;
+        page.envelope.flags = MK_HYBRID_FLAG_RECURRENT_INT8_G32;
+        page.envelope.n_pos = n_pos;
+        page.envelope.tmax = 4096u;
+        memset(page.envelope.model_fingerprint, 0xA1, 32u);
+        memset(page.envelope.tokenizer_fingerprint, 0xB2, 32u);
+        memset(page.envelope.adapter_fingerprint, 0x00, 32u);
+
+        page.tok_hist_len = n_pos;
+        page.tok_hist = (int32_t *)malloc(n_pos * sizeof(int32_t));
+        le_tok = (uint8_t *)malloc(n_pos * 4u);
+        MK_ASSERT(page.tok_hist != NULL && le_tok != NULL);
+        for (i = 0u; i < n_pos; ++i) {
+            page.tok_hist[i] = (int32_t)((i * 97u + 3u) % page.header.vocab);
+            mk_write_i32_le(le_tok + i * 4u, page.tok_hist[i]);
+        }
+        mk_sha256(le_tok, n_pos * 4u, page.envelope.prefix_token_sha256);
+        free(le_tok);
+
+        page.ple_conv_len = 3u * 64u;
+        page.ple_conv = (float *)calloc(page.ple_conv_len, sizeof(float));
+        page.last_h_nextn_len = 64u;
+        page.last_h_nextn = (float *)calloc(page.last_h_nextn_len, sizeof(float));
+        page.n_layer_rows = n_layers;
+        page.layers = (mk_mhsp_layer_t *)calloc(n_layers, sizeof(mk_mhsp_layer_t));
+        MK_ASSERT(page.ple_conv != NULL && page.last_h_nextn != NULL && page.layers != NULL);
+
+        {
+            const size_t real_gdn_c = 2u * 4u * 64u + 8u * 64u;
+            const size_t real_conv_el = 3u * real_gdn_c;
+            (void)conv_el;
+            for (i = 0u; i < n_layers; ++i) {
+                mk_mhsp_layer_t *l = &page.layers[i];
+                l->row.layer_id = (uint16_t)i;
+                l->row.pool_stride = 16u;
+                l->row.n_pool = (uint32_t)n_pool;
+                if ((i % 4u) == 3u) {
+                    l->row.layer_type = MK_MHSP_LAYER_TYPE_QSA;
+                    l->row.presence = MK_MHSP_PRESENCE_KV | MK_MHSP_PRESENCE_INDEXER;
+                    l->kv_bytes_len = kv_bytes;
+                    l->k_bytes = (uint8_t *)malloc(kv_bytes);
+                    l->v_bytes = (uint8_t *)malloc(kv_bytes);
+                    MK_ASSERT(l->k_bytes != NULL && l->v_bytes != NULL);
+                    for (j = 0u; j < kv_bytes; j += 34u) {
+                        l->k_bytes[j] = 0x00u; l->k_bytes[j + 1u] = 0x3Cu;
+                        l->v_bytes[j] = 0x00u; l->v_bytes[j + 1u] = 0x3Cu;
+                        memset(l->k_bytes + j + 2u, (int)((i + j) % 90u), 32u);
+                        memset(l->v_bytes + j + 2u, (int)((i * 3u + j) % 90u), 32u);
+                    }
+                    l->indexer_ring_len = ring_el;
+                    l->indexer_ring = (float *)malloc(ring_el * sizeof(float));
+                    l->indexer_pooled_len = pooled_el;
+                    l->indexer_pooled_keys = (float *)malloc(pooled_el * sizeof(float));
+                    MK_ASSERT(l->indexer_ring != NULL && l->indexer_pooled_keys != NULL);
+                    for (j = 0u; j < ring_el; ++j) l->indexer_ring[j] = (float)((int)(j % 19u) - 9) * 0.25f;
+                    for (j = 0u; j < pooled_el; ++j) l->indexer_pooled_keys[j] = (float)((int)(j % 17u) - 8) * 0.25f;
+                } else {
+                    l->row.layer_type = MK_MHSP_LAYER_TYPE_GDN;
+                    l->row.presence = MK_MHSP_PRESENCE_CONV | MK_MHSP_PRESENCE_GDN;
+                    l->gdn_conv_len = real_conv_el;
+                    l->gdn_conv_state = (float *)malloc(real_conv_el * sizeof(float));
+                    l->gdn_state_len = state_el;
+                    l->gdn_state = (float *)malloc(state_el * sizeof(float));
+                    MK_ASSERT(l->gdn_conv_state != NULL && l->gdn_state != NULL);
+                    for (j = 0u; j < real_conv_el; ++j) l->gdn_conv_state[j] = (float)((int)((j + i) % 21u) - 10) * 0.1f;
+                    for (j = 0u; j < state_el; ++j) {
+                        /* Include exact zeros, subnormals, and tie-to-even half-integers */
+                        if ((j % 97u) == 0u) {
+                            l->gdn_state[j] = 0.0f;
+                        } else if ((j % 53u) == 0u) {
+                            l->gdn_state[j] = 1e-8f;
+                        } else {
+                            l->gdn_state[j] = (float)((int)((j * 7u + i * 13u) % 251u) - 125) * 0.01f;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (qi = 0u; qi < 3u; ++qi) {
+            uint8_t *ref_blob = NULL;
+            size_t ref_len = 0u;
+            uint8_t ref_sha[32];
+            mk_mhsp_page_t decoded;
+            MK_ASSERT_STATUS(mk_mhsp_encode_parallel(&page, quants[qi], 1u, &ref_blob, &ref_len), MK_OK);
+            mk_sha256(ref_blob, ref_len, ref_sha);
+            MK_ASSERT_STATUS(mk_mhsp_decode(ref_blob, ref_len, &decoded), MK_OK);
+            mk_mhsp_page_free(&decoded);
+
+            for (ti = 1u; ti < 5u; ++ti) {
+                uint8_t *par_blob = NULL;
+                size_t par_len = 0u;
+                uint8_t par_sha[32];
+                MK_ASSERT_STATUS(
+                    mk_mhsp_encode_parallel(&page, quants[qi], thread_counts[ti], &par_blob, &par_len),
+                    MK_OK);
+                mk_sha256(par_blob, par_len, par_sha);
+                MK_ASSERT(par_len == ref_len);
+                MK_ASSERT(memcmp(par_sha, ref_sha, 32u) == 0);
+                MK_ASSERT(memcmp(par_blob, ref_blob, ref_len) == 0);
+                mk_free(par_blob);
+            }
+            mk_free(ref_blob);
+        }
+
+        /* Fail-closed NaN injection in layer 8 must return MK_ERR_NON_FINITE cleanly on 1T & 4T. */
+        {
+            uint8_t *bad_b = NULL;
+            size_t bad_l = 0u;
+            float saved = page.layers[8].gdn_state[1234];
+            page.layers[8].gdn_state[1234] = (float)NAN;
+            MK_ASSERT_STATUS(mk_mhsp_encode_parallel(&page, MK_RECURRENT_INT8_G32, 1u, &bad_b, &bad_l), MK_ERR_NON_FINITE);
+            MK_ASSERT(bad_b == NULL && bad_l == 0u);
+            MK_ASSERT_STATUS(mk_mhsp_encode_parallel(&page, MK_RECURRENT_INT8_G32, 4u, &bad_b, &bad_l), MK_ERR_NON_FINITE);
+            MK_ASSERT(bad_b == NULL && bad_l == 0u);
+            page.layers[8].gdn_state[1234] = saved;
+        }
+
+        mk_mhsp_page_free(&page);
+    }
+
+    /* 3. Multi-layer CHSP (8 Mamba + 4 Attn layers): 1T vs 4T bit-exact SHA-256 parity. */
+    {
+        mk_chsp_page_t page;
+        static const uint8_t pc[] = "full_prefix_v1";
+        static const uint8_t lp[] = "MMMMMMMMAAAA";
+        const uint32_t n_pos = 64u;
+        const size_t conv_el = 3u * (64u + 2u * 1u * 32u);
+        const size_t ssm_el = 4u * 16u * 32u * 8u; /* 16,384 floats/layer */
+        const size_t attn_b = (size_t)n_pos * 2u * 64u * 2u;
+        uint8_t *b1 = NULL, *b4 = NULL;
+        size_t l1 = 0u, l4 = 0u;
+        uint8_t s1[32], s4[32];
+        size_t i, j;
+
+        memset(&page, 0, sizeof(page));
+        memcpy(page.envelope.magic, "CHSP", 4u);
+        page.envelope.version = MK_HYBRID_VERSION_V2;
+        page.envelope.flags = MK_HYBRID_FLAG_RECURRENT_INT8_G32;
+        page.envelope.n_pos = n_pos;
+        page.envelope.tmax = 4096u;
+        memset(page.envelope.model_fingerprint, 0x33, 32u);
+        memset(page.envelope.tokenizer_fingerprint, 0x44, 32u);
+        memset(page.envelope.prefix_token_sha256, 0x55, 32u);
+
+        page.header.hidden = 64u;
+        page.header.n_mamba = 8u;
+        page.header.n_attn = 4u;
+        page.header.n_heads = 4u;
+        page.header.n_kv_heads = 2u;
+        page.header.head_dim = 64u;
+        page.header.rope_dim = 0u;
+        page.header.ssm_conv_kernel = 4u;
+        page.header.ssm_inner_size = 64u;
+        page.header.ssm_n_groups = 1u;
+        page.header.ssm_state_size = 32u;
+        page.header.ssm_n_heads = 4u;
+        page.header.ssm_head_dim = 16u;
+        page.header.kv_type = MK_HYBRID_KV_F16;
+        page.header.last_hidden_valid = 1u;
+        page.header.position_contract_len = (uint16_t)(sizeof(pc) - 1u);
+        page.header.position_contract = (uint8_t *)malloc(page.header.position_contract_len);
+        memcpy(page.header.position_contract, pc, page.header.position_contract_len);
+        page.header.layer_pattern_len = (uint16_t)(sizeof(lp) - 1u);
+        page.header.layer_pattern = (uint8_t *)malloc(page.header.layer_pattern_len);
+        memcpy(page.header.layer_pattern, lp, page.header.layer_pattern_len);
+
+        page.n_mamba_layers = 8u;
+        page.mamba_layers = (mk_chsp_mamba_layer_t *)calloc(8u, sizeof(mk_chsp_mamba_layer_t));
+        page.n_attn_layers = 4u;
+        page.attn_layers = (mk_chsp_attn_layer_t *)calloc(4u, sizeof(mk_chsp_attn_layer_t));
+        page.last_hidden_len = 64u;
+        page.last_hidden = (float *)calloc(64u, sizeof(float));
+        MK_ASSERT(page.mamba_layers != NULL && page.attn_layers != NULL && page.last_hidden != NULL);
+
+        {
+            const size_t real_ssm_el = 4u * 16u * 32u;
+            (void)ssm_el;
+            for (i = 0u; i < 8u; ++i) {
+                page.mamba_layers[i].conv_len = conv_el;
+                page.mamba_layers[i].conv_state = (float *)malloc(conv_el * sizeof(float));
+                page.mamba_layers[i].ssm_len = real_ssm_el;
+                page.mamba_layers[i].ssm_state = (float *)malloc(real_ssm_el * sizeof(float));
+                for (j = 0u; j < conv_el; ++j) page.mamba_layers[i].conv_state[j] = (float)((int)((j + i) % 15u) - 7) * 0.1f;
+                for (j = 0u; j < real_ssm_el; ++j) page.mamba_layers[i].ssm_state[j] = (float)((int)((j * 5u + i) % 211u) - 105) * 0.02f;
+            }
+        }
+        for (i = 0u; i < 4u; ++i) {
+            page.attn_layers[i].kv_bytes_len = attn_b;
+            page.attn_layers[i].k_bytes = (uint8_t *)calloc(attn_b, 1u);
+            page.attn_layers[i].v_bytes = (uint8_t *)calloc(attn_b, 1u);
+        }
+
+        MK_ASSERT_STATUS(mk_chsp_encode_parallel(&page, MK_RECURRENT_INT8_G32, 1u, &b1, &l1), MK_OK);
+        MK_ASSERT_STATUS(mk_chsp_encode_parallel(&page, MK_RECURRENT_INT8_G32, 4u, &b4, &l4), MK_OK);
+        mk_sha256(b1, l1, s1);
+        mk_sha256(b4, l4, s4);
+        MK_ASSERT(l1 == l4 && memcmp(s1, s4, 32u) == 0 && memcmp(b1, b4, l1) == 0);
+        mk_free(b1);
+        mk_free(b4);
+        mk_chsp_page_free(&page);
+    }
+
+    /* 4. Multi-layer MKKV v2 (8 layers): 1T vs 4T bit-exact SHA-256 parity. */
+    {
+        const uint32_t n_tokens = 32u;
+        const uint16_t n_kv_heads = 2u;
+        const uint16_t head_dim = 256u;
+        const size_t n_el = (size_t)n_tokens * (size_t)n_kv_heads * (size_t)head_dim;
+        float *kbuf = (float *)malloc(n_el * sizeof(float));
+        float *vbuf = (float *)malloc(n_el * sizeof(float));
+        mk_mkkv_layer_input_t inputs[8];
+        uint8_t *b1 = NULL, *b4 = NULL;
+        size_t l1 = 0u, l4 = 0u;
+        uint8_t s1[32], s4[32];
+        size_t i;
+
+        MK_ASSERT(kbuf != NULL && vbuf != NULL);
+        for (i = 0u; i < n_el; ++i) {
+            kbuf[i] = (float)((int)(i % 101u) - 50) * 0.03f;
+            vbuf[i] = (float)((int)((i * 3u) % 97u) - 48) * 0.04f;
+        }
+        for (i = 0u; i < 8u; ++i) {
+            inputs[i].layer_id = (uint16_t)(i * 4u + 3u);
+            inputs[i].head_dim = head_dim;
+            inputs[i].is_global = 1u;
+            inputs[i].quant = (i == 7u) ? MK_MKKV_QUANT_INT8_G32 : MK_MKKV_QUANT_INT4_G32;
+            inputs[i].k_f32 = kbuf;
+            inputs[i].v_f32 = vbuf;
+        }
+        MK_ASSERT_STATUS(
+            mk_mkkv_encode_v2_parallel(MK_SCOPE_GENERIC_GLOBAL, n_tokens, n_kv_heads,
+                                       inputs, 8u, 0, 1u, &b1, &l1),
+            MK_OK);
+        MK_ASSERT_STATUS(
+            mk_mkkv_encode_v2_parallel(MK_SCOPE_GENERIC_GLOBAL, n_tokens, n_kv_heads,
+                                       inputs, 8u, 0, 4u, &b4, &l4),
+            MK_OK);
+        mk_sha256(b1, l1, s1);
+        mk_sha256(b4, l4, s4);
+        MK_ASSERT(l1 == l4 && memcmp(s1, s4, 32u) == 0 && memcmp(b1, b4, l1) == 0);
+        mk_free(b1);
+        mk_free(b4);
+        free(kbuf);
+        free(vbuf);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *env_dir = getenv("MONGRELKV_CONFORMANCE_DIR");
     int i;
@@ -2719,6 +3050,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_hw_hash_slicing_crc32_and_direct_bf16_f16_dequant);
     RUN_TEST(test_mkkv_generic_global_scope8);
     RUN_TEST(test_mkkv_generic_mla_scope9);
+    RUN_TEST(test_parallel_direct_buffer_encode_determinism_and_rounding);
 
     printf("C11 tests: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;

@@ -679,11 +679,23 @@ MK_API mk_status_t mk_mkkv_encode_v1(
     uint32_t n_tokens, uint16_t n_kv_heads,
     const mk_mkkv_layer_input_t *layers, size_t n_layers,
     int strict_bolt_geometry, uint8_t **out_bytes, size_t *out_len);
+MK_API mk_status_t mk_mkkv_encode_v1_parallel(
+    mk_mkkv_scope_t scope, mk_mkkv_quant_t quant,
+    uint32_t n_tokens, uint16_t n_kv_heads,
+    const mk_mkkv_layer_input_t *layers, size_t n_layers,
+    int strict_bolt_geometry, size_t n_threads,
+    uint8_t **out_bytes, size_t *out_len);
 MK_API mk_status_t mk_mkkv_encode_v2(
     mk_mkkv_scope_t scope,
     uint32_t n_tokens, uint16_t n_kv_heads,
     const mk_mkkv_layer_input_t *layers, size_t n_layers,
     int strict_bolt_geometry, uint8_t **out_bytes, size_t *out_len);
+MK_API mk_status_t mk_mkkv_encode_v2_parallel(
+    mk_mkkv_scope_t scope,
+    uint32_t n_tokens, uint16_t n_kv_heads,
+    const mk_mkkv_layer_input_t *layers, size_t n_layers,
+    int strict_bolt_geometry, size_t n_threads,
+    uint8_t **out_bytes, size_t *out_len);
 
 /* Shared hybrid envelope, recurrent-state, and attention KV helpers */
 MK_API mk_status_t mk_hybrid_envelope_decode(
@@ -724,6 +736,9 @@ MK_API mk_status_t mk_mhsp_decode(
 MK_API mk_status_t mk_mhsp_encode(
     const mk_mhsp_page_t *page, mk_hybrid_recurrent_quant_t quant,
     uint8_t **out_bytes, size_t *out_len);
+MK_API mk_status_t mk_mhsp_encode_parallel(
+    const mk_mhsp_page_t *page, mk_hybrid_recurrent_quant_t quant,
+    size_t n_threads, uint8_t **out_bytes, size_t *out_len);
 MK_API void        mk_mhsp_page_free(mk_mhsp_page_t *page);
 
 /* CHSP v1 / v2 (Cascade 3) codec */
@@ -732,6 +747,9 @@ MK_API mk_status_t mk_chsp_decode(
 MK_API mk_status_t mk_chsp_encode(
     const mk_chsp_page_t *page, mk_hybrid_recurrent_quant_t quant,
     uint8_t **out_bytes, size_t *out_len);
+MK_API mk_status_t mk_chsp_encode_parallel(
+    const mk_chsp_page_t *page, mk_hybrid_recurrent_quant_t quant,
+    size_t n_threads, uint8_t **out_bytes, size_t *out_len);
 MK_API void        mk_chsp_page_free(mk_chsp_page_t *page);
 
 /* FP64-accumulated RoPE position rebasing */
@@ -786,6 +804,26 @@ MK_API void mk_confined_bundle_free(mk_confined_bundle_t *bundle);
 #define MK_HAS_CONFINED_POSIX_LOADER 1
 #else
 #define MK_HAS_CONFINED_POSIX_LOADER 0
+#endif
+
+#if (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+     __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || \
+    defined(__LITTLE_ENDIAN__) || defined(__x86_64__) || defined(_M_X64) || \
+    defined(__i386__) || defined(_M_IX86)
+#define MK_HOST_IS_LITTLE_ENDIAN 1
+#else
+#define MK_HOST_IS_LITTLE_ENDIAN 0
+#endif
+
+#if !defined(MONGRELKV_DISABLE_THREADS) && !defined(_WIN32) && \
+    (defined(__APPLE__) || defined(__ANDROID__) || defined(_REENTRANT) || \
+     (defined(__linux__) && \
+      (!defined(__GLIBC__) || __GLIBC__ > 2 || \
+       (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))))
+#define MK_HAS_PTHREADS 1
+#include <pthread.h>
+#else
+#define MK_HAS_PTHREADS 0
 #endif
 
 #if !defined(MONGRELKV_DISABLE_HW_SHA256) && \
@@ -919,11 +957,13 @@ static void mk_write_i32_le(uint8_t *p, int32_t v) {
     mk_write_u32_le(p, u);
 }
 
+#if !MK_HOST_IS_LITTLE_ENDIAN
 static void mk_write_f32_le(uint8_t *p, float v) {
     uint32_t u = 0u;
     memcpy(&u, &v, sizeof(u));
     mk_write_u32_le(p, u);
 }
+#endif
 
 static void mk_secure_zero(void *ptr, size_t len) {
     volatile uint8_t *p = (volatile uint8_t *)ptr;
@@ -939,91 +979,198 @@ typedef struct mk_buf {
     size_t   cap;
 } mk_buf_t;
 
-static mk_status_t mk_buf_reserve(mk_buf_t *b, size_t add) {
-    size_t need = 0u;
-    size_t new_cap;
-    uint8_t *p;
-    if (!mk_add_size(b->len, add, &need)) {
-        return MK_ERR_OVERFLOW;
-    }
-    if (need > MK_MAX_PAGE_BYTES) {
-        return MK_ERR_SIZE_LIMIT;
-    }
-    if (need <= b->cap) {
-        return MK_OK;
-    }
-    new_cap = (b->cap == 0u) ? 256u : b->cap;
-    while (new_cap < need) {
-        if (new_cap > MK_MAX_PAGE_BYTES / 2u) {
-            new_cap = need;
-            break;
-        }
-        new_cap *= 2u;
-    }
-    p = (uint8_t *)realloc(b->data, new_cap);
-    if (p == NULL) {
-        return MK_ERR_ALLOC;
-    }
-    b->data = p;
-    b->cap = new_cap;
-    return MK_OK;
+static inline int mk_f32_is_finite_fast(float v) {
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    return (u & 0x7F800000u) != 0x7F800000u;
 }
 
-static mk_status_t mk_buf_push_bytes(mk_buf_t *b, const void *src, size_t n) {
-    mk_status_t st;
-    if (n == 0u) {
-        return MK_OK;
-    }
-    st = mk_buf_reserve(b, n);
-    if (st != MK_OK) {
-        return st;
-    }
-    memcpy(b->data + b->len, src, n);
-    b->len += n;
-    return MK_OK;
-}
-
-static mk_status_t mk_buf_push_u8(mk_buf_t *b, uint8_t v) {
-    return mk_buf_push_bytes(b, &v, 1u);
-}
-
-static mk_status_t mk_buf_push_u16(mk_buf_t *b, uint16_t v) {
-    uint8_t tmp[2];
-    mk_write_u16_le(tmp, v);
-    return mk_buf_push_bytes(b, tmp, 2u);
-}
-
-static mk_status_t mk_buf_push_u32(mk_buf_t *b, uint32_t v) {
-    uint8_t tmp[4];
-    mk_write_u32_le(tmp, v);
-    return mk_buf_push_bytes(b, tmp, 4u);
-}
-
-static mk_status_t mk_buf_push_f32_slice(mk_buf_t *b, const float *vals, size_t n) {
-    mk_status_t st;
-    size_t nbytes = 0u;
+static mk_status_t mk_write_f32_slice_direct(uint8_t *dst, const float *vals, size_t n) {
     size_t i;
     if (n == 0u) {
         return MK_OK;
     }
-    if (vals == NULL) {
+    if (dst == NULL || vals == NULL) {
         return MK_ERR_INVALID_ARG;
     }
-    if (n > MK_MAX_PAGE_BYTES / 4u) {
-        return MK_ERR_SIZE_LIMIT;
-    }
-    nbytes = n * 4u;
-    st = mk_buf_reserve(b, nbytes);
-    if (st != MK_OK) {
-        return st;
-    }
+#if MK_HOST_IS_LITTLE_ENDIAN
     for (i = 0u; i < n; ++i) {
-        if (!isfinite(vals[i])) {
+        uint32_t u = 0u;
+        memcpy(&u, &vals[i], sizeof(u));
+        if ((u & 0x7F800000u) == 0x7F800000u) {
             return MK_ERR_NON_FINITE;
         }
-        mk_write_f32_le(b->data + b->len + i * 4u, vals[i]);
     }
-    b->len += nbytes;
+    memcpy(dst, vals, n * 4u);
+#else
+    for (i = 0u; i < n; ++i) {
+        if (!mk_f32_is_finite_fast(vals[i])) {
+            return MK_ERR_NON_FINITE;
+        }
+        mk_write_f32_le(dst + i * 4u, vals[i]);
+    }
+#endif
+    return MK_OK;
+}
+
+/* ----------------------------------------------------------------------------
+ * Deterministic Multi-Layer Parallel Task Dispatcher (disjoint output slices)
+ * -------------------------------------------------------------------------- */
+
+typedef mk_status_t (*mk_task_fn_t)(size_t task_idx, void *ctx);
+
+#define MK_PAR_MIN_TASKS      ((size_t)4u)
+#define MK_PAR_MIN_WORK_BYTES ((size_t)(256u * 1024u))
+#define MK_PAR_MAX_AUTO_WORKERS ((size_t)16u)
+#define MK_PAR_MAX_WORKERS    ((size_t)32u)
+
+#if MK_HAS_PTHREADS
+typedef struct mk_par_state {
+    size_t       n_tasks;
+    size_t       next_idx;
+    mk_task_fn_t fn;
+    void        *ctx;
+    mk_status_t *statuses;
+#if !defined(__GNUC__) && !defined(__clang__)
+    pthread_mutex_t mu;
+#endif
+} mk_par_state_t;
+
+static size_t mk_par_claim_next(mk_par_state_t *s) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_fetch_add(&s->next_idx, (size_t)1u, __ATOMIC_ACQ_REL);
+#else
+    size_t idx;
+    pthread_mutex_lock(&s->mu);
+    idx = s->next_idx;
+    s->next_idx += 1u;
+    pthread_mutex_unlock(&s->mu);
+    return idx;
+#endif
+}
+
+static void *mk_par_worker_entry(void *arg) {
+    mk_par_state_t *s = (mk_par_state_t *)arg;
+    for (;;) {
+        size_t idx = mk_par_claim_next(s);
+        if (idx >= s->n_tasks) {
+            break;
+        }
+        s->statuses[idx] = s->fn(idx, s->ctx);
+    }
+    return NULL;
+}
+
+static size_t mk_default_worker_count(size_t n_tasks) {
+    size_t workers = 4u;
+#ifdef _SC_NPROCESSORS_ONLN
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    workers = (ncpu > 1L) ? (size_t)ncpu : 1u;
+#endif
+    if (workers > MK_PAR_MAX_AUTO_WORKERS) {
+        workers = MK_PAR_MAX_AUTO_WORKERS;
+    }
+    if (workers > n_tasks) {
+        workers = n_tasks;
+    }
+    return workers;
+}
+#endif
+
+static mk_status_t mk_run_tasks_parallel(
+    size_t n_tasks, size_t requested_threads, size_t work_bytes,
+    mk_task_fn_t fn, void *ctx) {
+    size_t i;
+    if (n_tasks == 0u) {
+        return MK_OK;
+    }
+#if MK_HAS_PTHREADS
+    {
+        size_t workers = 1u;
+        if (requested_threads == 0u) {
+            if (n_tasks >= MK_PAR_MIN_TASKS && work_bytes >= MK_PAR_MIN_WORK_BYTES) {
+                workers = mk_default_worker_count(n_tasks);
+            }
+        } else if (requested_threads > 1u && n_tasks > 1u) {
+            workers = requested_threads;
+            if (workers > MK_PAR_MAX_WORKERS) {
+                workers = MK_PAR_MAX_WORKERS;
+            }
+            if (workers > n_tasks) {
+                workers = n_tasks;
+            }
+        }
+
+        if (workers > 1u) {
+            mk_status_t stack_statuses[64];
+            mk_status_t *statuses = stack_statuses;
+            pthread_t threads[MK_PAR_MAX_WORKERS - 1u];
+            size_t spawned = 0u;
+            mk_par_state_t state;
+            mk_status_t first_err = MK_OK;
+
+            if (n_tasks > 64u) {
+                statuses = (mk_status_t *)malloc(n_tasks * sizeof(mk_status_t));
+                if (statuses == NULL) {
+                    return MK_ERR_ALLOC;
+                }
+            }
+            for (i = 0u; i < n_tasks; ++i) {
+                statuses[i] = MK_OK;
+            }
+            state.n_tasks = n_tasks;
+            state.next_idx = 0u;
+            state.fn = fn;
+            state.ctx = ctx;
+            state.statuses = statuses;
+#if !defined(__GNUC__) && !defined(__clang__)
+            if (pthread_mutex_init(&state.mu, NULL) != 0) {
+                if (statuses != stack_statuses) {
+                    free(statuses);
+                }
+                goto seq_fallback;
+            }
+#endif
+            for (i = 0u; i + 1u < workers; ++i) {
+                if (pthread_create(&threads[spawned], NULL, mk_par_worker_entry, &state) == 0) {
+                    spawned += 1u;
+                } else {
+                    break;
+                }
+            }
+            /* Calling thread participates as worker 0 (also handles partial spawn safely). */
+            (void)mk_par_worker_entry(&state);
+            for (i = 0u; i < spawned; ++i) {
+                (void)pthread_join(threads[i], NULL);
+            }
+#if !defined(__GNUC__) && !defined(__clang__)
+            pthread_mutex_destroy(&state.mu);
+#endif
+            for (i = 0u; i < n_tasks; ++i) {
+                if (statuses[i] != MK_OK) {
+                    first_err = statuses[i];
+                    break;
+                }
+            }
+            if (statuses != stack_statuses) {
+                free(statuses);
+            }
+            return first_err;
+        }
+    }
+#if !defined(__GNUC__) && !defined(__clang__)
+seq_fallback:
+#endif
+#else
+    (void)requested_threads;
+    (void)work_bytes;
+#endif
+    for (i = 0u; i < n_tasks; ++i) {
+        mk_status_t st = fn(i, ctx);
+        if (st != MK_OK) {
+            return st;
+        }
+    }
     return MK_OK;
 }
 
@@ -1490,6 +1637,7 @@ static int mk_cpu_has_shani(void) {
         unsigned int e1a = 0u, e1b = 0u, e1c = 0u, e1d = 0u;
         unsigned int e7a = 0u, e7b = 0u, e7c = 0u, e7d = 0u;
         if (__get_cpuid(1u, &e1a, &e1b, &e1c, &e1d) != 0 &&
+            (e1c & (1u << 9)) != 0u &&  /* SSSE3 */
             (e1c & (1u << 19)) != 0u && /* SSE4.1 */
             __get_cpuid_count(7u, 0u, &e7a, &e7b, &e7c, &e7d) != 0 &&
             (e7b & (1u << 29)) != 0u) { /* SHA-NI */
@@ -4383,24 +4531,32 @@ MK_API mk_status_t mk_verify_page_security(
  * IEEE-754 FP16 / BF16 <-> FP32 & Round-Ties-Even
  * -------------------------------------------------------------------------- */
 
-static float mk_round_ties_even_f32(float x) {
-    float f, diff, half_f;
-    if (fabsf(x) >= 8388608.0f) {
-        return x;
+/* Exact IEEE-754 round-to-nearest-even clamped to [lo, hi] (lo >= -127/-8, hi <= 127).
+ * Independent of fesetround() and avoids libm floorf() calls in hot quantization loops. */
+static inline int mk_round_ties_even_clamped_i8(float x, int lo, int hi) {
+    int t;
+    float frac;
+    if (x <= (float)lo) {
+        return lo;
     }
-    f = floorf(x);
-    diff = x - f;
-    if (diff > 0.5f) {
-        return f + 1.0f;
+    if (x >= (float)hi) {
+        return hi;
     }
-    if (diff < 0.5f) {
-        return f;
+    t = (int)x;
+    frac = x - (float)t;
+    if (frac > 0.5f) {
+        return t + 1;
     }
-    half_f = f * 0.5f;
-    if (floorf(half_f) == half_f) {
-        return f;
+    if (frac < -0.5f) {
+        return t - 1;
     }
-    return f + 1.0f;
+    if (frac == 0.5f) {
+        return ((t % 2) != 0) ? (t + 1) : t;
+    }
+    if (frac == -0.5f) {
+        return ((t % 2) != 0) ? (t - 1) : t;
+    }
+    return t;
 }
 
 MK_API float mk_bf16_to_f32(uint16_t bits) {
@@ -5501,6 +5657,96 @@ MK_API mk_status_t mk_mkkv_dequantize_layer_to_f16(
                                             lv->quant, (size_t)n_el, out_v_f16);
 }
 
+static mk_status_t mk_mkkv_quantize_tensor_direct(
+    const float *values, size_t n_elements, mk_mkkv_quant_t quant,
+    uint8_t *dst_data, uint8_t *dst_scales) {
+    if (quant == MK_MKKV_QUANT_BF16) {
+        size_t i;
+        for (i = 0u; i < n_elements; ++i) {
+            uint32_t u = 0u;
+            uint32_t rounding_bias;
+            uint16_t bits;
+            memcpy(&u, &values[i], sizeof(u));
+            if ((u & 0x7F800000u) == 0x7F800000u) {
+                return MK_ERR_NON_FINITE;
+            }
+            rounding_bias = 0x7FFFu + ((u >> 16u) & 1u);
+            bits = (uint16_t)((u + rounding_bias) >> 16u);
+            if ((bits & 0x7F80u) == 0x7F80u) {
+                return MK_ERR_NON_FINITE;
+            }
+            mk_write_u16_le(dst_data + i * 2u, bits);
+        }
+        return MK_OK;
+    }
+
+    if (quant != MK_MKKV_QUANT_INT8_G32 && quant != MK_MKKV_QUANT_INT4_G32) {
+        return MK_ERR_BAD_QUANT;
+    }
+    if ((n_elements % 32u) != 0u) {
+        return MK_ERR_BAD_HEADER;
+    }
+    {
+        size_t n_groups = n_elements / 32u;
+        float qmax = (quant == MK_MKKV_QUANT_INT8_G32) ? 127.0f : 7.0f;
+        size_t g;
+
+        for (g = 0u; g < n_groups; ++g) {
+            const float *grp = values + g * 32u;
+            float amax = 0.0f;
+            float raw_scale, s_eff_raw = 0.0f, s_eff;
+            uint16_t s_bits = 0u;
+            mk_status_t st;
+            size_t j;
+
+            for (j = 0u; j < 32u; ++j) {
+                float ax;
+                if (!mk_f32_is_finite_fast(grp[j])) {
+                    return MK_ERR_NON_FINITE;
+                }
+                ax = fabsf(grp[j]);
+                if (ax > amax) {
+                    amax = ax;
+                }
+            }
+            raw_scale = (amax > 0.0f) ? (amax / qmax) : 1.0f;
+            st = mk_f32_to_f16_finite(raw_scale, &s_bits);
+            if (st != MK_OK) {
+                return st;
+            }
+            st = mk_f16_to_f32_finite(s_bits, &s_eff_raw);
+            if (st != MK_OK) {
+                return st;
+            }
+            if (amax > 0.0f && s_eff_raw == 0.0f) {
+                /* Clamp underflowing scale to smallest positive FP16 subnormal (2^-24)
+                 * so valid encoding never emits (s_bits == 0, q != 0). */
+                s_bits = 0x0001u;
+                s_eff_raw = mk_f16_to_f32(s_bits);
+            }
+            mk_write_u16_le(dst_scales + g * 2u, s_bits);
+            s_eff = (s_eff_raw > 0.0f) ? s_eff_raw : 1.0f;
+
+            if (quant == MK_MKKV_QUANT_INT8_G32) {
+                uint8_t *gdst = dst_data + g * 32u;
+                for (j = 0u; j < 32u; ++j) {
+                    int qi = mk_round_ties_even_clamped_i8(grp[j] / s_eff, -127, 127);
+                    gdst[j] = mk_i8_to_u8(qi);
+                }
+            } else {
+                uint8_t *gdst = dst_data + g * 16u;
+                for (j = 0u; j < 16u; ++j) {
+                    int q0 = mk_round_ties_even_clamped_i8(grp[j * 2u] / s_eff, -8, 7);
+                    int q1 = mk_round_ties_even_clamped_i8(grp[j * 2u + 1u] / s_eff, -8, 7);
+                    gdst[j] = (uint8_t)((((unsigned int)q0) & 0x0Fu) |
+                                        ((((unsigned int)q1) & 0x0Fu) << 4u));
+                }
+            }
+        }
+        return MK_OK;
+    }
+}
+
 MK_API mk_status_t mk_mkkv_quantize_tensor(
     const float *values, size_t n_elements, mk_mkkv_quant_t quant,
     uint8_t **out_data, size_t *out_data_len,
@@ -5517,7 +5763,7 @@ MK_API mk_status_t mk_mkkv_quantize_tensor(
     if (quant == MK_MKKV_QUANT_BF16) {
         size_t dlen;
         uint8_t *buf;
-        size_t i;
+        mk_status_t st;
         if (n_elements > MK_MAX_PAGE_BYTES / 2u) {
             return MK_ERR_SIZE_LIMIT;
         }
@@ -5526,14 +5772,10 @@ MK_API mk_status_t mk_mkkv_quantize_tensor(
         if (buf == NULL) {
             return MK_ERR_ALLOC;
         }
-        for (i = 0u; i < n_elements; ++i) {
-            uint16_t bits = 0u;
-            mk_status_t st = mk_f32_to_bf16_finite(values[i], &bits);
-            if (st != MK_OK) {
-                free(buf);
-                return st;
-            }
-            mk_write_u16_le(buf + i * 2u, bits);
+        st = mk_mkkv_quantize_tensor_direct(values, n_elements, quant, buf, NULL);
+        if (st != MK_OK) {
+            free(buf);
+            return st;
         }
         *out_data = buf;
         *out_data_len = dlen;
@@ -5552,8 +5794,7 @@ MK_API mk_status_t mk_mkkv_quantize_tensor(
         size_t slen = n_groups * 2u;
         uint8_t *dbuf;
         uint8_t *sbuf;
-        float qmax = (quant == MK_MKKV_QUANT_INT8_G32) ? 127.0f : 7.0f;
-        size_t g;
+        mk_status_t st;
 
         if (dlen > MK_MAX_PAGE_BYTES || slen > MK_MAX_PAGE_BYTES) {
             return MK_ERR_SIZE_LIMIT;
@@ -5565,72 +5806,11 @@ MK_API mk_status_t mk_mkkv_quantize_tensor(
             free(sbuf);
             return MK_ERR_ALLOC;
         }
-        for (g = 0u; g < n_groups; ++g) {
-            const float *grp = values + g * 32u;
-            float amax = 0.0f;
-            float raw_scale, s_eff_raw, s_eff;
-            uint16_t s_bits = 0u;
-            mk_status_t st;
-            size_t j;
-
-            for (j = 0u; j < 32u; ++j) {
-                float ax;
-                if (!isfinite(grp[j])) {
-                    free(dbuf);
-                    free(sbuf);
-                    return MK_ERR_NON_FINITE;
-                }
-                ax = fabsf(grp[j]);
-                if (ax > amax) {
-                    amax = ax;
-                }
-            }
-            raw_scale = (amax > 0.0f) ? (amax / qmax) : 1.0f;
-            st = mk_f32_to_f16_finite(raw_scale, &s_bits);
-            if (st != MK_OK) {
-                free(dbuf);
-                free(sbuf);
-                return st;
-            }
-            st = mk_f16_to_f32_finite(s_bits, &s_eff_raw);
-            if (st != MK_OK) {
-                free(dbuf);
-                free(sbuf);
-                return st;
-            }
-            if (amax > 0.0f && s_eff_raw == 0.0f) {
-                /* Clamp underflowing scale to smallest positive FP16 subnormal (2^-24)
-                 * so valid encoding never emits (s_bits == 0, q != 0). */
-                s_bits = 0x0001u;
-                s_eff_raw = mk_f16_to_f32(s_bits);
-            }
-            mk_write_u16_le(sbuf + g * 2u, s_bits);
-            s_eff = (s_eff_raw > 0.0f) ? s_eff_raw : 1.0f;
-
-            if (quant == MK_MKKV_QUANT_INT8_G32) {
-                for (j = 0u; j < 32u; ++j) {
-                    float r = mk_round_ties_even_f32(grp[j] / s_eff);
-                    int qi;
-                    if (r < -127.0f) { r = -127.0f; }
-                    if (r >  127.0f) { r =  127.0f; }
-                    qi = (int)r;
-                    dbuf[g * 32u + j] = mk_i8_to_u8(qi);
-                }
-            } else {
-                for (j = 0u; j < 16u; ++j) {
-                    float r0 = mk_round_ties_even_f32(grp[j * 2u] / s_eff);
-                    float r1 = mk_round_ties_even_f32(grp[j * 2u + 1u] / s_eff);
-                    int q0, q1;
-                    if (r0 < -8.0f) { r0 = -8.0f; }
-                    if (r0 >  7.0f) { r0 =  7.0f; }
-                    if (r1 < -8.0f) { r1 = -8.0f; }
-                    if (r1 >  7.0f) { r1 =  7.0f; }
-                    q0 = (int)r0;
-                    q1 = (int)r1;
-                    dbuf[g * 16u + j] = (uint8_t)((((unsigned int)q0) & 0x0Fu) |
-                                                  ((((unsigned int)q1) & 0x0Fu) << 4u));
-                }
-            }
+        st = mk_mkkv_quantize_tensor_direct(values, n_elements, quant, dbuf, sbuf);
+        if (st != MK_OK) {
+            free(dbuf);
+            free(sbuf);
+            return st;
         }
         *out_data = dbuf;
         *out_data_len = dlen;
@@ -5640,17 +5820,82 @@ MK_API mk_status_t mk_mkkv_quantize_tensor(
     }
 }
 
+typedef struct mk_mkkv_encode_ctx {
+    uint8_t                     *buf;
+    uint16_t                     version;
+    mk_mkkv_quant_t              page_quant;
+    int                          is_mla;
+    const mk_mkkv_layer_input_t *layers;
+    const size_t                *layer_off;
+    const size_t                *layer_n_el;
+    const size_t                *layer_dlen;
+    const size_t                *layer_slen;
+} mk_mkkv_encode_ctx_t;
+
+static mk_status_t mk_mkkv_encode_layer_task(size_t idx, void *arg) {
+    const mk_mkkv_encode_ctx_t *c = (const mk_mkkv_encode_ctx_t *)arg;
+    const mk_mkkv_layer_input_t *li = &c->layers[idx];
+    mk_mkkv_quant_t lq = (c->version == MK_MKKV_VERSION_V1) ? c->page_quant : li->quant;
+    size_t n_el = c->layer_n_el[idx];
+    size_t kd_len = c->layer_dlen[idx];
+    size_t vd_len = c->is_mla ? 0u : kd_len;
+    size_t ks_len = c->layer_slen[idx];
+    size_t vs_len = c->is_mla ? 0u : ks_len;
+    uint8_t *p = c->buf + c->layer_off[idx];
+    uint8_t *kd_dst;
+    uint8_t *vd_dst;
+    uint8_t *ks_dst;
+    uint8_t *vs_dst;
+    mk_status_t st;
+
+    mk_write_u16_le(p, li->layer_id); p += 2u;
+    mk_write_u16_le(p, li->head_dim); p += 2u;
+    if (c->version == MK_MKKV_VERSION_V1) {
+        p[0] = li->is_global ? 1u : 0u;
+        p[1] = 0u;
+        p += 2u;
+    } else {
+        p[0] = mk_mkkv_quant_to_v2_u8(lq);
+        p[1] = (uint8_t)mk_mkkv_quant_group_size(lq);
+        p[2] = 0u;
+        p[3] = 0u;
+        p += 4u;
+    }
+    mk_write_u32_le(p, (uint32_t)kd_len); p += 4u;
+    mk_write_u32_le(p, (uint32_t)vd_len); p += 4u;
+    mk_write_u32_le(p, (uint32_t)ks_len); p += 4u;
+    mk_write_u32_le(p, (uint32_t)vs_len); p += 4u;
+
+    kd_dst = p;
+    vd_dst = kd_dst + kd_len;
+    ks_dst = vd_dst + vd_len;
+    vs_dst = ks_dst + ks_len;
+
+    st = mk_mkkv_quantize_tensor_direct(li->k_f32, n_el, lq, kd_dst, ks_len > 0u ? ks_dst : NULL);
+    if (st == MK_OK && !c->is_mla) {
+        st = mk_mkkv_quantize_tensor_direct(li->v_f32, n_el, lq, vd_dst, vs_len > 0u ? vs_dst : NULL);
+    }
+    return st;
+}
+
 static mk_status_t mk_mkkv_encode_impl(
     uint16_t version, mk_mkkv_scope_t scope, mk_mkkv_quant_t page_quant,
     uint32_t n_tokens, uint16_t n_kv_heads,
     const mk_mkkv_layer_input_t *layers, size_t n_layers,
-    int strict_bolt_geometry, uint8_t **out_bytes, size_t *out_len) {
+    int strict_bolt_geometry, size_t n_threads,
+    uint8_t **out_bytes, size_t *out_len) {
     const uint16_t *exp_layers = NULL;
     size_t exp_count = 0u;
     int is_mla = 0;
     int is_generic_global = 0;
-    mk_buf_t out;
+    uint8_t *buf = NULL;
     uint64_t expanded_fp32_bytes = 0u;
+    uint64_t total_wire_bytes = (uint64_t)MK_MKKV_HEADER_BYTES;
+    size_t layer_off[MK_MKKV_MAX_GENERIC_LAYERS];
+    size_t layer_n_el[MK_MKKV_MAX_GENERIC_LAYERS];
+    size_t layer_dlen[MK_MKKV_MAX_GENERIC_LAYERS];
+    size_t layer_slen[MK_MKKV_MAX_GENERIC_LAYERS];
+    mk_mkkv_encode_ctx_t ctx;
     size_t i;
     mk_status_t st;
 
@@ -5676,7 +5921,8 @@ static mk_status_t mk_mkkv_encode_impl(
         if (st != MK_OK) {
             return st;
         }
-        if (n_tokens == 0u || n_kv_heads == 0u || n_layers != exp_count) {
+        if (n_tokens == 0u || n_kv_heads == 0u || n_layers != exp_count ||
+            n_layers > MK_MKKV_MAX_GENERIC_LAYERS) {
             return MK_ERR_BAD_HEADER;
         }
         if (strict_bolt_geometry && n_kv_heads != MK_BOLT_N_KV_HEADS) {
@@ -5684,9 +5930,9 @@ static mk_status_t mk_mkkv_encode_impl(
         }
     }
 
-    /* Pass 1: validate ALL layers and aggregate expanded FP32 + wire budgets BEFORE allocating/quantizing. */
+    /* Pass 1: validate ALL layers, compute exact disjoint offsets, and enforce
+     * aggregate expanded FP32 + wire budgets BEFORE allocating the output buffer. */
     {
-        uint64_t total_wire_bytes = (uint64_t)MK_MKKV_HEADER_BYTES;
         uint64_t desc_bytes = (version == MK_MKKV_VERSION_V1)
                                   ? (uint64_t)MK_MKKV_V1_LAYER_DESC_BYTES
                                   : (uint64_t)MK_MKKV_V2_LAYER_DESC_BYTES;
@@ -5730,6 +5976,10 @@ static mk_status_t mk_mkkv_encode_impl(
                 expanded_fp32_bytes > (uint64_t)MK_MAX_PAGE_BYTES) {
                 return MK_ERR_SIZE_LIMIT;
             }
+            layer_off[i] = (size_t)total_wire_bytes;
+            layer_n_el[i] = n_el;
+            layer_dlen[i] = exp_dlen;
+            layer_slen[i] = exp_slen;
             if (!mk_add_u64(desc_bytes, (uint64_t)exp_dlen, &layer_wire) ||
                 (!is_mla && !mk_add_u64(layer_wire, (uint64_t)exp_dlen, &layer_wire)) ||
                 !mk_add_u64(layer_wire, (uint64_t)exp_slen, &layer_wire) ||
@@ -5741,77 +5991,57 @@ static mk_status_t mk_mkkv_encode_impl(
         }
     }
 
-    memset(&out, 0, sizeof(out));
-    st = mk_buf_push_bytes(&out, "MKKV", 4u);
-    if (st == MK_OK) st = mk_buf_push_u16(&out, version);
-    if (st == MK_OK) st = mk_buf_push_u8(&out, (uint8_t)scope);
-    if (st == MK_OK) st = mk_buf_push_u8(&out, (version == MK_MKKV_VERSION_V1)
-                                                   ? (uint8_t)page_quant
-                                                   : MK_MKKV_QUANT_MIXED_V2);
-    if (st == MK_OK) st = mk_buf_push_u16(&out, (version == MK_MKKV_VERSION_V1)
-                                                    ? mk_mkkv_quant_group_size(page_quant)
-                                                    : 0u);
-    if (st == MK_OK) st = mk_buf_push_u16(&out, n_kv_heads);
-    if (st == MK_OK) st = mk_buf_push_u32(&out, n_tokens);
-    if (st == MK_OK) st = mk_buf_push_u16(&out, (uint16_t)n_layers);
-    if (st == MK_OK) st = mk_buf_push_u16(&out, 0u);
+    /* Single upfront allocation for the entire MKKV blob. */
+    buf = (uint8_t *)malloc((size_t)total_wire_bytes);
+    if (buf == NULL) {
+        return MK_ERR_ALLOC;
+    }
+
+    /* Write 20-byte MKKV file header directly. */
+    memcpy(buf, "MKKV", 4u);
+    mk_write_u16_le(buf + 4u, version);
+    buf[6u] = (uint8_t)scope;
+    buf[7u] = (version == MK_MKKV_VERSION_V1) ? (uint8_t)page_quant : MK_MKKV_QUANT_MIXED_V2;
+    mk_write_u16_le(buf + 8u, (version == MK_MKKV_VERSION_V1)
+                                  ? mk_mkkv_quant_group_size(page_quant)
+                                  : 0u);
+    mk_write_u16_le(buf + 10u, n_kv_heads);
+    mk_write_u32_le(buf + 12u, n_tokens);
+    mk_write_u16_le(buf + 16u, (uint16_t)n_layers);
+    mk_write_u16_le(buf + 18u, 0u);
+
+    ctx.buf = buf;
+    ctx.version = version;
+    ctx.page_quant = page_quant;
+    ctx.is_mla = is_mla;
+    ctx.layers = layers;
+    ctx.layer_off = layer_off;
+    ctx.layer_n_el = layer_n_el;
+    ctx.layer_dlen = layer_dlen;
+    ctx.layer_slen = layer_slen;
+
+    st = mk_run_tasks_parallel(
+        n_layers, n_threads, (size_t)total_wire_bytes - MK_MKKV_HEADER_BYTES,
+        mk_mkkv_encode_layer_task, &ctx);
     if (st != MK_OK) {
-        free(out.data);
+        free(buf);
         return st;
     }
 
-    for (i = 0u; i < n_layers; ++i) {
-        const mk_mkkv_layer_input_t *li = &layers[i];
-        mk_mkkv_quant_t lq = (version == MK_MKKV_VERSION_V1) ? page_quant : li->quant;
-        size_t n_el = 0u, exp_dlen = 0u, exp_slen = 0u;
-        uint8_t *kd = NULL, *vd = NULL, *ks = NULL, *vs = NULL;
-        size_t kd_len = 0u, vd_len = 0u, ks_len = 0u, vs_len = 0u;
-
-        st = mk_mkkv_expected_layer_lens(lq, n_tokens, n_kv_heads, li->head_dim,
-                                         &n_el, &exp_dlen, &exp_slen);
-        if (st != MK_OK) {
-            free(out.data);
-            return st;
-        }
-        st = mk_mkkv_quantize_tensor(li->k_f32, n_el, lq, &kd, &kd_len, &ks, &ks_len);
-        if (st == MK_OK && !is_mla) {
-            st = mk_mkkv_quantize_tensor(li->v_f32, n_el, lq, &vd, &vd_len, &vs, &vs_len);
-        }
-        if (st == MK_OK) {
-            st = mk_buf_push_u16(&out, li->layer_id);
-        }
-        if (st == MK_OK) st = mk_buf_push_u16(&out, li->head_dim);
-        if (version == MK_MKKV_VERSION_V1) {
-            if (st == MK_OK) st = mk_buf_push_u8(&out, li->is_global ? 1u : 0u);
-            if (st == MK_OK) st = mk_buf_push_u8(&out, 0u);
-        } else {
-            if (st == MK_OK) st = mk_buf_push_u8(&out, mk_mkkv_quant_to_v2_u8(lq));
-            if (st == MK_OK) st = mk_buf_push_u8(&out, (uint8_t)mk_mkkv_quant_group_size(lq));
-            if (st == MK_OK) st = mk_buf_push_u8(&out, 0u);
-            if (st == MK_OK) st = mk_buf_push_u8(&out, 0u);
-        }
-        if (st == MK_OK) st = mk_buf_push_u32(&out, (uint32_t)kd_len);
-        if (st == MK_OK) st = mk_buf_push_u32(&out, (uint32_t)vd_len);
-        if (st == MK_OK) st = mk_buf_push_u32(&out, (uint32_t)ks_len);
-        if (st == MK_OK) st = mk_buf_push_u32(&out, (uint32_t)vs_len);
-        if (st == MK_OK && kd_len > 0u) st = mk_buf_push_bytes(&out, kd, kd_len);
-        if (st == MK_OK && vd_len > 0u) st = mk_buf_push_bytes(&out, vd, vd_len);
-        if (st == MK_OK && ks_len > 0u) st = mk_buf_push_bytes(&out, ks, ks_len);
-        if (st == MK_OK && vs_len > 0u) st = mk_buf_push_bytes(&out, vs, vs_len);
-
-        free(kd);
-        free(vd);
-        free(ks);
-        free(vs);
-        if (st != MK_OK) {
-            free(out.data);
-            return st;
-        }
-    }
-
-    *out_bytes = out.data;
-    *out_len = out.len;
+    *out_bytes = buf;
+    *out_len = (size_t)total_wire_bytes;
     return MK_OK;
+}
+
+MK_API mk_status_t mk_mkkv_encode_v1_parallel(
+    mk_mkkv_scope_t scope, mk_mkkv_quant_t quant,
+    uint32_t n_tokens, uint16_t n_kv_heads,
+    const mk_mkkv_layer_input_t *layers, size_t n_layers,
+    int strict_bolt_geometry, size_t n_threads,
+    uint8_t **out_bytes, size_t *out_len) {
+    return mk_mkkv_encode_impl(MK_MKKV_VERSION_V1, scope, quant, n_tokens, n_kv_heads,
+                               layers, n_layers, strict_bolt_geometry, n_threads,
+                               out_bytes, out_len);
 }
 
 MK_API mk_status_t mk_mkkv_encode_v1(
@@ -5819,8 +6049,20 @@ MK_API mk_status_t mk_mkkv_encode_v1(
     uint32_t n_tokens, uint16_t n_kv_heads,
     const mk_mkkv_layer_input_t *layers, size_t n_layers,
     int strict_bolt_geometry, uint8_t **out_bytes, size_t *out_len) {
-    return mk_mkkv_encode_impl(MK_MKKV_VERSION_V1, scope, quant, n_tokens, n_kv_heads,
-                               layers, n_layers, strict_bolt_geometry, out_bytes, out_len);
+    return mk_mkkv_encode_v1_parallel(scope, quant, n_tokens, n_kv_heads,
+                                      layers, n_layers, strict_bolt_geometry, 0u,
+                                      out_bytes, out_len);
+}
+
+MK_API mk_status_t mk_mkkv_encode_v2_parallel(
+    mk_mkkv_scope_t scope,
+    uint32_t n_tokens, uint16_t n_kv_heads,
+    const mk_mkkv_layer_input_t *layers, size_t n_layers,
+    int strict_bolt_geometry, size_t n_threads,
+    uint8_t **out_bytes, size_t *out_len) {
+    return mk_mkkv_encode_impl(MK_MKKV_VERSION_V2, scope, MK_MKKV_QUANT_BF16, n_tokens, n_kv_heads,
+                               layers, n_layers, strict_bolt_geometry, n_threads,
+                               out_bytes, out_len);
 }
 
 MK_API mk_status_t mk_mkkv_encode_v2(
@@ -5828,8 +6070,9 @@ MK_API mk_status_t mk_mkkv_encode_v2(
     uint32_t n_tokens, uint16_t n_kv_heads,
     const mk_mkkv_layer_input_t *layers, size_t n_layers,
     int strict_bolt_geometry, uint8_t **out_bytes, size_t *out_len) {
-    return mk_mkkv_encode_impl(MK_MKKV_VERSION_V2, scope, MK_MKKV_QUANT_BF16, n_tokens, n_kv_heads,
-                               layers, n_layers, strict_bolt_geometry, out_bytes, out_len);
+    return mk_mkkv_encode_v2_parallel(scope, n_tokens, n_kv_heads,
+                                      layers, n_layers, strict_bolt_geometry, 0u,
+                                      out_bytes, out_len);
 }
 
 /* ----------------------------------------------------------------------------
@@ -5940,21 +6183,19 @@ MK_API mk_status_t mk_hybrid_envelope_decode(
     return MK_OK;
 }
 
-static mk_status_t mk_hybrid_envelope_encode_into(
-    const mk_hybrid_envelope_t *env, mk_buf_t *out) {
-    mk_status_t st;
-    st = mk_buf_push_bytes(out, env->magic, 4u);
-    if (st == MK_OK) st = mk_buf_push_u16(out, env->version);
-    if (st == MK_OK) st = mk_buf_push_u16(out, env->flags);
-    if (st == MK_OK) st = mk_buf_push_u32(out, env->header_bytes);
-    if (st == MK_OK) st = mk_buf_push_u32(out, env->payload_bytes);
-    if (st == MK_OK) st = mk_buf_push_u32(out, env->n_pos);
-    if (st == MK_OK) st = mk_buf_push_u32(out, env->tmax);
-    if (st == MK_OK) st = mk_buf_push_bytes(out, env->model_fingerprint, MK_FINGERPRINT_BYTES);
-    if (st == MK_OK) st = mk_buf_push_bytes(out, env->tokenizer_fingerprint, MK_FINGERPRINT_BYTES);
-    if (st == MK_OK) st = mk_buf_push_bytes(out, env->adapter_fingerprint, MK_FINGERPRINT_BYTES);
-    if (st == MK_OK) st = mk_buf_push_bytes(out, env->prefix_token_sha256, MK_FINGERPRINT_BYTES);
-    return st;
+static void mk_hybrid_envelope_write_direct(
+    uint8_t *dst, const mk_hybrid_envelope_t *env) {
+    memcpy(dst + 0u, env->magic, 4u);
+    mk_write_u16_le(dst + 4u, env->version);
+    mk_write_u16_le(dst + 6u, env->flags);
+    mk_write_u32_le(dst + 8u, env->header_bytes);
+    mk_write_u32_le(dst + 12u, env->payload_bytes);
+    mk_write_u32_le(dst + 16u, env->n_pos);
+    mk_write_u32_le(dst + 20u, env->tmax);
+    memcpy(dst + 24u, env->model_fingerprint, MK_FINGERPRINT_BYTES);
+    memcpy(dst + 56u, env->tokenizer_fingerprint, MK_FINGERPRINT_BYTES);
+    memcpy(dst + 88u, env->adapter_fingerprint, MK_FINGERPRINT_BYTES);
+    memcpy(dst + 120u, env->prefix_token_sha256, MK_FINGERPRINT_BYTES);
 }
 
 MK_API mk_status_t mk_hybrid_envelope_verify_fingerprints(
@@ -6116,46 +6357,46 @@ MK_API mk_status_t mk_hybrid_recurrent_decode(
     return MK_ERR_BAD_QUANT;
 }
 
-static mk_status_t mk_buf_push_recurrent(
-    mk_buf_t *out, const float *values, size_t n_elements, mk_hybrid_recurrent_quant_t quant) {
-    size_t exp_len = 0u;
+static mk_status_t mk_encode_recurrent_direct(
+    uint8_t *dst, const float *values, size_t n_elements, mk_hybrid_recurrent_quant_t quant) {
     mk_status_t st;
 
-    if (values == NULL && n_elements > 0u) {
+    if (n_elements == 0u) {
+        return MK_OK;
+    }
+    if (dst == NULL || values == NULL) {
         return MK_ERR_INVALID_ARG;
     }
-    st = mk_hybrid_recurrent_encoded_len(n_elements, quant, &exp_len);
-    if (st != MK_OK) {
-        return st;
-    }
     if (quant == MK_RECURRENT_FP32) {
-        return mk_buf_push_f32_slice(out, values, n_elements);
-    }
-    st = mk_buf_reserve(out, exp_len);
-    if (st != MK_OK) {
-        return st;
+        return mk_write_f32_slice_direct(dst, values, n_elements);
     }
     if (quant == MK_RECURRENT_BF16) {
         size_t i;
         for (i = 0u; i < n_elements; ++i) {
-            uint16_t bits = 0u;
-            st = mk_f32_to_bf16_finite(values[i], &bits);
-            if (st != MK_OK) {
-                return st;
+            uint32_t u = 0u;
+            uint32_t rounding_bias;
+            uint16_t bits;
+            memcpy(&u, &values[i], sizeof(u));
+            if ((u & 0x7F800000u) == 0x7F800000u) {
+                return MK_ERR_NON_FINITE;
             }
-            mk_write_u16_le(out->data + out->len, bits);
-            out->len += 2u;
+            rounding_bias = 0x7FFFu + ((u >> 16u) & 1u);
+            bits = (uint16_t)((u + rounding_bias) >> 16u);
+            if ((bits & 0x7F80u) == 0x7F80u) {
+                return MK_ERR_NON_FINITE;
+            }
+            mk_write_u16_le(dst + i * 2u, bits);
         }
         return MK_OK;
     }
     if (quant == MK_RECURRENT_INT8_G32) {
         size_t pos = 0u;
+        uint8_t *out_ptr = dst;
         while (pos < n_elements) {
             size_t group_len = ((n_elements - pos) < MK_HYBRID_GROUP_SIZE)
                                    ? (n_elements - pos)
                                    : MK_HYBRID_GROUP_SIZE;
             const float *chunk = values + pos;
-            uint8_t q_buf[MK_HYBRID_GROUP_SIZE];
             float amax = 0.0f;
             float raw_scale, s_eff = 0.0f;
             uint16_t s_bits = 0u;
@@ -6164,7 +6405,7 @@ static mk_status_t mk_buf_push_recurrent(
 
             for (j = 0u; j < group_len; ++j) {
                 float ax;
-                if (!isfinite(chunk[j])) {
+                if (!mk_f32_is_finite_fast(chunk[j])) {
                     return MK_ERR_NON_FINITE;
                 }
                 ax = fabsf(chunk[j]);
@@ -6173,10 +6414,8 @@ static mk_status_t mk_buf_push_recurrent(
                 }
             }
             if (amax == 0.0f) {
-                mk_write_u16_le(out->data + out->len, 0u);
-                out->len += 2u;
-                memset(out->data + out->len, 0, group_len);
-                out->len += group_len;
+                memset(out_ptr, 0, 2u + group_len);
+                out_ptr += 2u + group_len;
                 pos += group_len;
                 continue;
             }
@@ -6195,27 +6434,15 @@ static mk_status_t mk_buf_push_recurrent(
                 s_eff = mk_f16_to_f32(s_bits);
             }
             for (j = 0u; j < group_len; ++j) {
-                float r = mk_round_ties_even_f32(chunk[j] / s_eff);
-                int qi;
-                if (r < -127.0f) { r = -127.0f; }
-                if (r >  127.0f) { r =  127.0f; }
-                qi = (int)r;
+                int qi = mk_round_ties_even_clamped_i8(chunk[j] / s_eff, -127, 127);
                 if (qi != 0) {
                     any_nonzero = 1;
                 }
-                q_buf[j] = mk_i8_to_u8(qi);
+                out_ptr[2u + j] = mk_i8_to_u8(qi);
             }
-            if (!any_nonzero) {
-                mk_write_u16_le(out->data + out->len, 0u);
-                out->len += 2u;
-                memset(out->data + out->len, 0, group_len);
-                out->len += group_len;
-            } else {
-                mk_write_u16_le(out->data + out->len, s_bits);
-                out->len += 2u;
-                memcpy(out->data + out->len, q_buf, group_len);
-                out->len += group_len;
-            }
+            /* When all quantized values round to 0, out_ptr[2..2+group_len] are already 0. */
+            mk_write_u16_le(out_ptr, any_nonzero ? s_bits : 0u);
+            out_ptr += 2u + group_len;
             pos += group_len;
         }
         return MK_OK;
@@ -6226,21 +6453,32 @@ static mk_status_t mk_buf_push_recurrent(
 MK_API mk_status_t mk_hybrid_recurrent_encode(
     const float *values, size_t n_elements, mk_hybrid_recurrent_quant_t quant,
     uint8_t **out_bytes, size_t *out_len) {
-    mk_buf_t b;
+    size_t exp_len = 0u;
+    uint8_t *buf;
     mk_status_t st;
     if (out_bytes != NULL) { *out_bytes = NULL; }
     if (out_len != NULL) { *out_len = 0u; }
-    if (out_bytes == NULL || out_len == NULL) {
+    if (out_bytes == NULL || out_len == NULL || (values == NULL && n_elements > 0u)) {
         return MK_ERR_INVALID_ARG;
     }
-    memset(&b, 0, sizeof(b));
-    st = mk_buf_push_recurrent(&b, values, n_elements, quant);
+    st = mk_hybrid_recurrent_encoded_len(n_elements, quant, &exp_len);
     if (st != MK_OK) {
-        free(b.data);
         return st;
     }
-    *out_bytes = b.data;
-    *out_len = b.len;
+    if (exp_len == 0u) {
+        return MK_OK;
+    }
+    buf = (uint8_t *)malloc(exp_len);
+    if (buf == NULL) {
+        return MK_ERR_ALLOC;
+    }
+    st = mk_encode_recurrent_direct(buf, values, n_elements, quant);
+    if (st != MK_OK) {
+        free(buf);
+        return st;
+    }
+    *out_bytes = buf;
+    *out_len = exp_len;
     return MK_OK;
 }
 
@@ -6307,17 +6545,10 @@ MK_API mk_status_t mk_hybrid_kv_validate_finite(
     }
     if (kv_type == MK_HYBRID_KV_Q8_0) {
         for (i = 0u; i < data_len; i += 34u) {
-            float scale = 0.0f;
-            size_t j;
-            st = mk_f16_to_f32_finite(mk_read_u16_le(data + i), &scale);
-            if (st != MK_OK) {
-                return st;
-            }
-            for (j = 0u; j < 32u; ++j) {
-                int8_t q = mk_u8_to_i8(data[i + 2u + j]);
-                if (!isfinite((float)q * scale)) {
-                    return MK_ERR_NON_FINITE;
-                }
+            uint16_t s_bits = mk_read_u16_le(data + i);
+            /* Every finite FP16 scale satisfies |scale| <= 65504, so |q * scale| <= 128 * 65504 << FLT_MAX. */
+            if ((s_bits & 0x7C00u) == 0x7C00u) {
+                return MK_ERR_NON_FINITE;
             }
         }
         return MK_OK;
@@ -6448,11 +6679,7 @@ MK_API mk_status_t mk_hybrid_kv_quantize_q8_0(
         mk_write_u16_le(dst, s_bits);
         /* Direct FP32 division matching spec/MHSP-v2.md (never reciprocal multiply). */
         for (j = 0u; j < 32u; ++j) {
-            float r = mk_round_ties_even_f32(blk[j] / s_eff);
-            int qi;
-            if (r < -127.0f) { r = -127.0f; }
-            if (r >  127.0f) { r =  127.0f; }
-            qi = (int)r;
+            int qi = mk_round_ties_even_clamped_i8(blk[j] / s_eff, -127, 127);
             dst[2u + j] = mk_i8_to_u8(qi);
         }
     }
@@ -7035,15 +7262,86 @@ MK_API mk_status_t mk_mhsp_decode(const uint8_t *data, size_t len, mk_mhsp_page_
     return MK_OK;
 }
 
-MK_API mk_status_t mk_mhsp_encode(
+typedef struct mk_mhsp_encode_ctx {
+    const mk_mhsp_page_t       *page;
+    mk_hybrid_recurrent_quant_t quant;
+    uint8_t                    *buf;
+    size_t                      kv_bytes;
+    size_t                      ring_b;
+    const size_t               *kv_off;
+    const size_t               *idx_off;
+    const size_t               *conv_off;
+    const size_t               *gdn_off;
+} mk_mhsp_encode_ctx_t;
+
+static mk_status_t mk_mhsp_encode_layer_task(size_t idx, void *arg) {
+    const mk_mhsp_encode_ctx_t *c = (const mk_mhsp_encode_ctx_t *)arg;
+    const mk_mhsp_page_t *page = c->page;
+    const mk_mhsp_layer_t *l = &page->layers[idx];
+    uint8_t p = l->row.presence;
+    mk_status_t st = MK_OK;
+
+    if ((p & MK_MHSP_PRESENCE_KV) != 0u) {
+        st = mk_hybrid_kv_validate_finite(
+            l->k_bytes, c->kv_bytes, page->header.kv_type,
+            page->envelope.n_pos, page->header.n_kv_heads, page->header.head_dim);
+        if (st == MK_OK) {
+            st = mk_hybrid_kv_validate_finite(
+                l->v_bytes, c->kv_bytes, page->header.kv_type,
+                page->envelope.n_pos, page->header.n_kv_heads, page->header.head_dim);
+        }
+        if (st != MK_OK) {
+            return st;
+        }
+        memcpy(c->buf + c->kv_off[idx], l->k_bytes, c->kv_bytes);
+        memcpy(c->buf + c->kv_off[idx] + c->kv_bytes, l->v_bytes, c->kv_bytes);
+    }
+    if ((p & MK_MHSP_PRESENCE_INDEXER) != 0u) {
+        st = mk_write_f32_slice_direct(
+            c->buf + c->idx_off[idx], l->indexer_ring, l->indexer_ring_len);
+        if (st == MK_OK) {
+            st = mk_write_f32_slice_direct(
+                c->buf + c->idx_off[idx] + c->ring_b,
+                l->indexer_pooled_keys, l->indexer_pooled_len);
+        }
+        if (st != MK_OK) {
+            return st;
+        }
+    }
+    if ((p & MK_MHSP_PRESENCE_CONV) != 0u) {
+        st = mk_write_f32_slice_direct(
+            c->buf + c->conv_off[idx], l->gdn_conv_state, l->gdn_conv_len);
+        if (st != MK_OK) {
+            return st;
+        }
+    }
+    if ((p & MK_MHSP_PRESENCE_GDN) != 0u) {
+        st = mk_encode_recurrent_direct(
+            c->buf + c->gdn_off[idx], l->gdn_state, l->gdn_state_len, c->quant);
+        if (st != MK_OK) {
+            return st;
+        }
+    }
+    return MK_OK;
+}
+
+MK_API mk_status_t mk_mhsp_encode_parallel(
     const mk_mhsp_page_t *page, mk_hybrid_recurrent_quant_t quant,
-    uint8_t **out_bytes, size_t *out_len) {
+    size_t n_threads, uint8_t **out_bytes, size_t *out_len) {
     size_t kv_bytes = 0u, kv_fp32_pair_bytes = 0u, ring_el = 0u, conv_el = 0u, state_el = 0u, ple_el = 0u, nextn_el = 0u;
+    size_t row_table_b = 0u, ple_b = 0u, tok_b = 0u, nextn_b = 0u;
+    size_t kv_wire_pair = 0u, ring_b = 0u, conv_b = 0u, wire_sb = 0u, fp32_sb = 0u;
+    size_t wire_body = 0u, exp_body = 0u, tail_b = 0u, payload_len = 0u;
+    size_t header_bytes = MK_HYBRID_ENVELOPE_BYTES + MK_MHSP_FIXED_HEADER_BYTES;
+    size_t total = 0u, expanded_total = 0u;
     uint64_t exp_rows_u64 = 0u;
     mk_mhsp_layer_row_t *rows = NULL;
-    mk_buf_t fh, payload, out;
+    size_t stack_off[4u * 64u];
+    size_t *heap_off = NULL;
+    size_t *kv_off = NULL, *idx_off = NULL, *conv_off = NULL, *gdn_off = NULL;
+    size_t ple_off = 0u, tok_off = 0u, nextn_off = 0u, cur = 0u;
+    uint8_t *buf = NULL;
     mk_hybrid_envelope_t env;
-    size_t header_bytes = 0u, total = 0u, n_gdn_rows = 0u, n_kv_rows = 0u, expanded_total = 0u;
     size_t i;
     mk_status_t st;
 
@@ -7104,15 +7402,9 @@ MK_API mk_status_t mk_mhsp_encode(
             free(rows);
             return MK_ERR_BAD_HEADER;
         }
-        if ((p & MK_MHSP_PRESENCE_KV) != 0u) {
-            n_kv_rows += 1u;
-        }
-        if ((p & MK_MHSP_PRESENCE_GDN) != 0u) {
-            if (l->gdn_state_len != state_el) {
-                free(rows);
-                return MK_ERR_BAD_HEADER;
-            }
-            n_gdn_rows += 1u;
+        if ((p & MK_MHSP_PRESENCE_GDN) != 0u && l->gdn_state_len != state_el) {
+            free(rows);
+            return MK_ERR_BAD_HEADER;
         }
         if ((p & MK_MHSP_PRESENCE_CONV) != 0u && l->gdn_conv_len != conv_el) {
             free(rows);
@@ -7138,13 +7430,9 @@ MK_API mk_status_t mk_mhsp_encode(
         return st;
     }
 
-    /* Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating payload buffers. */
+    /* Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating the output buffer. */
     {
-        size_t row_table_b = 0u, ple_b = 0u, tok_b = 0u, nextn_b = 0u;
-        size_t kv_wire_pair = 0u, ring_b = 0u, conv_b = 0u, wire_sb = 0u, fp32_sb = 0u;
-        size_t wire_body = 0u, exp_body = 0u, tail_b = 0u, pre_payload = 0u;
         uint64_t f3[3];
-        header_bytes = MK_HYBRID_ENVELOPE_BYTES + MK_MHSP_FIXED_HEADER_BYTES;
         f3[0] = (uint64_t)page->n_layer_rows; f3[1] = (uint64_t)MK_MHSP_LAYER_ROW_BYTES;
         st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &row_table_b);
         if (st == MK_OK) {
@@ -7220,9 +7508,9 @@ MK_API mk_status_t mk_mhsp_encode(
         }
         if (!mk_add_size(ple_b, tok_b, &tail_b) ||
             !mk_add_size(tail_b, nextn_b, &tail_b) ||
-            !mk_add_size(row_table_b, wire_body, &pre_payload) ||
-            !mk_add_size(pre_payload, tail_b, &pre_payload) ||
-            !mk_add_size(header_bytes, pre_payload, &total)) {
+            !mk_add_size(row_table_b, wire_body, &payload_len) ||
+            !mk_add_size(payload_len, tail_b, &payload_len) ||
+            !mk_add_size(header_bytes, payload_len, &total)) {
             return MK_ERR_OVERFLOW;
         }
         if (total > MK_MAX_PAGE_BYTES) {
@@ -7236,168 +7524,174 @@ MK_API mk_status_t mk_mhsp_encode(
         if (expanded_total > MK_MAX_PAGE_BYTES) {
             return MK_ERR_SIZE_LIMIT;
         }
-        (void)n_gdn_rows;
-        (void)n_kv_rows;
     }
 
-    memset(&fh, 0, sizeof(fh));
-    memset(&payload, 0, sizeof(payload));
-    memset(&out, 0, sizeof(out));
+    /* Compute exact non-overlapping byte offsets per layer into the single output buffer. */
+    if (page->n_layer_rows <= 64u) {
+        kv_off   = stack_off;
+        idx_off  = stack_off + 64u;
+        conv_off = stack_off + 128u;
+        gdn_off  = stack_off + 192u;
+    } else {
+        size_t n_slots = page->n_layer_rows;
+        heap_off = (size_t *)malloc(n_slots * 4u * sizeof(size_t));
+        if (heap_off == NULL) {
+            return MK_ERR_ALLOC;
+        }
+        kv_off   = heap_off;
+        idx_off  = heap_off + n_slots;
+        conv_off = heap_off + n_slots * 2u;
+        gdn_off  = heap_off + n_slots * 3u;
+    }
 
+    cur = header_bytes + row_table_b;
+    for (i = 0u; i < page->n_layer_rows; ++i) {
+        if ((page->layers[i].row.presence & MK_MHSP_PRESENCE_KV) != 0u) {
+            kv_off[i] = cur;
+            cur += kv_wire_pair;
+        } else {
+            kv_off[i] = 0u;
+        }
+    }
+    for (i = 0u; i < page->n_layer_rows; ++i) {
+        if ((page->layers[i].row.presence & MK_MHSP_PRESENCE_INDEXER) != 0u) {
+            size_t pool_b = page->layers[i].indexer_pooled_len * 4u;
+            idx_off[i] = cur;
+            cur += ring_b + pool_b;
+        } else {
+            idx_off[i] = 0u;
+        }
+    }
+    for (i = 0u; i < page->n_layer_rows; ++i) {
+        uint8_t p = page->layers[i].row.presence;
+        if ((p & MK_MHSP_PRESENCE_CONV) != 0u) {
+            conv_off[i] = cur;
+            cur += conv_b;
+        } else {
+            conv_off[i] = 0u;
+        }
+        if ((p & MK_MHSP_PRESENCE_GDN) != 0u) {
+            gdn_off[i] = cur;
+            cur += wire_sb;
+        } else {
+            gdn_off[i] = 0u;
+        }
+    }
+    ple_off = cur;
+    cur += ple_b;
+    tok_off = cur;
+    cur += tok_b;
+    nextn_off = cur;
+    cur += nextn_b;
+    if (cur != total) {
+        free(heap_off);
+        return MK_ERR_BAD_HEADER;
+    }
+
+    /* Single upfront allocation for the complete MHSP page. */
+    buf = (uint8_t *)malloc(total);
+    if (buf == NULL) {
+        free(heap_off);
+        return MK_ERR_ALLOC;
+    }
+
+    /* Write 152-byte common envelope directly. */
+    env = page->envelope;
+    memcpy(env.magic, "MHSP", 4u);
+    env.version = mk_hybrid_quant_version(quant);
+    env.flags = mk_hybrid_quant_flags(quant);
+    env.header_bytes = (uint32_t)header_bytes;
+    env.payload_bytes = (uint32_t)payload_len;
+    mk_hybrid_envelope_write_direct(buf, &env);
+
+    /* Write 76-byte MHSP family header directly at offset 152. */
     {
         const mk_mhsp_header_t *h = &page->header;
+        uint8_t *fp = buf + MK_HYBRID_ENVELOPE_BYTES;
         uint32_t u32s[18];
-        u32s[0]  = h->hidden;     u32s[1]  = h->n_layers;  u32s[2]  = h->n_qsa;
-        u32s[3]  = h->n_gdn;      u32s[4]  = h->n_kv_heads; u32s[5] = h->head_dim;
-        u32s[6]  = h->idx_hd;     u32s[7]  = h->idx_kpool; u32s[8]  = h->ple_index;
-        u32s[9]  = h->hc;         u32s[10] = h->gdn_nk;    u32s[11] = h->gdn_nv;
-        u32s[12] = h->gdn_dk;     u32s[13] = h->gdn_dv;    u32s[14] = h->gdn_dconv;
-        u32s[15] = h->ple_conv_k; u32s[16] = h->ple_ngram; u32s[17] = h->vocab;
-        for (i = 0u; i < 18u && st == MK_OK; ++i) {
-            st = mk_buf_push_u32(&fh, u32s[i]);
+        u32s[0]  = h->hidden;     u32s[1]  = h->n_layers;   u32s[2]  = h->n_qsa;
+        u32s[3]  = h->n_gdn;      u32s[4]  = h->n_kv_heads; u32s[5]  = h->head_dim;
+        u32s[6]  = h->idx_hd;     u32s[7]  = h->idx_kpool;  u32s[8]  = h->ple_index;
+        u32s[9]  = h->hc;         u32s[10] = h->gdn_nk;     u32s[11] = h->gdn_nv;
+        u32s[12] = h->gdn_dk;     u32s[13] = h->gdn_dv;     u32s[14] = h->gdn_dconv;
+        u32s[15] = h->ple_conv_k; u32s[16] = h->ple_ngram;  u32s[17] = h->vocab;
+        for (i = 0u; i < 18u; ++i) {
+            mk_write_u32_le(fp + i * 4u, u32s[i]);
         }
-        if (st == MK_OK) st = mk_buf_push_u8(&fh, h->kv_type);
-        if (st == MK_OK) st = mk_buf_push_u8(&fh, h->has_mtp);
-        if (st == MK_OK) st = mk_buf_push_u8(&fh, h->enable_thinking);
-        if (st == MK_OK) st = mk_buf_push_u8(&fh, h->reserved);
+        fp[72u] = h->kv_type;
+        fp[73u] = h->has_mtp;
+        fp[74u] = h->enable_thinking;
+        fp[75u] = h->reserved;
     }
 
-    for (i = 0u; i < page->n_layer_rows && st == MK_OK; ++i) {
+    /* Write per-layer row table directly at offset 228. */
+    for (i = 0u; i < page->n_layer_rows; ++i) {
         const mk_mhsp_layer_row_t *r = &page->layers[i].row;
-        st = mk_buf_push_u16(&payload, r->layer_id);
-        if (st == MK_OK) st = mk_buf_push_u8(&payload, r->layer_type);
-        if (st == MK_OK) st = mk_buf_push_u8(&payload, r->presence);
-        if (st == MK_OK) st = mk_buf_push_u32(&payload, r->pool_stride);
-        if (st == MK_OK) st = mk_buf_push_u32(&payload, r->n_pool);
-        if (st == MK_OK) st = mk_buf_push_u32(&payload, r->reserved);
+        uint8_t *rp = buf + header_bytes + i * MK_MHSP_LAYER_ROW_BYTES;
+        mk_write_u16_le(rp + 0u, r->layer_id);
+        rp[2u] = r->layer_type;
+        rp[3u] = r->presence;
+        mk_write_u32_le(rp + 4u, r->pool_stride);
+        mk_write_u32_le(rp + 8u, r->n_pool);
+        mk_write_u32_le(rp + 12u, r->reserved);
     }
-    for (i = 0u; i < page->n_layer_rows && st == MK_OK; ++i) {
-        const mk_mhsp_layer_t *l = &page->layers[i];
-        if ((l->row.presence & MK_MHSP_PRESENCE_KV) != 0u) {
-            st = mk_hybrid_kv_validate_finite(l->k_bytes, kv_bytes, page->header.kv_type,
-                                              page->envelope.n_pos, page->header.n_kv_heads,
-                                              page->header.head_dim);
-            if (st == MK_OK) {
-                st = mk_hybrid_kv_validate_finite(l->v_bytes, kv_bytes, page->header.kv_type,
-                                                  page->envelope.n_pos, page->header.n_kv_heads,
-                                                  page->header.head_dim);
-            }
-            if (st == MK_OK) st = mk_buf_push_bytes(&payload, l->k_bytes, kv_bytes);
-            if (st == MK_OK) st = mk_buf_push_bytes(&payload, l->v_bytes, kv_bytes);
-        }
-    }
-    for (i = 0u; i < page->n_layer_rows && st == MK_OK; ++i) {
-        const mk_mhsp_layer_t *l = &page->layers[i];
-        if ((l->row.presence & MK_MHSP_PRESENCE_INDEXER) != 0u) {
-            st = mk_buf_push_f32_slice(&payload, l->indexer_ring, l->indexer_ring_len);
-            if (st == MK_OK) {
-                st = mk_buf_push_f32_slice(&payload, l->indexer_pooled_keys, l->indexer_pooled_len);
-            }
-        }
-    }
-    for (i = 0u; i < page->n_layer_rows && st == MK_OK; ++i) {
-        const mk_mhsp_layer_t *l = &page->layers[i];
-        if ((l->row.presence & MK_MHSP_PRESENCE_CONV) != 0u) {
-            st = mk_buf_push_f32_slice(&payload, l->gdn_conv_state, l->gdn_conv_len);
-        }
-        if (st == MK_OK && (l->row.presence & MK_MHSP_PRESENCE_GDN) != 0u) {
-            st = mk_buf_push_recurrent(&payload, l->gdn_state, l->gdn_state_len, quant);
-        }
-    }
-    if (st == MK_OK) st = mk_buf_push_f32_slice(&payload, page->ple_conv, page->ple_conv_len);
+
+    /* Encode all per-layer KV, indexer, conv, and recurrent GDN sections into disjoint slices. */
     {
-        mk_sha256_ctx_t tok_ctx;
+        mk_mhsp_encode_ctx_t lctx;
+        lctx.page = page;
+        lctx.quant = quant;
+        lctx.buf = buf;
+        lctx.kv_bytes = kv_bytes;
+        lctx.ring_b = ring_b;
+        lctx.kv_off = kv_off;
+        lctx.idx_off = idx_off;
+        lctx.conv_off = conv_off;
+        lctx.gdn_off = gdn_off;
+        st = mk_run_tasks_parallel(
+            page->n_layer_rows, n_threads, wire_body, mk_mhsp_encode_layer_task, &lctx);
+    }
+    free(heap_off);
+
+    /* Write PLE conv, tok_hist (with contiguous SHA-256 verification), and last_h_nextn directly. */
+    if (st == MK_OK) {
+        st = mk_write_f32_slice_direct(buf + ple_off, page->ple_conv, page->ple_conv_len);
+    }
+    if (st == MK_OK) {
+        uint8_t *tp = buf + tok_off;
         uint8_t tok_sha[MK_SHA256_BYTES];
-        mk_sha256_init(&tok_ctx);
-        for (i = 0u; i < page->tok_hist_len && st == MK_OK; ++i) {
+        for (i = 0u; i < page->tok_hist_len; ++i) {
             int32_t tok = page->tok_hist[i];
-            uint8_t le[4];
             if (tok < 0 || (uint64_t)(uint32_t)tok >= (uint64_t)page->header.vocab) {
                 st = MK_ERR_BAD_HEADER;
                 break;
             }
-            mk_write_i32_le(le, tok);
-            mk_sha256_update(&tok_ctx, le, 4u);
-            st = mk_buf_push_bytes(&payload, le, 4u);
+            mk_write_i32_le(tp + i * 4u, tok);
         }
         if (st == MK_OK) {
-            mk_sha256_final(&tok_ctx, tok_sha);
+            mk_sha256(tp, tok_b, tok_sha);
             if (!mk_ct_eq(tok_sha, page->envelope.prefix_token_sha256, MK_SHA256_BYTES)) {
                 st = MK_ERR_DIGEST_MISMATCH;
             }
         }
     }
-    if (st == MK_OK) st = mk_buf_push_f32_slice(&payload, page->last_h_nextn, page->last_h_nextn_len);
-
     if (st == MK_OK) {
-        if (!mk_add_size(MK_HYBRID_ENVELOPE_BYTES, fh.len, &header_bytes) ||
-            !mk_add_size(header_bytes, payload.len, &total)) {
-            st = MK_ERR_OVERFLOW;
-        } else if (total > MK_MAX_PAGE_BYTES) {
-            st = MK_ERR_SIZE_LIMIT;
-        }
-    }
-    if (st == MK_OK) {
-        uint64_t exp_t = (uint64_t)total;
-        if (n_gdn_rows > 0u) {
-            size_t fp32_sb = 0u, wire_sb = 0u;
-            uint64_t f2[2];
-            f2[0] = (uint64_t)state_el; f2[1] = 4u;
-            st = mk_checked_byte_len(f2, 2u, MK_MAX_PAGE_BYTES, &fp32_sb);
-            if (st == MK_OK) st = mk_hybrid_recurrent_encoded_len(state_el, quant, &wire_sb);
-            if (st == MK_OK) {
-                size_t delta = (fp32_sb > wire_sb) ? (fp32_sb - wire_sb) : 0u;
-                uint64_t extra = 0u;
-                if (!mk_mul_u64((uint64_t)delta, (uint64_t)n_gdn_rows, &extra) ||
-                    !mk_add_u64(exp_t, extra, &exp_t)) {
-                    st = MK_ERR_OVERFLOW;
-                }
-            }
-        }
-        if (st == MK_OK && n_kv_rows > 0u) {
-            uint64_t wire_kv_pair = 0u, kv_delta = 0u, extra = 0u;
-            if (!mk_mul_u64(2u, (uint64_t)kv_bytes, &wire_kv_pair)) {
-                st = MK_ERR_OVERFLOW;
-            } else {
-                kv_delta = ((uint64_t)kv_fp32_pair_bytes > wire_kv_pair)
-                               ? ((uint64_t)kv_fp32_pair_bytes - wire_kv_pair)
-                               : 0u;
-                if (!mk_mul_u64(kv_delta, (uint64_t)n_kv_rows, &extra) ||
-                    !mk_add_u64(exp_t, extra, &exp_t)) {
-                    st = MK_ERR_OVERFLOW;
-                }
-            }
-        }
-        if (st == MK_OK) {
-            if (exp_t > (uint64_t)MK_MAX_PAGE_BYTES) {
-                st = MK_ERR_SIZE_LIMIT;
-            } else {
-                expanded_total = (size_t)exp_t;
-                (void)expanded_total;
-            }
-        }
-    }
-    if (st == MK_OK) {
-        env = page->envelope;
-        memcpy(env.magic, "MHSP", 4u);
-        env.version = mk_hybrid_quant_version(quant);
-        env.flags = mk_hybrid_quant_flags(quant);
-        env.header_bytes = (uint32_t)header_bytes;
-        env.payload_bytes = (uint32_t)payload.len;
-        st = mk_hybrid_envelope_encode_into(&env, &out);
-        if (st == MK_OK) st = mk_buf_push_bytes(&out, fh.data, fh.len);
-        if (st == MK_OK) st = mk_buf_push_bytes(&out, payload.data, payload.len);
+        st = mk_write_f32_slice_direct(buf + nextn_off, page->last_h_nextn, page->last_h_nextn_len);
     }
 
-    free(fh.data);
-    free(payload.data);
     if (st != MK_OK) {
-        free(out.data);
+        free(buf);
         return st;
     }
-    *out_bytes = out.data;
-    *out_len = out.len;
+    *out_bytes = buf;
+    *out_len = total;
     return MK_OK;
+}
+
+MK_API mk_status_t mk_mhsp_encode(
+    const mk_mhsp_page_t *page, mk_hybrid_recurrent_quant_t quant,
+    uint8_t **out_bytes, size_t *out_len) {
+    return mk_mhsp_encode_parallel(page, quant, 0u, out_bytes, out_len);
 }
 
 /* ----------------------------------------------------------------------------
@@ -7763,15 +8057,62 @@ MK_API mk_status_t mk_chsp_decode(const uint8_t *data, size_t len, mk_chsp_page_
     return MK_OK;
 }
 
-MK_API mk_status_t mk_chsp_encode(
+typedef struct mk_chsp_encode_ctx {
+    const mk_chsp_page_t       *page;
+    mk_hybrid_recurrent_quant_t quant;
+    uint8_t                    *buf;
+    size_t                      mamba_base;
+    size_t                      mamba_layer_w;
+    size_t                      conv_el;
+    size_t                      conv_b;
+    size_t                      ssm_el;
+    size_t                      attn_base;
+    size_t                      attn_bytes;
+} mk_chsp_encode_ctx_t;
+
+static mk_status_t mk_chsp_encode_layer_task(size_t idx, void *arg) {
+    const mk_chsp_encode_ctx_t *c = (const mk_chsp_encode_ctx_t *)arg;
+    const mk_chsp_page_t *page = c->page;
+    if (idx < page->n_mamba_layers) {
+        const mk_chsp_mamba_layer_t *ml = &page->mamba_layers[idx];
+        uint8_t *dst = c->buf + c->mamba_base + idx * c->mamba_layer_w;
+        mk_status_t st = mk_write_f32_slice_direct(dst, ml->conv_state, c->conv_el);
+        if (st == MK_OK) {
+            st = mk_encode_recurrent_direct(dst + c->conv_b, ml->ssm_state, c->ssm_el, c->quant);
+        }
+        return st;
+    } else {
+        size_t aidx = idx - page->n_mamba_layers;
+        const mk_chsp_attn_layer_t *al = &page->attn_layers[aidx];
+        uint8_t *dst = c->buf + c->attn_base + aidx * (c->attn_bytes * 2u);
+        mk_status_t st = mk_hybrid_kv_validate_finite(
+            al->k_bytes, c->attn_bytes, page->header.kv_type,
+            page->envelope.n_pos, page->header.n_kv_heads, page->header.head_dim);
+        if (st == MK_OK) {
+            st = mk_hybrid_kv_validate_finite(
+                al->v_bytes, c->attn_bytes, page->header.kv_type,
+                page->envelope.n_pos, page->header.n_kv_heads, page->header.head_dim);
+        }
+        if (st != MK_OK) {
+            return st;
+        }
+        memcpy(dst, al->k_bytes, c->attn_bytes);
+        memcpy(dst + c->attn_bytes, al->v_bytes, c->attn_bytes);
+        return MK_OK;
+    }
+}
+
+MK_API mk_status_t mk_chsp_encode_parallel(
     const mk_chsp_page_t *page, mk_hybrid_recurrent_quant_t quant,
-    uint8_t **out_bytes, size_t *out_len) {
+    size_t n_threads, uint8_t **out_bytes, size_t *out_len) {
     size_t conv_el = 0u, ssm_el = 0u, attn_bytes = 0u, attn_fp32_pair_bytes = 0u;
-    mk_buf_t fh, payload, out;
-    mk_hybrid_envelope_t env;
+    size_t conv_b = 0u, ssm_b = 0u, mamba_layer_w = 0u;
+    size_t total_mamba_w = 0u, total_attn_w = 0u, last_hidden_b = 0u, payload_len = 0u;
     size_t header_bytes = 0u, total = 0u;
     size_t exp_mamba_el = 0u, exp_mamba_layer = 0u, exp_total_mamba = 0u;
-    size_t exp_total_attn = 0u, last_hidden_b = 0u, exp_total = 0u;
+    size_t exp_total_attn = 0u, exp_total = 0u;
+    uint8_t *buf = NULL;
+    mk_hybrid_envelope_t env;
     uint64_t f3[3];
     size_t i;
     mk_status_t st;
@@ -7813,11 +8154,23 @@ MK_API mk_status_t mk_chsp_encode(
         page->last_hidden_len != (size_t)page->header.hidden) {
         return MK_ERR_BAD_HEADER;
     }
+    for (i = 0u; i < page->n_mamba_layers; ++i) {
+        const mk_chsp_mamba_layer_t *ml = &page->mamba_layers[i];
+        if (ml->conv_len != conv_el || ml->ssm_len != ssm_el ||
+            (conv_el > 0u && ml->conv_state == NULL) ||
+            (ssm_el > 0u && ml->ssm_state == NULL)) {
+            return MK_ERR_BAD_HEADER;
+        }
+    }
+    for (i = 0u; i < page->n_attn_layers; ++i) {
+        const mk_chsp_attn_layer_t *al = &page->attn_layers[i];
+        if (al->kv_bytes_len != attn_bytes || al->k_bytes == NULL || al->v_bytes == NULL) {
+            return MK_ERR_BAD_HEADER;
+        }
+    }
 
-    /* Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating payload buffers. */
+    /* Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating the output buffer. */
     {
-        size_t conv_b = 0u, ssm_b = 0u, mamba_layer_w = 0u;
-        size_t total_mamba_w = 0u, total_attn_w = 0u, pre_payload = 0u;
         size_t fh_len_pre = MK_CHSP_FIXED_HEADER_BYTES
                             + (size_t)page->header.position_contract_len
                             + (size_t)page->header.layer_pattern_len;
@@ -7845,9 +8198,9 @@ MK_API mk_status_t mk_chsp_encode(
             st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &last_hidden_b);
         }
         if (st == MK_OK) {
-            if (!mk_add_size(total_mamba_w, total_attn_w, &pre_payload) ||
-                !mk_add_size(pre_payload, last_hidden_b, &pre_payload) ||
-                !mk_add_size(header_bytes, pre_payload, &total)) {
+            if (!mk_add_size(total_mamba_w, total_attn_w, &payload_len) ||
+                !mk_add_size(payload_len, last_hidden_b, &payload_len) ||
+                !mk_add_size(header_bytes, payload_len, &total)) {
                 st = MK_ERR_OVERFLOW;
             } else if (total > MK_MAX_PAGE_BYTES) {
                 st = MK_ERR_SIZE_LIMIT;
@@ -7882,12 +8235,25 @@ MK_API mk_status_t mk_chsp_encode(
         }
     }
 
-    memset(&fh, 0, sizeof(fh));
-    memset(&payload, 0, sizeof(payload));
-    memset(&out, 0, sizeof(out));
+    /* Single upfront allocation for the complete CHSP page. */
+    buf = (uint8_t *)malloc(total);
+    if (buf == NULL) {
+        return MK_ERR_ALLOC;
+    }
 
+    /* Write 152-byte common envelope directly. */
+    env = page->envelope;
+    memcpy(env.magic, "CHSP", 4u);
+    env.version = mk_hybrid_quant_version(quant);
+    env.flags = mk_hybrid_quant_flags(quant);
+    env.header_bytes = (uint32_t)header_bytes;
+    env.payload_bytes = (uint32_t)payload_len;
+    mk_hybrid_envelope_write_direct(buf, &env);
+
+    /* Write variable-length CHSP family header directly at offset 152. */
     {
         const mk_chsp_header_t *h = &page->header;
+        uint8_t *fp = buf + MK_HYBRID_ENVELOPE_BYTES;
         uint32_t u32s[13];
         u32s[0]  = h->hidden;          u32s[1]  = h->n_mamba;
         u32s[2]  = h->n_attn;          u32s[3]  = h->n_heads;
@@ -7896,109 +8262,59 @@ MK_API mk_status_t mk_chsp_encode(
         u32s[8]  = h->ssm_inner_size;  u32s[9]  = h->ssm_n_groups;
         u32s[10] = h->ssm_state_size;  u32s[11] = h->ssm_n_heads;
         u32s[12] = h->ssm_head_dim;
-        for (i = 0u; i < 13u && st == MK_OK; ++i) {
-            st = mk_buf_push_u32(&fh, u32s[i]);
+        for (i = 0u; i < 13u; ++i) {
+            mk_write_u32_le(fp + i * 4u, u32s[i]);
         }
-        if (st == MK_OK) st = mk_buf_push_u8(&fh, h->kv_type);
-        if (st == MK_OK) st = mk_buf_push_u8(&fh, h->last_hidden_valid);
-        if (st == MK_OK) st = mk_buf_push_u16(&fh, h->position_contract_len);
-        if (st == MK_OK) st = mk_buf_push_u16(&fh, h->layer_pattern_len);
-        if (st == MK_OK) st = mk_buf_push_bytes(&fh, h->position_contract, h->position_contract_len);
-        if (st == MK_OK) st = mk_buf_push_bytes(&fh, h->layer_pattern, h->layer_pattern_len);
-    }
-
-    for (i = 0u; i < page->n_mamba_layers && st == MK_OK; ++i) {
-        const mk_chsp_mamba_layer_t *ml = &page->mamba_layers[i];
-        if (ml->conv_len != conv_el || ml->ssm_len != ssm_el) {
-            st = MK_ERR_BAD_HEADER;
-            break;
+        fp[52u] = h->kv_type;
+        fp[53u] = h->last_hidden_valid;
+        mk_write_u16_le(fp + 54u, h->position_contract_len);
+        mk_write_u16_le(fp + 56u, h->layer_pattern_len);
+        if (h->position_contract_len > 0u) {
+            memcpy(fp + MK_CHSP_FIXED_HEADER_BYTES, h->position_contract, h->position_contract_len);
         }
-        st = mk_buf_push_f32_slice(&payload, ml->conv_state, conv_el);
-        if (st == MK_OK) {
-            st = mk_buf_push_recurrent(&payload, ml->ssm_state, ssm_el, quant);
-        }
-    }
-    for (i = 0u; i < page->n_attn_layers && st == MK_OK; ++i) {
-        const mk_chsp_attn_layer_t *al = &page->attn_layers[i];
-        if (al->kv_bytes_len != attn_bytes || al->k_bytes == NULL || al->v_bytes == NULL) {
-            st = MK_ERR_BAD_HEADER;
-            break;
-        }
-        st = mk_hybrid_kv_validate_finite(al->k_bytes, attn_bytes, page->header.kv_type,
-                                          page->envelope.n_pos, page->header.n_kv_heads,
-                                          page->header.head_dim);
-        if (st == MK_OK) {
-            st = mk_hybrid_kv_validate_finite(al->v_bytes, attn_bytes, page->header.kv_type,
-                                              page->envelope.n_pos, page->header.n_kv_heads,
-                                              page->header.head_dim);
-        }
-        if (st == MK_OK) st = mk_buf_push_bytes(&payload, al->k_bytes, attn_bytes);
-        if (st == MK_OK) st = mk_buf_push_bytes(&payload, al->v_bytes, attn_bytes);
-    }
-    if (st == MK_OK) {
-        st = mk_buf_push_f32_slice(&payload, page->last_hidden, page->last_hidden_len);
-    }
-
-    if (st == MK_OK) {
-        if (!mk_add_size(MK_HYBRID_ENVELOPE_BYTES, fh.len, &header_bytes) ||
-            !mk_add_size(header_bytes, payload.len, &total)) {
-            st = MK_ERR_OVERFLOW;
-        } else if (total > MK_MAX_PAGE_BYTES) {
-            st = MK_ERR_SIZE_LIMIT;
-        }
-    }
-    if (st == MK_OK) {
-        if (!mk_add_size(conv_el, ssm_el, &exp_mamba_el)) {
-            st = MK_ERR_OVERFLOW;
-        }
-    }
-    if (st == MK_OK) {
-        f3[0] = (uint64_t)exp_mamba_el; f3[1] = 4u;
-        st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &exp_mamba_layer);
-    }
-    if (st == MK_OK) {
-        f3[0] = (uint64_t)page->header.n_mamba; f3[1] = (uint64_t)exp_mamba_layer;
-        st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &exp_total_mamba);
-    }
-    if (st == MK_OK) {
-        f3[0] = (uint64_t)page->header.n_attn; f3[1] = (uint64_t)attn_fp32_pair_bytes;
-        st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &exp_total_attn);
-    }
-    if (st == MK_OK) {
-        f3[0] = (uint64_t)page->header.hidden; f3[1] = 4u;
-        st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &last_hidden_b);
-    }
-    if (st == MK_OK) {
-        if (!mk_add_size(header_bytes, exp_total_mamba, &exp_total) ||
-            !mk_add_size(exp_total, exp_total_attn, &exp_total) ||
-            !mk_add_size(exp_total, last_hidden_b, &exp_total)) {
-            st = MK_ERR_OVERFLOW;
-        } else if (exp_total > MK_MAX_PAGE_BYTES) {
-            st = MK_ERR_SIZE_LIMIT;
+        if (h->layer_pattern_len > 0u) {
+            memcpy(fp + MK_CHSP_FIXED_HEADER_BYTES + h->position_contract_len,
+                   h->layer_pattern, h->layer_pattern_len);
         }
     }
 
-    if (st == MK_OK) {
-        env = page->envelope;
-        memcpy(env.magic, "CHSP", 4u);
-        env.version = mk_hybrid_quant_version(quant);
-        env.flags = mk_hybrid_quant_flags(quant);
-        env.header_bytes = (uint32_t)header_bytes;
-        env.payload_bytes = (uint32_t)payload.len;
-        st = mk_hybrid_envelope_encode_into(&env, &out);
-        if (st == MK_OK) st = mk_buf_push_bytes(&out, fh.data, fh.len);
-        if (st == MK_OK) st = mk_buf_push_bytes(&out, payload.data, payload.len);
+    /* Encode all Mamba and Attention layers directly into disjoint slices. */
+    {
+        mk_chsp_encode_ctx_t cctx;
+        cctx.page = page;
+        cctx.quant = quant;
+        cctx.buf = buf;
+        cctx.mamba_base = header_bytes;
+        cctx.mamba_layer_w = mamba_layer_w;
+        cctx.conv_el = conv_el;
+        cctx.conv_b = conv_b;
+        cctx.ssm_el = ssm_el;
+        cctx.attn_base = header_bytes + total_mamba_w;
+        cctx.attn_bytes = attn_bytes;
+        st = mk_run_tasks_parallel(
+            page->n_mamba_layers + page->n_attn_layers, n_threads,
+            total_mamba_w + total_attn_w, mk_chsp_encode_layer_task, &cctx);
     }
 
-    free(fh.data);
-    free(payload.data);
+    if (st == MK_OK) {
+        st = mk_write_f32_slice_direct(
+            buf + header_bytes + total_mamba_w + total_attn_w,
+            page->last_hidden, page->last_hidden_len);
+    }
+
     if (st != MK_OK) {
-        free(out.data);
+        free(buf);
         return st;
     }
-    *out_bytes = out.data;
-    *out_len = out.len;
+    *out_bytes = buf;
+    *out_len = total;
     return MK_OK;
+}
+
+MK_API mk_status_t mk_chsp_encode(
+    const mk_chsp_page_t *page, mk_hybrid_recurrent_quant_t quant,
+    uint8_t **out_bytes, size_t *out_len) {
+    return mk_chsp_encode_parallel(page, quant, 0u, out_bytes, out_len);
 }
 
 /* ----------------------------------------------------------------------------

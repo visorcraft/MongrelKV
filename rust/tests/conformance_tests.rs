@@ -1727,3 +1727,269 @@ fn mkkv_generic_mla_scope9_roundtrip_and_negatives() {
     mut_vlen[MKKV_HEADER_BYTES + 12..MKKV_HEADER_BYTES + 16].copy_from_slice(&4u32.to_le_bytes());
     assert!(decode_mkkv_with_options(&mut_vlen, false).is_err());
 }
+
+#[test]
+fn parallel_direct_buffer_mhsp_chsp_encode_determinism_and_errors() {
+    // 1. Multi-layer MHSP page (12 layers, > 1 MiB -> exercises auto-parallel & forced thread counts)
+    let n_pos = 128u32;
+    let header = Qwen4Header {
+        hidden: 64,
+        n_layers: 12,
+        n_qsa: 3,
+        n_gdn: 9,
+        n_kv_heads: 2,
+        head_dim: 64,
+        idx_hd: 16,
+        idx_kpool: 16,
+        ple_index: 0,
+        hc: 1,
+        gdn_nk: 4,
+        gdn_nv: 8,
+        gdn_dk: 64,
+        gdn_dv: 64,
+        gdn_dconv: 4,
+        ple_conv_k: 4,
+        ple_ngram: 1,
+        vocab: 32000,
+        kv_type: Qwen4KvType::Q8_0,
+        has_mtp: 0,
+        enable_thinking: 0,
+        reserved: 0,
+    };
+    let mut tok_hist = Vec::with_capacity(n_pos as usize);
+    let mut tok_le = Vec::with_capacity(n_pos as usize * 4);
+    for i in 0..n_pos {
+        let t = ((i * 97 + 3) % header.vocab) as i32;
+        tok_hist.push(t);
+        tok_le.extend_from_slice(&(t as u32).to_le_bytes());
+    }
+    let envelope = HybridEnvelope::new_with_quant(
+        HybridFamily::Qwen4,
+        n_pos,
+        4096,
+        [0xA1; 32],
+        [0xB2; 32],
+        [0x00; 32],
+        sha256_bytes(&tok_le),
+        HybridRecurrentQuant::Int8Group32,
+    );
+    let kv_bytes = header.kv_tensor_bytes(n_pos).unwrap();
+    let ring_el = header.indexer_ring_elements().unwrap();
+    let n_pool = n_pos / header.idx_kpool;
+    let pooled_el = (n_pool * header.idx_hd) as usize;
+    let conv_el = header.gdn_conv_elements().unwrap();
+    let state_el = header.gdn_state_elements().unwrap();
+
+    let mut layers = Vec::with_capacity(header.n_layers as usize);
+    for i in 0..header.n_layers {
+        if i % 4 == 3 {
+            let mut k = vec![0u8; kv_bytes];
+            let mut v = vec![0u8; kv_bytes];
+            for off in (0..kv_bytes).step_by(34) {
+                k[off] = 0x00;
+                k[off + 1] = 0x3C;
+                v[off] = 0x00;
+                v[off + 1] = 0x3C;
+                for j in 0..32 {
+                    k[off + 2 + j] = ((i as usize + off + j) % 90) as u8;
+                    v[off + 2 + j] = ((i as usize * 3 + off + j) % 90) as u8;
+                }
+            }
+            layers.push(Qwen4LayerState {
+                row: Qwen4LayerRow {
+                    layer_id: i as u16,
+                    layer_type: MHSP_LAYER_TYPE_QSA,
+                    presence: MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+                    pool_stride: header.idx_kpool,
+                    n_pool,
+                    reserved: 0,
+                },
+                k_bytes: Some(k),
+                v_bytes: Some(v),
+                indexer: Some(Qwen4IndexerState {
+                    ring: (0..ring_el)
+                        .map(|j| ((j % 19) as i32 - 9) as f32 * 0.25)
+                        .collect(),
+                    pooled_keys: (0..pooled_el)
+                        .map(|j| ((j % 17) as i32 - 8) as f32 * 0.25)
+                        .collect(),
+                }),
+                gdn: None,
+            });
+        } else {
+            layers.push(Qwen4LayerState {
+                row: Qwen4LayerRow {
+                    layer_id: i as u16,
+                    layer_type: MHSP_LAYER_TYPE_GDN,
+                    presence: MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                    pool_stride: header.idx_kpool,
+                    n_pool,
+                    reserved: 0,
+                },
+                k_bytes: None,
+                v_bytes: None,
+                indexer: None,
+                gdn: Some(Qwen4GdnState {
+                    conv_state: Some(
+                        (0..conv_el)
+                            .map(|j| (((j + i as usize) % 21) as i32 - 10) as f32 * 0.1)
+                            .collect(),
+                    ),
+                    state: Some(
+                        (0..state_el)
+                            .map(|j| {
+                                if j % 97 == 0 {
+                                    0.0
+                                } else if j % 53 == 0 {
+                                    1e-8
+                                } else {
+                                    (((j * 7 + i as usize * 13) % 251) as i32 - 125) as f32 * 0.01
+                                }
+                            })
+                            .collect(),
+                    ),
+                }),
+            });
+        }
+    }
+    let page = Qwen4StatePage {
+        envelope,
+        header,
+        layers,
+        ple_conv: vec![0.0f32; 3 * 64],
+        tok_hist,
+        last_h_nextn: vec![0.0f32; 64],
+    };
+
+    for quant in [
+        HybridRecurrentQuant::Fp32,
+        HybridRecurrentQuant::Int8Group32,
+        HybridRecurrentQuant::Bf16,
+    ] {
+        let ref_bytes = page.encode_with_quant_threads(quant, 1).unwrap();
+        let ref_sha = sha256_hex(&ref_bytes);
+        let decoded = Qwen4StatePage::decode(&ref_bytes).unwrap();
+        assert_eq!(decoded.recurrent_quant().unwrap(), quant);
+
+        for threads in [2usize, 4, 8, 0] {
+            let par_bytes = page.encode_with_quant_threads(quant, threads).unwrap();
+            assert_eq!(sha256_hex(&par_bytes), ref_sha);
+            assert_eq!(par_bytes, ref_bytes);
+        }
+    }
+
+    // Fail-closed NaN error determinism across 1T vs 4T
+    let mut bad_page = page.clone();
+    bad_page.layers[8]
+        .gdn
+        .as_mut()
+        .unwrap()
+        .state
+        .as_mut()
+        .unwrap()[1234] = f32::NAN;
+    assert!(bad_page
+        .encode_with_quant_threads(HybridRecurrentQuant::Int8Group32, 1)
+        .is_err());
+    assert!(bad_page
+        .encode_with_quant_threads(HybridRecurrentQuant::Int8Group32, 4)
+        .is_err());
+
+    // 2. Multi-layer CHSP page (8 Mamba + 4 Attn layers): 1T vs 4T vs auto bit-exact parity
+    let chsp_header = CascadeHeader {
+        hidden: 64,
+        n_mamba: 8,
+        n_attn: 4,
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 64,
+        rope_dim: 0,
+        ssm_conv_kernel: 4,
+        ssm_inner_size: 64,
+        ssm_n_groups: 1,
+        ssm_state_size: 32,
+        ssm_n_heads: 4,
+        ssm_head_dim: 16,
+        kv_type: CascadeKvType::F16,
+        last_hidden_valid: 1,
+        position_contract: b"full_prefix_v1".to_vec(),
+        layer_pattern: b"MMMMMMMMAAAA".to_vec(),
+    };
+    let c_conv_el = chsp_header.conv_elements().unwrap();
+    let c_ssm_el = chsp_header.ssm_elements().unwrap();
+    let c_attn_b = chsp_header.attn_tensor_bytes(64).unwrap();
+    let chsp = CascadeStatePage {
+        envelope: HybridEnvelope::new_with_quant(
+            HybridFamily::Cascade,
+            64,
+            4096,
+            [0x33; 32],
+            [0x44; 32],
+            [0x00; 32],
+            [0x55; 32],
+            HybridRecurrentQuant::Int8Group32,
+        ),
+        header: chsp_header,
+        mamba_layers: (0..8usize)
+            .map(|i| CascadeMambaLayer {
+                conv_state: (0..c_conv_el)
+                    .map(|j| (((j + i) % 15) as i32 - 7) as f32 * 0.1)
+                    .collect(),
+                ssm_state: (0..c_ssm_el)
+                    .map(|j| (((j * 5 + i) % 211) as i32 - 105) as f32 * 0.02)
+                    .collect(),
+            })
+            .collect(),
+        attn_layers: (0..4)
+            .map(|_| CascadeAttnLayer {
+                k_bytes: vec![0u8; c_attn_b],
+                v_bytes: vec![0u8; c_attn_b],
+            })
+            .collect(),
+        last_hidden: vec![0.0f32; 64],
+    };
+
+    for quant in [
+        HybridRecurrentQuant::Fp32,
+        HybridRecurrentQuant::Int8Group32,
+        HybridRecurrentQuant::Bf16,
+    ] {
+        let ref_bytes = chsp.encode_with_quant_threads(quant, 1).unwrap();
+        let ref_sha = sha256_hex(&ref_bytes);
+        for threads in [2usize, 4, 0] {
+            let par_bytes = chsp.encode_with_quant_threads(quant, threads).unwrap();
+            assert_eq!(sha256_hex(&par_bytes), ref_sha);
+            assert_eq!(par_bytes, ref_bytes);
+        }
+    }
+
+    // 3. Re-encode every golden MHSP and CHSP positive conformance vector under 1T vs 4T
+    let conf = conformance_dir();
+    for (fname, is_mhsp) in [
+        ("positive/mhsp_v1.mhsp", true),
+        ("positive/mhsp_v2_int8_g32.mhsp", true),
+        ("positive/mhsp_v2_bf16.mhsp", true),
+        ("positive/chsp_v1.chsp", false),
+        ("positive/chsp_v2_int8_g32.chsp", false),
+        ("positive/chsp_v2_bf16.chsp", false),
+    ] {
+        let golden = fs::read(conf.join(fname)).unwrap();
+        let golden_sha = sha256_hex(&golden);
+        if is_mhsp {
+            let p = Qwen4StatePage::decode(&golden).unwrap();
+            let q = p.recurrent_quant().unwrap();
+            let b1 = p.encode_with_quant_threads(q, 1).unwrap();
+            let b4 = p.encode_with_quant_threads(q, 4).unwrap();
+            assert_eq!(sha256_hex(&b1), golden_sha, "{fname} 1T digest");
+            assert_eq!(sha256_hex(&b4), golden_sha, "{fname} 4T digest");
+            assert_eq!(b1, b4, "{fname} 1T vs 4T bytes");
+        } else {
+            let p = CascadeStatePage::decode(&golden).unwrap();
+            let q = p.recurrent_quant().unwrap();
+            let b1 = p.encode_with_quant_threads(q, 1).unwrap();
+            let b4 = p.encode_with_quant_threads(q, 4).unwrap();
+            assert_eq!(sha256_hex(&b1), golden_sha, "{fname} 1T digest");
+            assert_eq!(sha256_hex(&b4), golden_sha, "{fname} 4T digest");
+            assert_eq!(b1, b4, "{fname} 1T vs 4T bytes");
+        }
+    }
+}

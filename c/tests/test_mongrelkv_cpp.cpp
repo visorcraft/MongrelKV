@@ -259,6 +259,41 @@ void test_cpp_generic_mla_scope9() {
     mk_free(blob);
 }
 
+void test_cpp_parallel_direct_buffer_parity() {
+    constexpr uint32_t n_tokens = 16u;
+    constexpr uint16_t n_kv_heads = 2u;
+    constexpr uint16_t head_dim = 128u;
+    constexpr size_t n_layers = 8u;
+    constexpr size_t n_el = static_cast<size_t>(n_tokens) * n_kv_heads * head_dim;
+
+    std::vector<float> kbuf(n_el), vbuf(n_el);
+    for (size_t i = 0; i < n_el; ++i) {
+        kbuf[i] = std::sin(static_cast<float>(i) * 0.03f);
+        vbuf[i] = std::cos(static_cast<float>(i) * 0.05f);
+    }
+    mk_mkkv_layer_input_t inputs[n_layers];
+    for (size_t i = 0; i < n_layers; ++i) {
+        inputs[i].layer_id = static_cast<uint16_t>(i);
+        inputs[i].head_dim = head_dim;
+        inputs[i].is_global = 1u;
+        inputs[i].quant = (i == n_layers - 1) ? MK_MKKV_QUANT_INT8_G32 : MK_MKKV_QUANT_INT4_G32;
+        inputs[i].k_f32 = kbuf.data();
+        inputs[i].v_f32 = vbuf.data();
+    }
+    uint8_t *b1 = nullptr, *b4 = nullptr;
+    size_t l1 = 0, l4 = 0;
+    uint8_t s1[32], s4[32];
+    CPP_ASSERT(mk_mkkv_encode_v2_parallel(MK_SCOPE_GENERIC_GLOBAL, n_tokens, n_kv_heads,
+                                          inputs, n_layers, 0, 1u, &b1, &l1) == MK_OK);
+    CPP_ASSERT(mk_mkkv_encode_v2_parallel(MK_SCOPE_GENERIC_GLOBAL, n_tokens, n_kv_heads,
+                                          inputs, n_layers, 0, 4u, &b4, &l4) == MK_OK);
+    mk_sha256(b1, l1, s1);
+    mk_sha256(b4, l4, s4);
+    CPP_ASSERT(l1 == l4 && std::memcmp(s1, s4, 32) == 0 && std::memcmp(b1, b4, l1) == 0);
+    mk_free(b1);
+    mk_free(b4);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -276,6 +311,7 @@ int main(int argc, char **argv) {
     test_cpp_mkkv_v2_and_rope_and_hmac();
     test_cpp_generic_global_scope8();
     test_cpp_generic_mla_scope9();
+    test_cpp_parallel_direct_buffer_parity();
     test_cpp_conformance_fixtures(conf_dir);
     std::printf("C++17 tests: %s (%d failed)\n", (g_failed == 0) ? "PASS" : "FAIL", g_failed);
     return (g_failed == 0) ? 0 : 1;
