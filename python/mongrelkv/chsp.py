@@ -420,15 +420,30 @@ def encode_chsp(
             f"CHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
         )
 
-    payload = bytearray()
+    # Keep immutable inputs until the final join. Snapshot other buffers as
+    # they arrive, as bytearray.extend did, including views of mutable data.
+    chunks: List[Union[bytes, memoryview]] = []
+
+    def add(part: Union[bytes, memoryview]) -> None:
+        if isinstance(part, bytes) or (
+            isinstance(part, memoryview)
+            and isinstance(part.obj, bytes)
+            and part.c_contiguous
+            and part.ndim == 1
+            and part.itemsize == 1
+        ):
+            chunks.append(part)
+        else:
+            chunks.append(bytes(part))
+
     for idx, layer in enumerate(page.mamba_layers):
-        payload.extend(_pack_finite_f32(layer.conv_state, "CHSP conv state"))
+        add(_pack_finite_f32(layer.conv_state, "CHSP conv state"))
         if layer.ssm_state is not None:
-            payload.extend(quantize_recurrent_state(layer.ssm_state, quant))
+            add(quantize_recurrent_state(layer.ssm_state, quant))
         else:
             assert layer.raw_state_bytes is not None
             if quant == page.recurrent_quant:
-                payload.extend(layer.raw_state_bytes)
+                add(layer.raw_state_bytes)
             else:
                 restored = dequantize_recurrent_state(
                     layer.raw_state_bytes,
@@ -436,18 +451,18 @@ def encode_chsp(
                     page.recurrent_quant,
                     f"CHSP mamba layer {idx} ssm",
                 )
-                payload.extend(quantize_recurrent_state(restored, quant))
+                add(quantize_recurrent_state(restored, quant))
     for layer in page.attn_layers:
-        payload.extend(layer.k_bytes)
-        payload.extend(layer.v_bytes)
-    payload.extend(_pack_finite_f32(page.last_hidden, "CHSP last_hidden"))
+        add(layer.k_bytes)
+        add(layer.v_bytes)
+    add(_pack_finite_f32(page.last_hidden, "CHSP last_hidden"))
 
     env = HybridEnvelope(
         magic=CHSP_MAGIC,
         version=quant.wire_version,
         flags=quant.wire_flags,
         header_bytes=header_bytes,
-        payload_bytes=len(payload),
+        payload_bytes=sum(map(len, chunks)),
         n_pos=page.envelope.n_pos,
         tmax=page.envelope.tmax,
         model_fingerprint=page.envelope.model_fingerprint,
@@ -455,7 +470,7 @@ def encode_chsp(
         adapter_fingerprint=page.envelope.adapter_fingerprint,
         prefix_token_sha256=page.envelope.prefix_token_sha256,
     )
-    return env.encode() + family_header + bytes(payload)
+    return b"".join((env.encode(), family_header, *chunks))
 
 
 def parse_chsp(

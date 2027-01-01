@@ -2261,6 +2261,57 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
                 with self.assertRaises(MongrelKVValidationError):
                     resolve_max_decoded_bytes()
 
+    def test_mhsp_chsp_join_buffers_parity_and_mutable_view_safety(self):
+        from dataclasses import replace
+
+        # Verify byte-exact parity across bytes, memoryview(bytes), bytearray, and memoryview(bytearray)
+        # for both MHSP and CHSP across all 3 recurrent formats and lazy re-encodes.
+        mhsp_seed = _build_rust_parity_mhsp()
+        chsp_seed = _build_rust_parity_chsp()
+        for quant in HybridRecurrentQuant:
+            ref_m = encode_mhsp(mhsp_seed, quant)
+            lazy_m = parse_mhsp(ref_m, decode_recurrent_states=False)
+            # Replace layer buffers with sliced memoryview(bytes), bytearray, and memoryview(bytearray)
+            mut_layers = []
+            for layer in lazy_m.layers:
+                k = bytearray(layer.k_bytes) if layer.k_bytes is not None else None
+                v = (
+                    memoryview(bytearray(layer.v_bytes))
+                    if layer.v_bytes is not None
+                    else None
+                )
+                gdn = layer.gdn
+                if gdn is not None and gdn.raw_state_bytes is not None:
+                    raw_mv = memoryview(bytes(gdn.raw_state_bytes))
+                    gdn = replace(gdn, raw_state_bytes=raw_mv)
+                mut_layers.append(replace(layer, k_bytes=k, v_bytes=v, gdn=gdn))
+            mut_m = replace(lazy_m, layers=tuple(mut_layers))
+            self.assertEqual(encode_mhsp(mut_m, quant), ref_m)
+
+            ref_c = encode_chsp(chsp_seed, quant)
+            lazy_c = parse_chsp(ref_c, decode_recurrent_states=False)
+            mut_mamba = [
+                replace(
+                    ml,
+                    raw_state_bytes=memoryview(bytearray(ml.raw_state_bytes))
+                    if ml.raw_state_bytes is not None
+                    else None,
+                )
+                for ml in lazy_c.mamba_layers
+            ]
+            mut_attn = [
+                replace(
+                    al,
+                    k_bytes=bytearray(al.k_bytes),
+                    v_bytes=memoryview(bytes(al.v_bytes)),
+                )
+                for al in lazy_c.attn_layers
+            ]
+            mut_c = replace(
+                lazy_c, mamba_layers=tuple(mut_mamba), attn_layers=tuple(mut_attn)
+            )
+            self.assertEqual(encode_chsp(mut_c, quant), ref_c)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -695,30 +695,45 @@ def encode_mhsp(
             f"MHSP materialized FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
         )
 
-    payload = bytearray()
+    # Keep immutable inputs until the final join. Snapshot other buffers as
+    # they arrive, as bytearray.extend did, including views of mutable data.
+    chunks: List[Union[bytes, memoryview]] = []
+
+    def add(part: Union[bytes, memoryview]) -> None:
+        if isinstance(part, bytes) or (
+            isinstance(part, memoryview)
+            and isinstance(part.obj, bytes)
+            and part.c_contiguous
+            and part.ndim == 1
+            and part.itemsize == 1
+        ):
+            chunks.append(part)
+        else:
+            chunks.append(bytes(part))
+
     for layer in page.layers:
-        payload.extend(layer.row.encode())
+        add(layer.row.encode())
     for layer in page.layers:
         if layer.k_bytes is not None and layer.v_bytes is not None:
-            payload.extend(layer.k_bytes)
-            payload.extend(layer.v_bytes)
+            add(layer.k_bytes)
+            add(layer.v_bytes)
     for layer in page.layers:
         if layer.indexer is not None:
-            payload.extend(_pack_finite_f32(layer.indexer.ring, "MHSP indexer ring"))
-            payload.extend(
+            add(_pack_finite_f32(layer.indexer.ring, "MHSP indexer ring"))
+            add(
                 _pack_finite_f32(layer.indexer.pooled_keys, "MHSP pooled indexer keys")
             )
     for layer in page.layers:
         if layer.gdn is not None:
             if layer.gdn.conv_state is not None:
-                payload.extend(
+                add(
                     _pack_finite_f32(layer.gdn.conv_state, "MHSP GDN conv state")
                 )
             if layer.gdn.state is not None:
-                payload.extend(quantize_recurrent_state(layer.gdn.state, quant))
+                add(quantize_recurrent_state(layer.gdn.state, quant))
             elif layer.gdn.raw_state_bytes is not None:
                 if quant == page.recurrent_quant:
-                    payload.extend(layer.gdn.raw_state_bytes)
+                    add(layer.gdn.raw_state_bytes)
                 else:
                     restored = dequantize_recurrent_state(
                         layer.gdn.raw_state_bytes,
@@ -726,17 +741,17 @@ def encode_mhsp(
                         page.recurrent_quant,
                         f"MHSP layer {layer.row.layer_id} GDN state",
                     )
-                    payload.extend(quantize_recurrent_state(restored, quant))
-    payload.extend(_pack_finite_f32(page.ple_conv, "MHSP PLE conv state"))
-    payload.extend(np.ascontiguousarray(page.tok_hist, dtype="<i4").tobytes())
-    payload.extend(_pack_finite_f32(page.last_h_nextn, "MHSP last_h_nextn"))
+                    add(quantize_recurrent_state(restored, quant))
+    add(_pack_finite_f32(page.ple_conv, "MHSP PLE conv state"))
+    add(np.ascontiguousarray(page.tok_hist, dtype="<i4").tobytes())
+    add(_pack_finite_f32(page.last_h_nextn, "MHSP last_h_nextn"))
 
     env = HybridEnvelope(
         magic=MHSP_MAGIC,
         version=quant.wire_version,
         flags=quant.wire_flags,
         header_bytes=header_bytes,
-        payload_bytes=len(payload),
+        payload_bytes=sum(map(len, chunks)),
         n_pos=page.envelope.n_pos,
         tmax=page.envelope.tmax,
         model_fingerprint=page.envelope.model_fingerprint,
@@ -744,7 +759,7 @@ def encode_mhsp(
         adapter_fingerprint=page.envelope.adapter_fingerprint,
         prefix_token_sha256=page.envelope.prefix_token_sha256,
     )
-    return env.encode() + family_header + bytes(payload)
+    return b"".join((env.encode(), family_header, *chunks))
 
 
 def parse_mhsp(
