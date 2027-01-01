@@ -208,7 +208,7 @@ impl KvQuantKind {
     /// For v2-only FWHT variants returns `MKKV_QUANT_MIXED_V2` (`0xFF`, rejected in v1);
     /// prefer [`Self::try_as_v1_u8`].
     #[deprecated(
-        since = "1.1.0",
+        since = "1.2.0",
         note = "use try_as_v1_u8() for fallible v1 wire encoding; returns 0xFF sentinel for v2-only composite/FWHT kinds"
     )]
     pub const fn as_v1_u8(self) -> u8 {

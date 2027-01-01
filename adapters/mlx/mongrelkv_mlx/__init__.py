@@ -140,7 +140,7 @@ except ImportError:  # pragma: no cover - non-Apple CPU fallback without mlx/mlx
     MongrelKVGenerationArguments = None  # type: ignore[assignment,misc]
     MongrelKVResponseGenerator = None  # type: ignore[assignment,misc]
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "__version__",

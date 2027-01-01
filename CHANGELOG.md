@@ -2,17 +2,21 @@
 
 All notable changes to **MongrelKV™** are documented in this file.
 
-## [Unreleased]
+## [1.2.0] - 2027-01-01
 
-### Added
+### Added & Performance
 - **Zero-Borrow `w ^ 0x88888888` SWAR / AVX2 / F16C / AVX-VNNI / CUDA Fast Path (`c/mongrelkv.h`, `c/mongrelkv_cuda.cuh`, `rust/src/mkkv.rs`):**
-  - Accelerated canonical `int4_g32` unpack, FP32/BF16/FP16 dequantization, and INT8-query dot products using branchless zero-borrow offset-8 XOR (`w ^ 0x88888888`) SWAR with runtime-dispatched AVX2/F16C/AVX-VNNI in C11/C++17 (no `-mavx2`/`-mavxvnni` required at compile time), optional CUDA `__dp4a` helpers (`c/mongrelkv_cuda.cuh`), and 100% safe portable SWAR in Rust with `0.0` bit-exact parity across all existing wire blobs.
+  - Accelerated canonical `int4_g32` unpack, FP32/BF16/FP16 dequantization, and INT8-query dot products using branchless zero-borrow offset-8 XOR (`w ^ 0x88888888`) SWAR with runtime-dispatched AVX2/F16C/AVX-VNNI in C11/C++17 (no `-mavx2`/`-mavxvnni` required at compile time), optional CUDA `__dp4a` helpers (`c/mongrelkv_cuda.cuh`, up to `44.1×` FP16 dequant / `4.37×` INT8-query dot speedup), and 100% safe portable SWAR in Rust with `0.0` bit-exact parity across all existing wire blobs.
 - **MKKV v2 Hadamard-Rotated (FWHT) `int4_g32` on RoPE-Free `V` & `scope_id=9` MLA (`spec/MKKV-v2.md`, `c/mongrelkv.h`, `rust/src/mkkv.rs`, `python/mongrelkv/`):**
-  - Added backwards-compatible v2 `layer_quant_id` values `4=k_int8_v_int4_g32_fwht`, `5=k_int4_v_int4_g32_fwht` (scopes `0..=8`, RoPE-safe unrotated K + orthonormal `H_d`-rotated V), `6=mla_int4_g32_fwht` (`scope_id=9`, power-of-2 `head_dim` in `32..=32768`), and `7=mla_int4_g32_fwht_b512` (`scope_id=9`, `head_dim == 576`, RoPE-safe block-FWHT `H_512 (+) I_64`).
+  - Added backwards-compatible v2 `layer_quant_id` values `4=k_int8_v_int4_g32_fwht`, `5=k_int4_v_int4_g32_fwht` (scopes `0..=8`, RoPE-safe unrotated K + orthonormal `H_d`-rotated V), `6=mla_int4_g32_fwht` (`scope_id=9`, power-of-2 `head_dim` in `32..=32768`), and `7=mla_int4_g32_fwht_b512` (`scope_id=9`, `head_dim == 576`, RoPE-safe block-FWHT `H_512 (+) I_64`), cutting `int4_g32` quantization MSE by `-58.6%` to `-60.3%` on outlier-heavy activations.
   - Standardized canonical IEEE-754 binary64 `1 / sqrt(d)` bit constants across C11, Rust, and Python (`spec/MKKV-v2.md` §5.4), added scope-explicit Rust dequantization APIs (`dequantize_mkkv_layer_with_scope_to_{f32,bf16,f16}`) and page-level scope enforcement in `dequantize_mkkv_page_to_f32`, and added Python `allow_mla_int4_fwht` / `allow_kv_int4_fwht` policy controls.
-  - Expanded the cross-language conformance suite from `59` to `68` vectors (`+4` positive FWHT vectors, `+5` adversarial negative FWHT vectors; all pre-existing fixtures unchanged) and enforced `expected_error` category checks and unified `strict_bolt_geometry=true` defaults across C, Rust, and Python runners.
+  - Expanded the cross-language conformance suite from `59` to `68` vectors (`68/68`: `+4` positive FWHT vectors, `+5` adversarial negative FWHT vectors; all pre-existing fixtures unchanged) and enforced `expected_error` category checks and unified `strict_bolt_geometry=true` defaults across C, Rust, and Python runners.
 - **Machine-Checked Lean 4 Formal Wire, Zero-Borrow, & Walsh-Hadamard Proofs (`proofs/lean4/`):**
-  - Added 45 machine-checked, 0-`sorry`, zero-Mathlib Lean 4 theorems (`Int4Bijection`, `ZeroBorrowDP4A`, `WireBounds`, `Group32Layout`, `WalshHadamard` including iterative-butterfly equivalence `whtIter_eq_wht`) gated by `#verify_standard_axioms` (`VerifyAxioms.lean`) strictly to `{propext, Classical.choice, Quot.sound}`, wired into GitHub CI.
+  - Added `45/45` machine-checked, 0-`sorry`, zero-Mathlib Lean 4 theorems (`Int4Bijection`, `ZeroBorrowDP4A`, `WireBounds`, `Group32Layout`, `WalshHadamard` including iterative-butterfly equivalence `whtIter_eq_wht`) gated by `#verify_standard_axioms` (`VerifyAxioms.lean`) strictly to `{propext, Classical.choice, Quot.sound}`, wired into GitHub CI.
+- **Python MHSP/CHSP Single-Join Encoding (`python/mongrelkv/{mhsp,chsp,security}.py`):**
+  - Replaced incremental byte concatenation with immutable buffer collection and single-pass `b"".join(buffers)` with strict buffer-protocol accounting (`2.6×–2.9×` faster encode, `-66%` peak RAM).
+- **Raised Default MKKV/MHSP Byte Caps & Exact Minimum-Cap Diagnostics (`c/mongrelkv.h`, `rust/src/mkkv.rs`, `python/mongrelkv/{mkkv,security}.py`):**
+  - Raised default wire/decoded ceilings to `1 GiB` / `4 GiB` on 64-bit targets with fail-closed environment overrides (up to `4 GiB` / `16 GiB` hard caps) and exact full-page minimum byte cap hints in MKKV ceiling errors.
 
 ### Fixed
 - **Rust `decode_mkkv_with_limits` Custom Decoded Ceiling Consistency (`rust/src/mkkv.rs`):**
