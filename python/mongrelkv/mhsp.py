@@ -29,6 +29,74 @@ from .security import (
     validate_recurrent_state_bytes,
 )
 
+try:
+    from .security import (
+        snapshot_immutable_wire_chunk,
+        validate_raw_wire_buffer,
+    )
+except ImportError:  # pragma: no cover - compare_codec.py loads mhsp.py against base security.py
+
+    def validate_raw_wire_buffer(
+        raw: Union[bytes, bytearray, memoryview],
+        expected_bytes: int,
+        what: str = "wire buffer",
+    ) -> None:
+        try:
+            mv = memoryview(raw)
+        except (TypeError, ValueError) as exc:
+            raise MongrelKVValidationError(
+                f"{what} must export an active buffer"
+            ) from exc
+        try:
+            if not mv.c_contiguous:
+                raise MongrelKVValidationError(f"{what} buffer must be C-contiguous")
+            if mv.ndim != 1 or mv.itemsize != 1:
+                raise MongrelKVValidationError(
+                    f"{what} buffer must be a 1D byte buffer (got ndim={mv.ndim}, itemsize={mv.itemsize})"
+                )
+            if mv.nbytes != expected_bytes:
+                raise MongrelKVValidationError(
+                    f"{what} length {mv.nbytes} != expected {expected_bytes}"
+                )
+        finally:
+            mv.release()
+
+    def snapshot_immutable_wire_chunk(
+        part: Union[bytes, bytearray, memoryview],
+    ) -> Tuple[Union[bytes, memoryview], int]:
+        if type(part) is bytes:
+            return part, len(part)
+        if type(part) is memoryview:
+            try:
+                if (
+                    type(part.obj) is bytes
+                    and part.c_contiguous
+                    and part.ndim == 1
+                    and part.itemsize == 1
+                ):
+                    return part, part.nbytes
+            except ValueError as exc:
+                raise MongrelKVValidationError(
+                    "Wire buffer chunk memoryview has been released"
+                ) from exc
+        try:
+            mv = memoryview(part)
+        except (TypeError, ValueError) as exc:
+            raise MongrelKVValidationError(
+                "Wire buffer chunk must export an active buffer"
+            ) from exc
+        try:
+            if not mv.c_contiguous:
+                raise MongrelKVValidationError("Wire buffer chunk must be C-contiguous")
+            if mv.ndim != 1 or mv.itemsize != 1:
+                raise MongrelKVValidationError(
+                    f"Wire buffer chunk must be a 1D byte buffer (got ndim={mv.ndim}, itemsize={mv.itemsize})"
+                )
+            raw_bytes = mv.tobytes()
+        finally:
+            mv.release()
+        return raw_bytes, len(raw_bytes)
+
 MHSP_FIXED_HEADER_FMT = "<18IBBBB"
 MHSP_FIXED_HEADER_BYTES = struct.calcsize(MHSP_FIXED_HEADER_FMT)  # 76
 MHSP_LAYER_ROW_FMT = "<HBBIII"
@@ -434,10 +502,12 @@ class Qwen4StatePage:
                     )
                 if has_kv:
                     assert layer.k_bytes is not None and layer.v_bytes is not None
-                    if len(layer.k_bytes) != kv_bytes or len(layer.v_bytes) != kv_bytes:
-                        raise MongrelKVValidationError(
-                            f"MHSP layer {row.layer_id} K/V byte length mismatch"
-                        )
+                    validate_raw_wire_buffer(
+                        layer.k_bytes, kv_bytes, f"MHSP layer {row.layer_id} K"
+                    )
+                    validate_raw_wire_buffer(
+                        layer.v_bytes, kv_bytes, f"MHSP layer {row.layer_id} V"
+                    )
                     if check_kv_bytes:
                         validate_hybrid_kv_bytes(
                             layer.k_bytes,
@@ -511,11 +581,11 @@ class Qwen4StatePage:
                         exp_state_bytes = rquant.encoded_byte_len(
                             state_el, f"MHSP layer {row.layer_id} GDN state"
                         )
-                        if len(layer.gdn.raw_state_bytes) != exp_state_bytes:
-                            raise MongrelKVValidationError(
-                                f"MHSP layer {row.layer_id} raw_state_bytes length "
-                                f"{len(layer.gdn.raw_state_bytes)} != {exp_state_bytes}"
-                            )
+                        validate_raw_wire_buffer(
+                            layer.gdn.raw_state_bytes,
+                            exp_state_bytes,
+                            f"MHSP layer {row.layer_id} raw_state_bytes",
+                        )
                         if check_kv_bytes:
                             validate_recurrent_state_bytes(
                                 layer.gdn.raw_state_bytes,
@@ -695,30 +765,42 @@ def encode_mhsp(
             f"MHSP materialized FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
         )
 
-    payload = bytearray()
+    # Keep exact immutable `bytes` (and 1D C-contiguous byte views over exact `bytes`)
+    # until the final join; snapshot all other buffer exporters via the buffer protocol
+    # (never via Python-level `bytes()` / `__bytes__` or custom `__len__`).
+    expected_payload_bytes = total - header_bytes
+    chunks: List[Union[bytes, memoryview]] = []
+    payload_bytes = 0
+
+    def add(part: Union[bytes, bytearray, memoryview]) -> None:
+        nonlocal payload_bytes
+        chunk, chunk_nbytes = snapshot_immutable_wire_chunk(part)
+        chunks.append(chunk)
+        payload_bytes += chunk_nbytes
+
     for layer in page.layers:
-        payload.extend(layer.row.encode())
+        add(layer.row.encode())
     for layer in page.layers:
         if layer.k_bytes is not None and layer.v_bytes is not None:
-            payload.extend(layer.k_bytes)
-            payload.extend(layer.v_bytes)
+            add(layer.k_bytes)
+            add(layer.v_bytes)
     for layer in page.layers:
         if layer.indexer is not None:
-            payload.extend(_pack_finite_f32(layer.indexer.ring, "MHSP indexer ring"))
-            payload.extend(
+            add(_pack_finite_f32(layer.indexer.ring, "MHSP indexer ring"))
+            add(
                 _pack_finite_f32(layer.indexer.pooled_keys, "MHSP pooled indexer keys")
             )
     for layer in page.layers:
         if layer.gdn is not None:
             if layer.gdn.conv_state is not None:
-                payload.extend(
+                add(
                     _pack_finite_f32(layer.gdn.conv_state, "MHSP GDN conv state")
                 )
             if layer.gdn.state is not None:
-                payload.extend(quantize_recurrent_state(layer.gdn.state, quant))
+                add(quantize_recurrent_state(layer.gdn.state, quant))
             elif layer.gdn.raw_state_bytes is not None:
                 if quant == page.recurrent_quant:
-                    payload.extend(layer.gdn.raw_state_bytes)
+                    add(layer.gdn.raw_state_bytes)
                 else:
                     restored = dequantize_recurrent_state(
                         layer.gdn.raw_state_bytes,
@@ -726,17 +808,22 @@ def encode_mhsp(
                         page.recurrent_quant,
                         f"MHSP layer {layer.row.layer_id} GDN state",
                     )
-                    payload.extend(quantize_recurrent_state(restored, quant))
-    payload.extend(_pack_finite_f32(page.ple_conv, "MHSP PLE conv state"))
-    payload.extend(np.ascontiguousarray(page.tok_hist, dtype="<i4").tobytes())
-    payload.extend(_pack_finite_f32(page.last_h_nextn, "MHSP last_h_nextn"))
+                    add(quantize_recurrent_state(restored, quant))
+    add(_pack_finite_f32(page.ple_conv, "MHSP PLE conv state"))
+    add(np.ascontiguousarray(page.tok_hist, dtype="<i4").tobytes())
+    add(_pack_finite_f32(page.last_h_nextn, "MHSP last_h_nextn"))
+
+    if payload_bytes != expected_payload_bytes:
+        raise MongrelKVValidationError(
+            f"MHSP encoded payload size {payload_bytes} != precomputed geometry {expected_payload_bytes}"
+        )
 
     env = HybridEnvelope(
         magic=MHSP_MAGIC,
         version=quant.wire_version,
         flags=quant.wire_flags,
         header_bytes=header_bytes,
-        payload_bytes=len(payload),
+        payload_bytes=payload_bytes,
         n_pos=page.envelope.n_pos,
         tmax=page.envelope.tmax,
         model_fingerprint=page.envelope.model_fingerprint,
@@ -744,7 +831,7 @@ def encode_mhsp(
         adapter_fingerprint=page.envelope.adapter_fingerprint,
         prefix_token_sha256=page.envelope.prefix_token_sha256,
     )
-    return env.encode() + family_header + bytes(payload)
+    return b"".join((env.encode(), family_header, *chunks))
 
 
 def parse_mhsp(

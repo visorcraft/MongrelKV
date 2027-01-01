@@ -303,10 +303,7 @@ def bf16_bytes_to_f32(
 ) -> np.ndarray:
     """Decode BF16 LE bytes into FP32 array, rejecting any NaN/Inf."""
     expected_elems = math.prod(shape)
-    if len(data) != expected_elems * 2:
-        raise MongrelKVValidationError(
-            f"BF16 buffer length {len(data)} != expected {expected_elems * 2}"
-        )
+    validate_raw_wire_buffer(data, expected_elems * 2, "BF16 buffer")
     u16 = np.frombuffer(data, dtype="<u2")
     if np.any((u16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
         raise MongrelKVValidationError("BF16 payload contains non-finite value")
@@ -362,6 +359,73 @@ def encode_hybrid_kv_tensor(arr: np.ndarray, kv_type: Union[int, IntEnum]) -> by
     return out.tobytes()
 
 
+def validate_raw_wire_buffer(
+    raw: Union[bytes, bytearray, memoryview],
+    expected_bytes: int,
+    what: str = "wire buffer",
+) -> None:
+    """Validate that `raw` exports a 1D C-contiguous byte buffer of exact byte length `expected_bytes`."""
+    try:
+        mv = memoryview(raw)
+    except (TypeError, ValueError) as exc:
+        raise MongrelKVValidationError(
+            f"{what} must export an active buffer"
+        ) from exc
+    try:
+        if not mv.c_contiguous:
+            raise MongrelKVValidationError(f"{what} buffer must be C-contiguous")
+        if mv.ndim != 1 or mv.itemsize != 1:
+            raise MongrelKVValidationError(
+                f"{what} buffer must be a 1D byte buffer (got ndim={mv.ndim}, itemsize={mv.itemsize})"
+            )
+        if mv.nbytes != expected_bytes:
+            raise MongrelKVValidationError(
+                f"{what} length {mv.nbytes} != expected {expected_bytes}"
+            )
+    finally:
+        mv.release()
+
+
+def snapshot_immutable_wire_chunk(
+    part: Union[bytes, bytearray, memoryview],
+) -> Tuple[Union[bytes, memoryview], int]:
+    """Retain exact `bytes` (or 1D C-contiguous byte views over exact `bytes`) without copying;
+    snapshot all other buffer exporters directly via `memoryview.tobytes()` (bypassing custom
+    `__bytes__` and `__len__` overrides) and return `(chunk, exact_nbytes)`."""
+    if type(part) is bytes:
+        return part, len(part)
+    if type(part) is memoryview:
+        try:
+            if (
+                type(part.obj) is bytes
+                and part.c_contiguous
+                and part.ndim == 1
+                and part.itemsize == 1
+            ):
+                return part, part.nbytes
+        except ValueError as exc:
+            raise MongrelKVValidationError(
+                "Wire buffer chunk memoryview has been released"
+            ) from exc
+    try:
+        mv = memoryview(part)
+    except (TypeError, ValueError) as exc:
+        raise MongrelKVValidationError(
+            "Wire buffer chunk must export an active buffer"
+        ) from exc
+    try:
+        if not mv.c_contiguous:
+            raise MongrelKVValidationError("Wire buffer chunk must be C-contiguous")
+        if mv.ndim != 1 or mv.itemsize != 1:
+            raise MongrelKVValidationError(
+                f"Wire buffer chunk must be a 1D byte buffer (got ndim={mv.ndim}, itemsize={mv.itemsize})"
+            )
+        raw_bytes = mv.tobytes()
+    finally:
+        mv.release()
+    return raw_bytes, len(raw_bytes)
+
+
 def validate_hybrid_kv_bytes(
     raw: Union[bytes, bytearray, memoryview],
     kv_type: Union[int, IntEnum],
@@ -375,10 +439,7 @@ def validate_hybrid_kv_bytes(
         raise MongrelKVValidationError(f"Unsupported hybrid kv_type {kv_type}")
     if int(kv_type) == 0:
         exp_bytes = n_pos * n_kv_heads * head_dim * 2
-        if len(raw) != exp_bytes:
-            raise MongrelKVValidationError(
-                f"Hybrid F16 KV length {len(raw)} != expected {exp_bytes}"
-            )
+        validate_raw_wire_buffer(raw, exp_bytes, "Hybrid F16 KV")
         u16 = np.frombuffer(raw, dtype="<u2")
         if np.any((u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
             raise MongrelKVValidationError("Hybrid F16 KV contains non-finite value")
@@ -389,10 +450,7 @@ def validate_hybrid_kv_bytes(
         )
     n_blocks = n_pos * n_kv_heads * (head_dim // 32)
     exp_bytes = n_blocks * 34
-    if len(raw) != exp_bytes:
-        raise MongrelKVValidationError(
-            f"Hybrid Q8_0 KV length {len(raw)} != expected {exp_bytes}"
-        )
+    validate_raw_wire_buffer(raw, exp_bytes, "Hybrid Q8_0 KV")
     buf = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, 34)
     # In LE IEEE-754 binary16, exponent bits 0x7C00 live exclusively in byte 1.
     if np.any((buf[:, 1] & np.uint8(0x7C)) == np.uint8(0x7C)):
@@ -410,10 +468,7 @@ def decode_hybrid_kv_tensor(
         raise MongrelKVValidationError(f"Invalid hybrid KV shape {shape}")
     if int(kv_type) == 0:  # F16
         exp_bytes = n_pos * n_kv_heads * head_dim * 2
-        if len(raw) != exp_bytes:
-            raise MongrelKVValidationError(
-                f"Hybrid F16 KV length {len(raw)} != expected {exp_bytes}"
-            )
+        validate_raw_wire_buffer(raw, exp_bytes, "Hybrid F16 KV")
         u16 = np.frombuffer(raw, dtype="<u2")
         if np.any((u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
             raise MongrelKVValidationError("Hybrid F16 KV contains non-finite value")
@@ -426,10 +481,7 @@ def decode_hybrid_kv_tensor(
         )
     n_blocks = n_pos * n_kv_heads * (head_dim // 32)
     exp_bytes = n_blocks * 34
-    if len(raw) != exp_bytes:
-        raise MongrelKVValidationError(
-            f"Hybrid Q8_0 KV length {len(raw)} != expected {exp_bytes}"
-        )
+    validate_raw_wire_buffer(raw, exp_bytes, "Hybrid Q8_0 KV")
     buf = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, 34)
     scales_u16 = np.ascontiguousarray(buf[:, :2]).view("<u2").reshape(-1)
     if np.any((scales_u16 & np.uint16(0x7C00)) == np.uint16(0x7C00)):
@@ -533,10 +585,7 @@ def _validate_f32_bytes_finite(
     if n_elements < 0:
         raise MongrelKVValidationError(f"{what} negative element count {n_elements}")
     exp_len = n_elements * 4
-    if len(raw) != exp_len:
-        raise MongrelKVValidationError(
-            f"{what} length {len(raw)} != expected {exp_len}"
-        )
+    validate_raw_wire_buffer(raw, exp_len, what)
     if n_elements == 0:
         return
     u32 = np.frombuffer(raw, dtype="<u4")
@@ -554,10 +603,7 @@ def validate_recurrent_state_bytes(
     if not isinstance(quant, HybridRecurrentQuant):
         raise MongrelKVValidationError(f"Unsupported recurrent quant {quant!r}")
     exp_len = quant.encoded_byte_len(n_elements, what)
-    if len(raw) != exp_len:
-        raise MongrelKVValidationError(
-            f"{what} length {len(raw)} != expected {exp_len} for {quant.label}"
-        )
+    validate_raw_wire_buffer(raw, exp_len, f"{what} ({quant.label})")
     if n_elements == 0:
         return
     if quant == HybridRecurrentQuant.FP32:
@@ -633,10 +679,7 @@ def dequantize_recurrent_state(
     if not isinstance(quant, HybridRecurrentQuant):
         raise MongrelKVValidationError(f"Unsupported recurrent quant {quant!r}")
     exp_len = quant.encoded_byte_len(n_elements, what)
-    if len(raw) != exp_len:
-        raise MongrelKVValidationError(
-            f"{what} length {len(raw)} != expected {exp_len} for {quant.label}"
-        )
+    validate_raw_wire_buffer(raw, exp_len, f"{what} ({quant.label})")
     if n_elements == 0:
         return np.empty((0,), dtype=np.float32)
     if quant == HybridRecurrentQuant.FP32:

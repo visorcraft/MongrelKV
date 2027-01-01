@@ -27,6 +27,74 @@ from .security import (
     validate_recurrent_state_bytes,
 )
 
+try:
+    from .security import (
+        snapshot_immutable_wire_chunk,
+        validate_raw_wire_buffer,
+    )
+except ImportError:  # pragma: no cover - compare_codec.py loads chsp.py against base security.py
+
+    def validate_raw_wire_buffer(
+        raw: Union[bytes, bytearray, memoryview],
+        expected_bytes: int,
+        what: str = "wire buffer",
+    ) -> None:
+        try:
+            mv = memoryview(raw)
+        except (TypeError, ValueError) as exc:
+            raise MongrelKVValidationError(
+                f"{what} must export an active buffer"
+            ) from exc
+        try:
+            if not mv.c_contiguous:
+                raise MongrelKVValidationError(f"{what} buffer must be C-contiguous")
+            if mv.ndim != 1 or mv.itemsize != 1:
+                raise MongrelKVValidationError(
+                    f"{what} buffer must be a 1D byte buffer (got ndim={mv.ndim}, itemsize={mv.itemsize})"
+                )
+            if mv.nbytes != expected_bytes:
+                raise MongrelKVValidationError(
+                    f"{what} length {mv.nbytes} != expected {expected_bytes}"
+                )
+        finally:
+            mv.release()
+
+    def snapshot_immutable_wire_chunk(
+        part: Union[bytes, bytearray, memoryview],
+    ) -> Tuple[Union[bytes, memoryview], int]:
+        if type(part) is bytes:
+            return part, len(part)
+        if type(part) is memoryview:
+            try:
+                if (
+                    type(part.obj) is bytes
+                    and part.c_contiguous
+                    and part.ndim == 1
+                    and part.itemsize == 1
+                ):
+                    return part, part.nbytes
+            except ValueError as exc:
+                raise MongrelKVValidationError(
+                    "Wire buffer chunk memoryview has been released"
+                ) from exc
+        try:
+            mv = memoryview(part)
+        except (TypeError, ValueError) as exc:
+            raise MongrelKVValidationError(
+                "Wire buffer chunk must export an active buffer"
+            ) from exc
+        try:
+            if not mv.c_contiguous:
+                raise MongrelKVValidationError("Wire buffer chunk must be C-contiguous")
+            if mv.ndim != 1 or mv.itemsize != 1:
+                raise MongrelKVValidationError(
+                    f"Wire buffer chunk must be a 1D byte buffer (got ndim={mv.ndim}, itemsize={mv.itemsize})"
+                )
+            raw_bytes = mv.tobytes()
+        finally:
+            mv.release()
+        return raw_bytes, len(raw_bytes)
+
 CHSP_FIXED_HEADER_FMT = "<13IBBHH"
 CHSP_FIXED_HEADER_BYTES = struct.calcsize(CHSP_FIXED_HEADER_FMT)  # 58
 CHSP_MAX_LAYERS = 65536
@@ -324,11 +392,11 @@ class CascadeStatePage:
                         f"CHSP mamba layer {idx} ssm shape {layer.ssm_state.shape} != {exp_ssm_shape}"
                     )
             elif layer.raw_state_bytes is not None:
-                if len(layer.raw_state_bytes) != exp_ssm_bytes:
-                    raise MongrelKVValidationError(
-                        f"CHSP mamba layer {idx} raw_state_bytes length "
-                        f"{len(layer.raw_state_bytes)} != {exp_ssm_bytes}"
-                    )
+                validate_raw_wire_buffer(
+                    layer.raw_state_bytes,
+                    exp_ssm_bytes,
+                    f"CHSP mamba layer {idx} raw_state_bytes",
+                )
                 if check_kv_bytes:
                     validate_recurrent_state_bytes(
                         layer.raw_state_bytes,
@@ -343,10 +411,12 @@ class CascadeStatePage:
         n_pos = self.envelope.n_pos
         tensor_bytes = self.header.attn_tensor_bytes(n_pos)
         for idx, layer in enumerate(self.attn_layers):
-            if len(layer.k_bytes) != tensor_bytes or len(layer.v_bytes) != tensor_bytes:
-                raise MongrelKVValidationError(
-                    f"CHSP attn layer {idx} K/V length ({len(layer.k_bytes)}/{len(layer.v_bytes)}) != {tensor_bytes}"
-                )
+            validate_raw_wire_buffer(
+                layer.k_bytes, tensor_bytes, f"CHSP attn layer {idx} K"
+            )
+            validate_raw_wire_buffer(
+                layer.v_bytes, tensor_bytes, f"CHSP attn layer {idx} V"
+            )
             if check_kv_bytes:
                 validate_hybrid_kv_bytes(
                     layer.k_bytes,
@@ -420,15 +490,27 @@ def encode_chsp(
             f"CHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
         )
 
-    payload = bytearray()
+    # Keep exact immutable `bytes` (and 1D C-contiguous byte views over exact `bytes`)
+    # until the final join; snapshot all other buffer exporters via the buffer protocol
+    # (never via Python-level `bytes()` / `__bytes__` or custom `__len__`).
+    expected_payload_bytes = total - header_bytes
+    chunks: List[Union[bytes, memoryview]] = []
+    payload_bytes = 0
+
+    def add(part: Union[bytes, bytearray, memoryview]) -> None:
+        nonlocal payload_bytes
+        chunk, chunk_nbytes = snapshot_immutable_wire_chunk(part)
+        chunks.append(chunk)
+        payload_bytes += chunk_nbytes
+
     for idx, layer in enumerate(page.mamba_layers):
-        payload.extend(_pack_finite_f32(layer.conv_state, "CHSP conv state"))
+        add(_pack_finite_f32(layer.conv_state, "CHSP conv state"))
         if layer.ssm_state is not None:
-            payload.extend(quantize_recurrent_state(layer.ssm_state, quant))
+            add(quantize_recurrent_state(layer.ssm_state, quant))
         else:
             assert layer.raw_state_bytes is not None
             if quant == page.recurrent_quant:
-                payload.extend(layer.raw_state_bytes)
+                add(layer.raw_state_bytes)
             else:
                 restored = dequantize_recurrent_state(
                     layer.raw_state_bytes,
@@ -436,18 +518,23 @@ def encode_chsp(
                     page.recurrent_quant,
                     f"CHSP mamba layer {idx} ssm",
                 )
-                payload.extend(quantize_recurrent_state(restored, quant))
+                add(quantize_recurrent_state(restored, quant))
     for layer in page.attn_layers:
-        payload.extend(layer.k_bytes)
-        payload.extend(layer.v_bytes)
-    payload.extend(_pack_finite_f32(page.last_hidden, "CHSP last_hidden"))
+        add(layer.k_bytes)
+        add(layer.v_bytes)
+    add(_pack_finite_f32(page.last_hidden, "CHSP last_hidden"))
+
+    if payload_bytes != expected_payload_bytes:
+        raise MongrelKVValidationError(
+            f"CHSP encoded payload size {payload_bytes} != precomputed geometry {expected_payload_bytes}"
+        )
 
     env = HybridEnvelope(
         magic=CHSP_MAGIC,
         version=quant.wire_version,
         flags=quant.wire_flags,
         header_bytes=header_bytes,
-        payload_bytes=len(payload),
+        payload_bytes=payload_bytes,
         n_pos=page.envelope.n_pos,
         tmax=page.envelope.tmax,
         model_fingerprint=page.envelope.model_fingerprint,
@@ -455,7 +542,7 @@ def encode_chsp(
         adapter_fingerprint=page.envelope.adapter_fingerprint,
         prefix_token_sha256=page.envelope.prefix_token_sha256,
     )
-    return env.encode() + family_header + bytes(payload)
+    return b"".join((env.encode(), family_header, *chunks))
 
 
 def parse_chsp(
