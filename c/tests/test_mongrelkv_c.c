@@ -74,6 +74,38 @@ static void test_crypto_crc_sha_hmac_and_security(void) {
     uint32_t c2 = mk_crc32_update(mk_crc32(check_msg, 4u), check_msg + 4u, 5u);
     MK_ASSERT_EQ_U32(c1, 0xCBF43926u);
     MK_ASSERT_EQ_U32(c2, 0xCBF43926u);
+    MK_ASSERT_EQ_U32(mk_crc32(NULL, 0u), 0u);
+    MK_ASSERT_EQ_U32(mk_crc32_update(0x12345678u, NULL, 0u), 0x12345678u);
+
+    /* Exhaustive unaligned offset (0..7), length (0..63), and streaming parity vs bit-by-bit IEEE-802.3 reference. */
+    {
+        uint8_t buf[128];
+        size_t off, len, i;
+        for (i = 0u; i < sizeof(buf); ++i) {
+            buf[i] = (uint8_t)((i * 73u + 19u) ^ (i >> 2u));
+        }
+        for (off = 0u; off < 8u; ++off) {
+            for (len = 0u; len <= 63u; ++len) {
+                uint32_t ref = 0xFFFFFFFFu;
+                size_t k;
+                for (k = 0u; k < len; ++k) {
+                    int b;
+                    ref ^= (uint32_t)buf[off + k];
+                    for (b = 0; b < 8; ++b) {
+                        ref = (ref & 1u) ? (0xEDB88320u ^ (ref >> 1u)) : (ref >> 1u);
+                    }
+                }
+                ref ^= 0xFFFFFFFFu;
+                MK_ASSERT_EQ_U32(mk_crc32(buf + off, len), ref);
+                if (len > 1u) {
+                    size_t split = (len * 3u) / 7u;
+                    uint32_t inc = mk_crc32_update(0u, buf + off, split);
+                    inc = mk_crc32_update(inc, buf + off + split, len - split);
+                    MK_ASSERT_EQ_U32(inc, ref);
+                }
+            }
+        }
+    }
 
     /* SHA-256 NIST vectors: "" and "abc". */
     uint8_t digest[32];

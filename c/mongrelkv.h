@@ -926,6 +926,17 @@ MK_API void mk_confined_bundle_free(mk_confined_bundle_t *bundle);
 #define MK_HAS_X86_AVXVNNI_DISPATCH 0
 #endif
 
+#if !defined(MONGRELKV_DISABLE_HW_SIMD) && \
+    defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && \
+    (defined(__LITTLE_ENDIAN__) || \
+     (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+      __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+#define MK_HAS_ARM64_CRC32 1
+#include <arm_acle.h>
+#else
+#define MK_HAS_ARM64_CRC32 0
+#endif
+
 #if !defined(MONGRELKV_DISABLE_HW_SHA256) && \
     defined(__aarch64__) && \
     (defined(__LITTLE_ENDIAN__) || \
@@ -1324,9 +1335,10 @@ MK_API void mk_free(void *ptr) {
 }
 
 /* ----------------------------------------------------------------------------
- * IEEE 802.3 / ISO 3309 CRC32 (Slicing-by-8, thread-safe read-only LUT)
+ * IEEE 802.3 / ISO 3309 CRC32 (ARM64 HW __crc32d / Slicing-by-8 LUT fallback)
  * -------------------------------------------------------------------------- */
 
+#if !MK_HAS_ARM64_CRC32
 static const uint32_t MK_CRC32_T[8][256] = {
     {
         0x00000000u, 0x77073096u, 0xee0e612cu, 0x990951bau, 0x076dc419u, 0x706af48fu, 0xe963a535u, 0x9e6495a3u,
@@ -1601,6 +1613,7 @@ static const uint32_t MK_CRC32_T[8][256] = {
         0x2c8e0fffu, 0xe0240f61u, 0x6eab0882u, 0xa201081cu, 0xa8c40105u, 0x646e019bu, 0xeae10678u, 0x264b06e6u
     }
 };
+#endif
 
 MK_API uint32_t mk_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
     uint32_t c = crc ^ 0xFFFFFFFFu;
@@ -1608,6 +1621,37 @@ MK_API uint32_t mk_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
     if (data == NULL || len == 0u) {
         return crc;
     }
+#if MK_HAS_ARM64_CRC32
+    while (len > 0u && (((uintptr_t)p) & 7u) != 0u) {
+        c = __crc32b(c, *p);
+        ++p;
+        --len;
+    }
+    while (len >= 8u) {
+        uint64_t w;
+        memcpy(&w, p, sizeof(w));
+        c = __crc32d(c, w);
+        p += 8u;
+        len -= 8u;
+    }
+    if (len >= 4u) {
+        uint32_t w;
+        memcpy(&w, p, sizeof(w));
+        c = __crc32w(c, w);
+        p += 4u;
+        len -= 4u;
+    }
+    if (len >= 2u) {
+        uint16_t w;
+        memcpy(&w, p, sizeof(w));
+        c = __crc32h(c, w);
+        p += 2u;
+        len -= 2u;
+    }
+    if (len > 0u) {
+        c = __crc32b(c, *p);
+    }
+#else
     while (len >= 8u) {
         uint32_t lo = mk_read_u32_le(p) ^ c;
         uint32_t hi = mk_read_u32_le(p + 4u);
@@ -1627,6 +1671,7 @@ MK_API uint32_t mk_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
         ++p;
         --len;
     }
+#endif
     return c ^ 0xFFFFFFFFu;
 }
 
