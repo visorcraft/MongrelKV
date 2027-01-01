@@ -374,6 +374,37 @@ void test_cpp_zero_borrow_int4_swar_and_simd_parity() {
     CPP_ASSERT(std::memcmp(&score, &ref_score, sizeof(float)) == 0);
 }
 
+void test_cpp_hadamard_fwht_v_and_mla(const char *conf_dir) {
+    uint8_t *raw = nullptr;
+    size_t raw_len = 0;
+
+    /* Positive FWHT conformance fixtures */
+    CPP_ASSERT(mk_read_file_confined(conf_dir, "positive/mkkv_v2_fa_k8_v4_fwht.mkkv",
+                                     MK_MAX_PAGE_BYTES, &raw, &raw_len) == MK_OK);
+    mk_mkkv_page_t mp{};
+    CPP_ASSERT(mk_mkkv_parse(raw, raw_len, 1, &mp) == MK_OK);
+    CPP_ASSERT(mp.layers[0].quant == MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT);
+    CPP_ASSERT(mp.layers[3].quant == MK_MKKV_QUANT_INT8_G32);
+    mk_mkkv_page_free(&mp);
+    mk_free(raw);
+
+    CPP_ASSERT(mk_read_file_confined(conf_dir, "positive/mkkv_v2_mla_d576_int4_fwht_b512.mkkv",
+                                     MK_MAX_PAGE_BYTES, &raw, &raw_len) == MK_OK);
+    CPP_ASSERT(mk_mkkv_parse(raw, raw_len, 0, &mp) == MK_OK);
+    CPP_ASSERT(mp.scope == MK_SCOPE_GENERIC_MLA);
+    CPP_ASSERT(mp.layers[0].quant == MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512);
+    std::vector<float> dk(static_cast<size_t>(mp.n_tokens) * mp.n_kv_heads * mp.layers[0].head_dim);
+    CPP_ASSERT(mk_mkkv_dequantize_layer(&mp, 0, dk.data(), nullptr, dk.size()) == MK_OK);
+    mk_mkkv_page_free(&mp);
+    mk_free(raw);
+
+    /* Negative FWHT non-power-of-2 head_dim fails closed even with strict_bolt_geometry=0 */
+    CPP_ASSERT(mk_read_file_confined(conf_dir, "negative/mkkv_v2_fwht_non_pow2_hd.mkkv",
+                                     MK_MAX_PAGE_BYTES, &raw, &raw_len) == MK_OK);
+    CPP_ASSERT(mk_mkkv_parse(raw, raw_len, 0, &mp) == MK_ERR_BAD_HEADER);
+    mk_free(raw);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -393,6 +424,7 @@ int main(int argc, char **argv) {
     test_cpp_generic_mla_scope9();
     test_cpp_parallel_direct_buffer_parity();
     test_cpp_zero_borrow_int4_swar_and_simd_parity();
+    test_cpp_hadamard_fwht_v_and_mla(conf_dir);
     test_cpp_conformance_fixtures(conf_dir);
     std::printf("C++17 tests: %s (%d failed)\n", (g_failed == 0) ? "PASS" : "FAIL", g_failed);
     return (g_failed == 0) ? 0 : 1;

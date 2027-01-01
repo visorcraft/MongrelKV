@@ -17,11 +17,11 @@ Welcome to the documentation for **MongrelKV™**, the open-standard binary wire
 
 ## Conformance & Reference SDKs
 
-- [Conformance Suite](../conformance/README.md) — Machine-readable index (`conformance/vectors.json`) of all 59 positive, negative, security, RoPE, and numeric parity test vectors.
+- [Conformance Suite](../conformance/README.md) — Machine-readable index (`conformance/vectors.json`) of all 68 positive, negative, security, RoPE, and numeric parity test vectors.
 - **Rust crate (`rust/`):** Minimal-dependency `mongrelkv` crate (`rust-version = "1.87"`).
 - **Python package (`python/`):** Lightweight `mongrelkv` package and `mongrelkv-verify` CLI (`Python >= 3.10`).
-- **Single-header C11 / C++17 (`c/mongrelkv.h`):** Zero-dependency header-only codec, verifier, zero-borrow SWAR/AVX2/AVX-VNNI `int4_g32` fast path, and RoPE rebaser (plus optional CUDA device helpers in `c/mongrelkv_cuda.cuh`).
-- **Lean 4 Formal Proofs ([`proofs/lean4/`](../proofs/lean4/README.md)):** Machine-checked proofs (30/30 theorems, 0 `sorry`, build-enforced standard Lean core axiom gate) certifying `int4_g32` bijection, zero-borrow `w ^ 0x88888888` DP4A/SWAR & AVX2 `Int16` arithmetic, checked `UInt64` wire bounds, and abstract group-32 layout non-overlap.
+- **Single-header C11 / C++17 (`c/mongrelkv.h`):** Zero-dependency header-only codec, verifier, zero-borrow SWAR/AVX2/AVX-VNNI `int4_g32` fast path, canonical FP64 FWHT helpers, and RoPE rebaser (plus optional CUDA device helpers in `c/mongrelkv_cuda.cuh`).
+- **Lean 4 Formal Proofs ([`proofs/lean4/`](../proofs/lean4/README.md)):** Machine-checked proofs (45/45 theorems, 0 `sorry`, build-enforced standard Lean core axiom gate) certifying `int4_g32` bijection, zero-borrow `w ^ 0x88888888` DP4A/SWAR & AVX2 `Int16` arithmetic, checked `UInt64` wire bounds, abstract group-32 layout non-overlap, and Walsh-Hadamard orthogonality/involutivity/iterative-butterfly equivalence & MLA block-FWHT RoPE-tail invariance.
 
 ## Governance & Policies
 

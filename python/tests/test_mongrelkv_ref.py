@@ -2521,6 +2521,332 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
             with self.assertRaises(MongrelKVValidationError):
                 encode_mhsp(replace(base_m, layers=tuple(ml_bad)), HybridRecurrentQuant.FP32)
 
+    def test_mkkv_v2_hadamard_fwht_v_mla_parity_negatives_and_heavy_tail_snr(self):
+        from mongrelkv import (
+            MongrelKVLayer,
+            block_fwht_512_f32_last_dim,
+            dequantize_mkkv_layer_kv,
+            expected_mkkv_layer_kv_lengths,
+            fwht_f32_last_dim,
+            parse_mongrelkv_page_metadata,
+            quantize_mkkv_layer_kv,
+        )
+
+        # 1. Exact self-involutivity, orthogonality (Parseval), and bit-exact MLA RoPE tail
+        rng = np.random.default_rng(202701)
+        for d in (32, 64, 128, 256, 512):
+            x = rng.normal(0.0, 1.0, size=(3, 2, d)).astype(np.float32)
+            hx = fwht_f32_last_dim(x)
+            hhx = fwht_f32_last_dim(hx)
+            self.assertLess(float(np.max(np.abs(hhx - x))), 1e-5, f"d={d}")
+            # Parseval L2-norm preservation
+            norm_in = float(np.sum(x.astype(np.float64) ** 2))
+            norm_out = float(np.sum(hx.astype(np.float64) ** 2))
+            self.assertAlmostEqual(norm_in, norm_out, delta=norm_in * 1e-5)
+
+        x576 = rng.normal(0.0, 1.0, size=(2, 1, 576)).astype(np.float32)
+        x576[0, 0, 512] = np.float32(-0.0)
+        h576 = block_fwht_512_f32_last_dim(x576)
+        hh576 = block_fwht_512_f32_last_dim(h576)
+        self.assertLess(float(np.max(np.abs(hh576 - x576))), 1e-5)
+        # Decoupled 64d RoPE tail [512..576) MUST be bit-for-bit identical (including -0.0!)
+        np.testing.assert_array_equal(
+            h576[..., 512:].view(np.uint32), x576[..., 512:].view(np.uint32)
+        )
+
+        # 2. All 4 new v2 FWHT modes: encode -> decode (eager + lazy) + RoPE-safe unrotated K
+        n_tok = 4
+        layers_bolt = {
+            lid: (
+                rng.normal(0.0, 1.0, size=(n_tok, 2, 512)).astype(np.float32),
+                rng.normal(0.0, 1.0, size=(n_tok, 2, 512)).astype(np.float32),
+            )
+            for lid in (5, 11, 17, 23)
+        }
+        # 2a. K=int8_g32 + V=int4_g32_fwht (asymmetric k_data_len != v_data_len!)
+        blob_k8v4 = encode_mkkv_v2(
+            scope="fa_5_11_17_23",
+            n_tokens=n_tok,
+            layers_kv=layers_bolt,
+            layer_quants={
+                5: KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+                11: KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+                17: KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+                23: KvQuantKind.INT8_G32,
+            },
+            strict_bolt_geometry=True,
+        )
+        kd_l, vd_l, ks_l, vs_l = expected_mkkv_layer_kv_lengths(
+            "fa_5_11_17_23", KvQuantKind.K_INT8_V_INT4_G32_FWHT, n_tok, 2, 512
+        )
+        self.assertEqual((kd_l, vd_l, ks_l, vs_l), (4096, 2048, 256, 256))
+        p_k8v4 = parse_mkkv(blob_k8v4, strict_bolt_geometry=True, decode_tensors=True)
+        m_k8v4 = parse_mongrelkv_page_metadata(
+            blob_k8v4, strict_bolt_geometry=True, validate_numeric=True
+        )
+        m_k8v4.validate_numeric()
+        # K plane bytes on layer 5 MUST be bit-identical to unrotated int8_g32 (RoPE-rebase-safe!)
+        ref_k8_d, ref_k8_s = quantize_mkkv_tensor(layers_bolt[5][0], KvQuantKind.INT8_G32)
+        self.assertEqual(bytes(m_k8v4.layers[0].k_data), ref_k8_d)
+        self.assertEqual(bytes(m_k8v4.layers[0].k_scales_f16), ref_k8_s)
+        dk_lazy, dv_lazy = m_k8v4.layers[0].dequantize(n_tok, 2)
+        np.testing.assert_array_equal(dk_lazy, p_k8v4.layers[0].k)
+        np.testing.assert_array_equal(dv_lazy, p_k8v4.layers[0].v)
+        # Rebase K safely after decode
+        k_reb = rebase_partial_rope_keys(
+            p_k8v4.layers[0].k, delta_pos=32, rope_dim=128, rope_base=1_000_000.0
+        )
+        k_back = rebase_partial_rope_keys(
+            k_reb, delta_pos=-32, rope_dim=128, rope_base=1_000_000.0
+        )
+        self.assertLess(float(np.max(np.abs(k_back - p_k8v4.layers[0].k))), 1e-5)
+
+        # 2b. K=int4_g32 + V=int4_g32_fwht
+        blob_k4v4 = encode_mkkv_v2(
+            scope="fa_5_11_17_23",
+            n_tokens=n_tok,
+            layers_kv=layers_bolt,
+            layer_quants={lid: KvQuantKind.K_INT4_V_INT4_G32_FWHT for lid in (5, 11, 17, 23)},
+            strict_bolt_geometry=True,
+        )
+        m_k4v4 = parse_mongrelkv_page_metadata(
+            blob_k4v4, strict_bolt_geometry=True, validate_numeric=True
+        )
+        ref_k4_d, ref_k4_s = quantize_mkkv_tensor(layers_bolt[5][0], KvQuantKind.INT4_G32)
+        self.assertEqual(bytes(m_k4v4.layers[0].k_data), ref_k4_d)
+        self.assertEqual(bytes(m_k4v4.layers[0].k_scales_f16), ref_k4_s)
+
+        # 2c. MLA scope_id=9 (d=512 full FWHT & d=576 block H_512 (+) I_64) + security policy
+        mla512 = {0: (rng.normal(0.0, 1.0, size=(n_tok, 1, 512)).astype(np.float32), None)}
+        blob_m512 = encode_mkkv_v2(
+            scope="generic_mla",
+            n_tokens=n_tok,
+            layers_kv=mla512,
+            layer_quants={0: KvQuantKind.MLA_INT4_G32_FWHT},
+            n_kv_heads=1,
+        )
+        p_m512 = parse_mkkv(blob_m512, decode_tensors=True)
+        self.assertTrue(p_m512.is_mla)
+        self.assertIsNone(p_m512.layers[0].v)
+        # Policy: allow_mla_int4=False rejects FWHT unless allow_mla_int4_fwht=True,
+        # and allow_mla_int4_fwht=False rejects FWHT even when allow_mla_int4=True!
+        verify_page_security(blob_m512, p_m512, allow_mla_int4=True)
+        with self.assertRaises(MongrelKVSecurityError):
+            verify_page_security(blob_m512, p_m512, allow_mla_int4=False)
+        with self.assertRaises(MongrelKVSecurityError):
+            verify_page_security(
+                blob_m512, p_m512, allow_mla_int4=True, allow_mla_int4_fwht=False
+            )
+        verify_page_security(
+            blob_m512, p_m512, allow_mla_int4=False, allow_mla_int4_fwht=True
+        )
+        # Policy: allow_kv_int4_fwht=False rejects non-MLA V-FWHT (ids 4 & 5) fail-closed!
+        verify_page_security(blob_k8v4, p_k8v4, allow_kv_int4_fwht=True)
+        with self.assertRaises(MongrelKVSecurityError):
+            verify_page_security(blob_k8v4, p_k8v4, allow_kv_int4_fwht=False)
+        p_k4v4 = parse_mkkv(blob_k4v4, strict_bolt_geometry=True, decode_tensors=True)
+        with self.assertRaises(MongrelKVSecurityError):
+            verify_page_security(blob_k4v4, p_k4v4, allow_kv_int4_fwht=False)
+        # Scope-explicit MongrelKVLayer.dequantize rejects wrong-scope & mismatched eager V!
+        m_m512 = parse_mongrelkv_page_metadata(blob_m512, validate_numeric=True)
+        with self.assertRaises(MongrelKVValidationError):
+            m_m512.layers[0].dequantize(n_tok, 1, scope="generic_global")
+        dk_m_sc, dv_m_sc = m_m512.layers[0].dequantize(n_tok, 1, scope="generic_mla")
+        self.assertIsNone(dv_m_sc)
+        np.testing.assert_array_equal(dk_m_sc, p_m512.layers[0].k)
+        with self.assertRaises(MongrelKVValidationError):
+            MongrelKVLayer(
+                layer_id=0,
+                head_dim=32,
+                is_global=True,
+                quant=KvQuantKind.INT8_G32,
+                k=np.zeros((1, 1, 32), dtype=np.float32),
+                v=np.zeros((1, 1, 32), dtype=np.float32),
+            ).dequantize(1, 1, scope="generic_mla")
+        with self.assertRaises(MongrelKVValidationError):
+            MongrelKVLayer(
+                layer_id=0,
+                head_dim=32,
+                is_global=True,
+                quant=KvQuantKind.INT8_G32,
+                k=np.zeros((1, 1, 32), dtype=np.float32),
+                v=None,
+            ).dequantize(1, 1, scope="generic_global")
+
+        # Zero-token & zero-head rejection in quantize_mkkv_layer_kv for standard & FWHT quants!
+        for empty_shape in ((0, 1, 32), (1, 0, 32)):
+            z_arr = np.zeros(empty_shape, dtype=np.float32)
+            for q_std in (KvQuantKind.BF16, KvQuantKind.INT8_G32, KvQuantKind.INT4_G32):
+                with self.assertRaises(MongrelKVValidationError):
+                    quantize_mkkv_layer_kv(z_arr, z_arr, q_std, scope="generic_global")
+            for q_kv in (
+                KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+                KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+            ):
+                with self.assertRaises(MongrelKVValidationError):
+                    quantize_mkkv_layer_kv(z_arr, z_arr, q_kv, scope="generic_global")
+            with self.assertRaises(MongrelKVValidationError):
+                quantize_mkkv_layer_kv(
+                    z_arr, None, KvQuantKind.MLA_INT4_G32_FWHT, scope="generic_mla"
+                )
+        for empty_576 in ((0, 1, 576), (1, 0, 576)):
+            with self.assertRaises(MongrelKVValidationError):
+                quantize_mkkv_layer_kv(
+                    np.zeros(empty_576, dtype=np.float32),
+                    None,
+                    KvQuantKind.MLA_INT4_G32_FWHT_B512,
+                    scope="generic_mla",
+                )
+
+        # Canonical 1/sqrt(d) IEEE-754 binary64 bit parity across all 11 power-of-2 dims (32..=32768)
+        for d, bits in (
+            (32, 0x3FC6A09E667F3BCC),
+            (64, 0x3FC0000000000000),
+            (128, 0x3FB6A09E667F3BCC),
+            (256, 0x3FB0000000000000),
+            (512, 0x3FA6A09E667F3BCC),
+            (1024, 0x3FA0000000000000),
+            (2048, 0x3F96A09E667F3BCC),
+            (4096, 0x3F90000000000000),
+            (8192, 0x3F86A09E667F3BCC),
+            (16384, 0x3F80000000000000),
+            (32768, 0x3F76A09E667F3BCC),
+        ):
+            basis = np.zeros((1, d), dtype=np.float32)
+            basis[0, 0] = 1.0
+            got = fwht_f32_last_dim(basis)
+            want = np.float32(struct.unpack("<d", struct.pack("<Q", bits))[0])
+            self.assertEqual(got[0, 0].tobytes(), want.tobytes())
+            self.assertEqual(got[0, -1].tobytes(), want.tobytes())
+
+        mla576 = {0: (rng.normal(0.0, 1.0, size=(n_tok, 1, 576)).astype(np.float32), None)}
+        blob_m576 = encode_mkkv_v2(
+            scope="generic_mla",
+            n_tokens=n_tok,
+            layers_kv=mla576,
+            layer_quants={0: KvQuantKind.MLA_INT4_G32_FWHT_B512},
+            n_kv_heads=1,
+        )
+        p_m576 = parse_mkkv(blob_m576, decode_tensors=True)
+        # Check [512..576) RoPE tail matches direct unrotated int4_g32 quantization bit-for-bit!
+        ref_tail_d, ref_tail_s = quantize_mkkv_tensor(
+            mla576[0][0][..., 512:], KvQuantKind.INT4_G32
+        )
+        ref_tail_dec = dequantize_mkkv_tensor(
+            ref_tail_d, ref_tail_s, KvQuantKind.INT4_G32, (n_tok, 1, 64)
+        )
+        np.testing.assert_array_equal(p_m576.layers[0].k[..., 512:], ref_tail_dec)
+
+        # 3. Fail-closed negatives: v1 rejection, non-pow2 head_dim, wrong scope, unknown ID, overflow
+        for fwht_q in (
+            KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+            KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+            KvQuantKind.MLA_INT4_G32_FWHT,
+            KvQuantKind.MLA_INT4_G32_FWHT_B512,
+        ):
+            with self.assertRaises(MongrelKVValidationError):
+                fwht_q.as_v1_u8()
+            with self.assertRaises(MongrelKVValidationError):
+                encode_mkkv_v1(
+                    scope="fa_5_11_17_23",
+                    quant=fwht_q,
+                    n_tokens=n_tok,
+                    layers_kv=layers_bolt,
+                )
+            with self.assertRaises(MongrelKVValidationError):
+                quantize_mkkv_tensor(layers_bolt[5][0], fwht_q)
+            with self.assertRaises(MongrelKVValidationError):
+                dequantize_mkkv_tensor(b"\x00" * 16, b"\x00\x3c", fwht_q, (1, 1, 32))
+
+        for bad_id in (0, 8, 9, 255):
+            with self.assertRaises(MongrelKVValidationError):
+                KvQuantKind.from_v2_u8(bad_id)
+        for bad_hd in (16, 48, 96, 160, 192, 384, 576):
+            with self.assertRaises(MongrelKVValidationError):
+                expected_mkkv_layer_kv_lengths(
+                    "generic_global", KvQuantKind.K_INT8_V_INT4_G32_FWHT, 2, 2, bad_hd
+                )
+            with self.assertRaises(MongrelKVValidationError):
+                expected_mkkv_layer_kv_lengths(
+                    "generic_mla", KvQuantKind.MLA_INT4_G32_FWHT, 2, 1, bad_hd
+                )
+        for bad_b512_hd in (32, 256, 512, 640):
+            with self.assertRaises(MongrelKVValidationError):
+                expected_mkkv_layer_kv_lengths(
+                    "generic_mla", KvQuantKind.MLA_INT4_G32_FWHT_B512, 2, 1, bad_b512_hd
+                )
+        # Wrong scopes
+        with self.assertRaises(MongrelKVValidationError):
+            expected_mkkv_layer_kv_lengths(
+                "generic_mla", KvQuantKind.K_INT8_V_INT4_G32_FWHT, 2, 1, 512
+            )
+        with self.assertRaises(MongrelKVValidationError):
+            expected_mkkv_layer_kv_lengths(
+                "fa_5_11_17_23", KvQuantKind.MLA_INT4_G32_FWHT, 2, 2, 512
+            )
+        with self.assertRaises(MongrelKVValidationError):
+            expected_mkkv_layer_kv_lengths(
+                "generic_global", KvQuantKind.MLA_INT4_G32_FWHT_B512, 2, 1, 576
+            )
+        # Non-finite & FP32 overflow rejection in FWHT
+        bad_nan = np.zeros((1, 1, 64), dtype=np.float32)
+        bad_nan[0, 0, 5] = np.nan
+        with self.assertRaises(MongrelKVValidationError):
+            fwht_f32_last_dim(bad_nan)
+        bad_ovf = np.full((1, 1, 64), np.float32(3.0e38), dtype=np.float32)
+        with self.assertRaises(MongrelKVValidationError):
+            fwht_f32_last_dim(bad_ovf)
+
+        # 4. Synthetic heavy-tail outlier MSE/SNR improvement benchmark (V d=512 & MLA d=512/576)
+        def _heavy_tail(shape, spike=12.0):
+            arr = rng.normal(0.0, 0.35, size=shape).astype(np.float32)
+            # 1 heavy-tailed outlier channel per 32-dim group in [0..512), random per-row sign/amplitude
+            signs = rng.choice([-1.0, 1.0], size=(*shape[:-1], 16)).astype(np.float32)
+            amps = (spike * (0.6 + 0.8 * rng.random(size=(*shape[:-1], 16)))).astype(
+                np.float32
+            )
+            for g in range(16):
+                ch = g * 32 + ((g * 7 + 3) % 32)
+                arr[..., ch] += signs[..., g] * amps[..., g]
+            return arr
+
+        # 4a. RoPE-free V (d=512, 16 tokens x 2 heads)
+        v_ht = _heavy_tail((16, 2, 512))
+        k_ht = rng.normal(0.0, 0.5, size=(16, 2, 512)).astype(np.float32)
+        std_vd, std_vs = quantize_mkkv_tensor(v_ht, KvQuantKind.INT4_G32)
+        v_std = dequantize_mkkv_tensor(std_vd, std_vs, KvQuantKind.INT4_G32, v_ht.shape)
+        kd_f, vd_f, ks_f, vs_f = quantize_mkkv_layer_kv(
+            k_ht, v_ht, KvQuantKind.K_INT8_V_INT4_G32_FWHT, scope="generic_global"
+        )
+        _, v_fwht = dequantize_mkkv_layer_kv(
+            kd_f, vd_f, ks_f, vs_f, KvQuantKind.K_INT8_V_INT4_G32_FWHT, "generic_global", v_ht.shape
+        )
+        assert v_fwht is not None
+        mse_v_std = float(np.mean((v_std - v_ht) ** 2))
+        mse_v_fwht = float(np.mean((v_fwht - v_ht) ** 2))
+        sig_v = float(np.mean(v_ht ** 2))
+        snr_v_gain_db = 10.0 * np.log10(mse_v_std / mse_v_fwht)
+        self.assertGreater(sig_v, 0.0)
+        self.assertLess(mse_v_fwht, mse_v_std * 0.50, f"V MSE {mse_v_fwht} vs {mse_v_std}")
+        self.assertGreater(snr_v_gain_db, 3.0, f"V SNR gain {snr_v_gain_db:.2f} dB")
+
+        # 4b. MLA d=576 (512 heavy-tail c_KV + 64 RoPE k_pe)
+        mla_ht = _heavy_tail((16, 1, 576))
+        std_md, std_ms = quantize_mkkv_tensor(mla_ht, KvQuantKind.INT4_G32)
+        m_std = dequantize_mkkv_tensor(std_md, std_ms, KvQuantKind.INT4_G32, mla_ht.shape)
+        mkd, mvd, mks, mvs = quantize_mkkv_layer_kv(
+            mla_ht, None, KvQuantKind.MLA_INT4_G32_FWHT_B512, scope="generic_mla"
+        )
+        m_fwht, m_v_none = dequantize_mkkv_layer_kv(
+            mkd, mvd, mks, mvs, KvQuantKind.MLA_INT4_G32_FWHT_B512, "generic_mla", mla_ht.shape
+        )
+        self.assertIsNone(m_v_none)
+        mse_m_std = float(np.mean((m_std - mla_ht) ** 2))
+        mse_m_fwht = float(np.mean((m_fwht - mla_ht) ** 2))
+        snr_m_gain_db = 10.0 * np.log10(mse_m_std / mse_m_fwht)
+        self.assertLess(mse_m_fwht, mse_m_std * 0.50, f"MLA576 MSE {mse_m_fwht} vs {mse_m_std}")
+        self.assertGreater(snr_m_gain_db, 3.0, f"MLA576 SNR gain {snr_m_gain_db:.2f} dB")
+
 
 if __name__ == "__main__":
     unittest.main()

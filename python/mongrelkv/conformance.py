@@ -141,7 +141,7 @@ def _check_positive_vector(
                 name, "positive", False, f"sha256 {got_sha} != expected {exp_sha}"
             )
 
-        strict_bolt = bool(entry.get("strict_bolt_geometry", False))
+        strict_bolt = bool(entry.get("strict_bolt_geometry", True))
         page = parse_mongrelkv_page(raw, strict_bolt_geometry=strict_bolt)
 
         # Verify decoded FP32 tensor SHA-256 digests when specified in vectors.json.
@@ -174,7 +174,8 @@ def _check_positive_vector(
                 arrays: List[np.ndarray] = []
                 for lv in page.layers:
                     arrays.append(lv.k)
-                    arrays.append(lv.v)
+                    if lv.v is not None:
+                        arrays.append(lv.v)
                 got_dq = _sha256_f32_arrays(arrays)
                 if got_dq != str(entry["dequant_f32_le_sha256"]).lower():
                     return ConformanceCaseResult(
@@ -302,6 +303,51 @@ def _check_positive_vector(
         )
 
 
+def _matches_expected_parse_error(exp_err: str, msg: str) -> bool:
+    low = msg.lower()
+    if exp_err == "bad_magic":
+        return "magic" in low
+    if exp_err == "bad_version":
+        return "version" in low
+    if exp_err == "truncated":
+        return "truncat" in low or "size mismatch" in low or "shorter" in low
+    if exp_err == "trailing_bytes":
+        return "trailing" in low
+    if exp_err == "nonzero_flags":
+        return "flag" in low
+    if exp_err == "enable_thinking_forbidden":
+        return "enable_thinking" in low or "flag" in low
+    if exp_err == "invalid_quant_id":
+        return "quant" in low or "restricted" in low or "forbidden" in low
+    if exp_err == "unsupported_kv_type":
+        return "kv_type" in low or "f32" in low
+    if exp_err == "non_canonical_int8":
+        return "-128" in low or "non-canonical" in low
+    if exp_err == "negative_scale":
+        return "negative" in low
+    if exp_err == "non_canonical_zero_scale":
+        return "zero scale" in low
+    if exp_err == "non_finite":
+        return "non-finite" in low or "finite" in low
+    if exp_err == "prefix_sha_mismatch":
+        return "prefix_token_sha256" in low or "mismatch" in low
+    if exp_err == "invalid_layer_id":
+        return "layer" in low or "is_global" in low
+    if exp_err == "n_pos_exceeds_tmax":
+        return "n_pos" in low or "tmax" in low
+    if exp_err == "invalid_header":
+        return (
+            "head_dim" in low
+            or "header" in low
+            or "ssm_inner" in low
+            or "layer_pattern" in low
+            or "position_contract" in low
+            or "printable" in low
+            or "power of 2" in low
+        )
+    return False
+
+
 def _check_negative_parse_vector(
     root: Path, entry: Mapping[str, Any]
 ) -> ConformanceCaseResult:
@@ -328,9 +374,18 @@ def _check_negative_parse_vector(
             f"negative fixture byte_len {len(raw)} != expected {exp_len}",
         )
 
+    strict_bolt = bool(entry.get("strict_bolt_geometry", True))
+    exp_err = str(entry.get("expected_error") or "")
     try:
-        parse_mongrelkv_page(raw)
+        parse_mongrelkv_page(raw, strict_bolt_geometry=strict_bolt)
     except MongrelKVValidationError as exc:
+        if exp_err and not _matches_expected_parse_error(exp_err, str(exc)):
+            return ConformanceCaseResult(
+                name,
+                "negative",
+                False,
+                f"expected error category {exp_err!r}, got unrelated error: {exc}",
+            )
         return ConformanceCaseResult(
             name,
             "negative",

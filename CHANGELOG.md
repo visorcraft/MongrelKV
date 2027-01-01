@@ -2,6 +2,24 @@
 
 All notable changes to **MongrelKV™** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Zero-Borrow `w ^ 0x88888888` SWAR / AVX2 / F16C / AVX-VNNI / CUDA Fast Path (`c/mongrelkv.h`, `c/mongrelkv_cuda.cuh`, `rust/src/mkkv.rs`):**
+  - Accelerated canonical `int4_g32` unpack, FP32/BF16/FP16 dequantization, and INT8-query dot products using branchless zero-borrow offset-8 XOR (`w ^ 0x88888888`) SWAR with runtime-dispatched AVX2/F16C/AVX-VNNI in C11/C++17 (no `-mavx2`/`-mavxvnni` required at compile time), optional CUDA `__dp4a` helpers (`c/mongrelkv_cuda.cuh`), and 100% safe portable SWAR in Rust with `0.0` bit-exact parity across all existing wire blobs.
+- **MKKV v2 Hadamard-Rotated (FWHT) `int4_g32` on RoPE-Free `V` & `scope_id=9` MLA (`spec/MKKV-v2.md`, `c/mongrelkv.h`, `rust/src/mkkv.rs`, `python/mongrelkv/`):**
+  - Added backwards-compatible v2 `layer_quant_id` values `4=k_int8_v_int4_g32_fwht`, `5=k_int4_v_int4_g32_fwht` (scopes `0..=8`, RoPE-safe unrotated K + orthonormal `H_d`-rotated V), `6=mla_int4_g32_fwht` (`scope_id=9`, power-of-2 `head_dim` in `32..=32768`), and `7=mla_int4_g32_fwht_b512` (`scope_id=9`, `head_dim == 576`, RoPE-safe block-FWHT `H_512 (+) I_64`).
+  - Standardized canonical IEEE-754 binary64 `1 / sqrt(d)` bit constants across C11, Rust, and Python (`spec/MKKV-v2.md` §5.4), added scope-explicit Rust dequantization APIs (`dequantize_mkkv_layer_with_scope_to_{f32,bf16,f16}`) and page-level scope enforcement in `dequantize_mkkv_page_to_f32`, and added Python `allow_mla_int4_fwht` / `allow_kv_int4_fwht` policy controls.
+  - Expanded the cross-language conformance suite from `59` to `68` vectors (`+4` positive FWHT vectors, `+5` adversarial negative FWHT vectors; all pre-existing fixtures unchanged) and enforced `expected_error` category checks and unified `strict_bolt_geometry=true` defaults across C, Rust, and Python runners.
+- **Machine-Checked Lean 4 Formal Wire, Zero-Borrow, & Walsh-Hadamard Proofs (`proofs/lean4/`):**
+  - Added 45 machine-checked, 0-`sorry`, zero-Mathlib Lean 4 theorems (`Int4Bijection`, `ZeroBorrowDP4A`, `WireBounds`, `Group32Layout`, `WalshHadamard` including iterative-butterfly equivalence `whtIter_eq_wht`) gated by `#verify_standard_axioms` (`VerifyAxioms.lean`) strictly to `{propext, Classical.choice, Quot.sound}`, wired into GitHub CI.
+
+### Fixed
+- **Rust `decode_mkkv_with_limits` Custom Decoded Ceiling Consistency (`rust/src/mkkv.rs`):**
+  - Post-parse validation in `decode_mkkv_with_limits` now enforces the caller-supplied `max_decoded_bytes` consistently with parse-time budget accounting instead of re-reading the process default ceiling.
+- **Rust 32-Bit Conformance Test Compatibility (`rust/tests/conformance_tests.rs`):**
+  - Guarded 64-bit `MAX_MKKV_DECODED_BYTES` assertions and `HARD_MAX_*` overflow checks for 32-bit targets.
+
 ## [1.1.0] - 2027-01-01
 
 ### Performance & Added

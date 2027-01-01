@@ -124,6 +124,8 @@ extern "C" {
 #define MK_BOLT_N_KV_HEADS          ((uint16_t)2u)
 #define MK_BOLT_LOCAL_HEAD_DIM      ((uint16_t)256u)
 #define MK_BOLT_GLOBAL_HEAD_DIM     ((uint16_t)512u)
+#define MK_MLA_B512_ROT_DIM         ((uint16_t)512u)
+#define MK_MLA_B512_HEAD_DIM        ((uint16_t)576u)
 
 /* Shared Hybrid Envelope (MHSP / CHSP) */
 #define MK_HYBRID_VERSION_V1        ((uint16_t)1u)
@@ -205,9 +207,13 @@ typedef enum mk_mkkv_scope {
 } mk_mkkv_scope_t;
 
 typedef enum mk_mkkv_quant {
-    MK_MKKV_QUANT_BF16     = 0,
-    MK_MKKV_QUANT_INT8_G32 = 1,
-    MK_MKKV_QUANT_INT4_G32 = 2
+    MK_MKKV_QUANT_BF16                   = 0,
+    MK_MKKV_QUANT_INT8_G32               = 1,
+    MK_MKKV_QUANT_INT4_G32               = 2,
+    MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT = 4,
+    MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT = 5,
+    MK_MKKV_QUANT_MLA_INT4_G32_FWHT      = 6,
+    MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512 = 7
 } mk_mkkv_quant_t;
 
 typedef enum mk_hybrid_recurrent_quant {
@@ -683,6 +689,21 @@ MK_API mk_status_t mk_mkkv_dequantize_layer_to_bf16(
 MK_API mk_status_t mk_mkkv_dequantize_layer_to_f16(
     const mk_mkkv_page_t *page, size_t layer_idx,
     uint16_t *out_k_f16, uint16_t *out_v_f16, size_t out_elems);
+
+/* Canonical orthonormal self-inverse FP64 Sylvester FWHT helpers.
+ * Buffers must be identical (in_f32 == out_f32, atomic on error) or non-overlapping;
+ * partially overlapping buffers fail closed with MK_ERR_INVALID_ARG.
+ * mk_fwht_f32_rows requires power-of-2 head_dim in [32, 32768].
+ * mk_fwht_block512_f32_rows applies H_512 (+) I_64 across rows of width 576,
+ * preserving [512..576) bit-for-bit. */
+MK_API mk_status_t mk_fwht_f32_rows(
+    const float *in_f32, size_t in_len,
+    size_t n_rows, size_t head_dim,
+    float *out_f32, size_t out_len);
+MK_API mk_status_t mk_fwht_block512_f32_rows(
+    const float *in_f32, size_t in_len,
+    size_t n_rows,
+    float *out_f32, size_t out_len);
 
 /* Zero-borrow SWAR (w ^ 0x88888888) / AVX2 / AVX-VNNI int4_g32 fast-path helpers.
  * Note: Slice-filling helpers validate every caller buffer length explicitly and
@@ -4868,17 +4889,343 @@ static mk_status_t mk_mkkv_quant_from_v1_u8(uint8_t v, mk_mkkv_quant_t *out) {
     return MK_ERR_BAD_QUANT;
 }
 
+static mk_status_t mk_mkkv_quant_to_v1_u8(mk_mkkv_quant_t q, uint8_t *out) {
+    if (q == MK_MKKV_QUANT_BF16) { *out = 0u; return MK_OK; }
+    if (q == MK_MKKV_QUANT_INT8_G32) { *out = 1u; return MK_OK; }
+    if (q == MK_MKKV_QUANT_INT4_G32) { *out = 2u; return MK_OK; }
+    return MK_ERR_BAD_QUANT;
+}
+
 static mk_status_t mk_mkkv_quant_from_v2_u8(uint8_t v, mk_mkkv_quant_t *out) {
     if (v == 1u) { *out = MK_MKKV_QUANT_BF16; return MK_OK; }
     if (v == 2u) { *out = MK_MKKV_QUANT_INT8_G32; return MK_OK; }
     if (v == 3u) { *out = MK_MKKV_QUANT_INT4_G32; return MK_OK; }
+    if (v == 4u) { *out = MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT; return MK_OK; }
+    if (v == 5u) { *out = MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT; return MK_OK; }
+    if (v == 6u) { *out = MK_MKKV_QUANT_MLA_INT4_G32_FWHT; return MK_OK; }
+    if (v == 7u) { *out = MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512; return MK_OK; }
     return MK_ERR_BAD_QUANT;
 }
 
-static uint8_t mk_mkkv_quant_to_v2_u8(mk_mkkv_quant_t q) {
-    if (q == MK_MKKV_QUANT_BF16) { return 1u; }
-    if (q == MK_MKKV_QUANT_INT8_G32) { return 2u; }
-    return 3u;
+static mk_status_t mk_mkkv_quant_to_v2_u8(mk_mkkv_quant_t q, uint8_t *out) {
+    if (q == MK_MKKV_QUANT_BF16) { *out = 1u; return MK_OK; }
+    if (q == MK_MKKV_QUANT_INT8_G32) { *out = 2u; return MK_OK; }
+    if (q == MK_MKKV_QUANT_INT4_G32) { *out = 3u; return MK_OK; }
+    if (q == MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT) { *out = 4u; return MK_OK; }
+    if (q == MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT) { *out = 5u; return MK_OK; }
+    if (q == MK_MKKV_QUANT_MLA_INT4_G32_FWHT) { *out = 6u; return MK_OK; }
+    if (q == MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512) { *out = 7u; return MK_OK; }
+    return MK_ERR_BAD_QUANT;
+}
+
+static mk_status_t mk_mkkv_quant_k_storage(mk_mkkv_quant_t q, mk_mkkv_quant_t *out) {
+    switch (q) {
+        case MK_MKKV_QUANT_BF16:
+            *out = MK_MKKV_QUANT_BF16;
+            return MK_OK;
+        case MK_MKKV_QUANT_INT8_G32:
+        case MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT:
+            *out = MK_MKKV_QUANT_INT8_G32;
+            return MK_OK;
+        case MK_MKKV_QUANT_INT4_G32:
+        case MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT:
+        case MK_MKKV_QUANT_MLA_INT4_G32_FWHT:
+        case MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512:
+            *out = MK_MKKV_QUANT_INT4_G32;
+            return MK_OK;
+    }
+    return MK_ERR_BAD_QUANT;
+}
+
+static mk_status_t mk_mkkv_quant_v_storage(mk_mkkv_quant_t q, mk_mkkv_quant_t *out) {
+    switch (q) {
+        case MK_MKKV_QUANT_BF16:
+            *out = MK_MKKV_QUANT_BF16;
+            return MK_OK;
+        case MK_MKKV_QUANT_INT8_G32:
+            *out = MK_MKKV_QUANT_INT8_G32;
+            return MK_OK;
+        case MK_MKKV_QUANT_INT4_G32:
+        case MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT:
+        case MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT:
+            *out = MK_MKKV_QUANT_INT4_G32;
+            return MK_OK;
+        case MK_MKKV_QUANT_MLA_INT4_G32_FWHT:
+        case MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512:
+            return MK_ERR_BAD_QUANT;
+    }
+    return MK_ERR_BAD_QUANT;
+}
+
+static int mk_is_power_of_two_size(size_t n) {
+    return (n > 0u) && ((n & (n - 1u)) == 0u);
+}
+
+static mk_status_t mk_mkkv_validate_layer_quant_scope_hd(
+    mk_mkkv_scope_t scope, mk_mkkv_quant_t quant, uint16_t head_dim) {
+    int is_mla = (scope == MK_SCOPE_GENERIC_MLA) ? 1 : 0;
+    switch (quant) {
+        case MK_MKKV_QUANT_BF16:
+        case MK_MKKV_QUANT_INT8_G32:
+        case MK_MKKV_QUANT_INT4_G32:
+            return MK_OK;
+        case MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT:
+        case MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT:
+            if (is_mla) {
+                return MK_ERR_BAD_QUANT;
+            }
+            if (head_dim < 32u || !mk_is_power_of_two_size((size_t)head_dim)) {
+                return MK_ERR_BAD_HEADER;
+            }
+            return MK_OK;
+        case MK_MKKV_QUANT_MLA_INT4_G32_FWHT:
+            if (!is_mla) {
+                return MK_ERR_BAD_QUANT;
+            }
+            if (head_dim < 32u || !mk_is_power_of_two_size((size_t)head_dim)) {
+                return MK_ERR_BAD_HEADER;
+            }
+            return MK_OK;
+        case MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512:
+            if (!is_mla) {
+                return MK_ERR_BAD_QUANT;
+            }
+            if (head_dim != MK_MLA_B512_HEAD_DIM) {
+                return MK_ERR_BAD_HEADER;
+            }
+            return MK_OK;
+    }
+    return MK_ERR_BAD_QUANT;
+}
+
+/* Normative IEEE-754 binary64 `1 / sqrt(d)` constants for all 11 permitted power-of-2
+ * FWHT dimensions (`32..=32768`, `spec/MKKV-v2.md` §5.4). Exact bit patterns eliminate
+ * platform libm `sqrt()` rounding variance across C11, Rust, and Python. */
+static double mk_fwht_inv_sqrt_f64(size_t d) {
+    uint64_t bits;
+    double v;
+    switch (d) {
+        case    32u: bits = UINT64_C(0x3fc6a09e667f3bcc); break;
+        case    64u: bits = UINT64_C(0x3fc0000000000000); break;
+        case   128u: bits = UINT64_C(0x3fb6a09e667f3bcc); break;
+        case   256u: bits = UINT64_C(0x3fb0000000000000); break;
+        case   512u: bits = UINT64_C(0x3fa6a09e667f3bcc); break;
+        case  1024u: bits = UINT64_C(0x3fa0000000000000); break;
+        case  2048u: bits = UINT64_C(0x3f96a09e667f3bcc); break;
+        case  4096u: bits = UINT64_C(0x3f90000000000000); break;
+        case  8192u: bits = UINT64_C(0x3f86a09e667f3bcc); break;
+        case 16384u: bits = UINT64_C(0x3f80000000000000); break;
+        case 32768u: bits = UINT64_C(0x3f76a09e667f3bcc); break;
+        default: return 0.0;
+    }
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+static void mk_fwht_row_f64(double *buf, size_t d, double inv_sqrt) {
+    size_t h = 1u;
+    size_t i;
+    while (h < d) {
+        size_t step = h * 2u;
+        size_t base = 0u;
+        while (base < d) {
+            size_t j;
+            for (j = 0u; j < h; ++j) {
+                double a = buf[base + j];
+                double b = buf[base + j + h];
+                buf[base + j]     = a + b;
+                buf[base + j + h] = a - b;
+            }
+            base += step;
+        }
+        h = step;
+    }
+    for (i = 0u; i < d; ++i) {
+        buf[i] *= inv_sqrt;
+    }
+}
+
+/* Reject partially overlapping buffers (exact alias in_f32 == out_f32 is permitted). */
+static int mk_f32_ranges_partially_overlap(
+    const float *in_f32, const float *out_f32, size_t n_el) {
+    uintptr_t a0, b0;
+    size_t n_bytes;
+    if (n_el == 0u || in_f32 == out_f32) {
+        return 0;
+    }
+    n_bytes = n_el * sizeof(float);
+    a0 = (uintptr_t)in_f32;
+    b0 = (uintptr_t)out_f32;
+    if (a0 < b0) {
+        return (b0 - a0) < (uintptr_t)n_bytes;
+    }
+    return (a0 - b0) < (uintptr_t)n_bytes;
+}
+
+MK_API mk_status_t mk_fwht_f32_rows(
+    const float *in_f32, size_t in_len,
+    size_t n_rows, size_t head_dim,
+    float *out_f32, size_t out_len) {
+    uint64_t n_el_u64 = 0u;
+    size_t n_el, i, r;
+    double max_abs = 0.0;
+    double inv_sqrt;
+    double safe_threshold;
+    double *buf;
+
+    inv_sqrt = mk_fwht_inv_sqrt_f64(head_dim);
+    if (inv_sqrt == 0.0) {
+        return MK_ERR_BAD_HEADER;
+    }
+    if (!mk_mul_u64((uint64_t)n_rows, (uint64_t)head_dim, &n_el_u64) ||
+        n_el_u64 > (uint64_t)(SIZE_MAX / sizeof(float))) {
+        return MK_ERR_OVERFLOW;
+    }
+    n_el = (size_t)n_el_u64;
+    if (n_el > 0u && (in_f32 == NULL || out_f32 == NULL)) {
+        return MK_ERR_INVALID_ARG;
+    }
+    if (in_len < n_el || out_len < n_el) {
+        return MK_ERR_BUFFER_TOO_SMALL;
+    }
+    if (mk_f32_ranges_partially_overlap(in_f32, out_f32, n_el)) {
+        return MK_ERR_INVALID_ARG;
+    }
+    for (i = 0u; i < n_el; ++i) {
+        double ax;
+        if (!mk_f32_is_finite_fast(in_f32[i])) {
+            return MK_ERR_NON_FINITE;
+        }
+        ax = fabs((double)in_f32[i]);
+        if (ax > max_abs) {
+            max_abs = ax;
+        }
+    }
+    if (n_el == 0u) {
+        return MK_OK;
+    }
+    buf = (double *)malloc(head_dim * sizeof(double));
+    if (buf == NULL) {
+        return MK_ERR_ALLOC;
+    }
+    /* Exact bound: |y_i| <= sqrt(d) * max_abs. FP64 rounding error across log2(d) <= 15
+     * butterfly stages + 1 scale is O(d * 2^-53) <= 4e-12 for d <= 32768; dividing the
+     * exact threshold (FLT_MAX * inv_sqrt) by 1.001 leaves >8 orders of magnitude margin. */
+    safe_threshold = (double)FLT_MAX * (inv_sqrt / 1.001);
+    if (max_abs >= safe_threshold) {
+        for (r = 0u; r < n_rows; ++r) {
+            const float *src = in_f32 + r * head_dim;
+            for (i = 0u; i < head_dim; ++i) {
+                buf[i] = (double)src[i];
+            }
+            mk_fwht_row_f64(buf, head_dim, inv_sqrt);
+            for (i = 0u; i < head_dim; ++i) {
+                if (!isfinite(buf[i]) || fabs(buf[i]) > (double)FLT_MAX) {
+                    free(buf);
+                    return MK_ERR_NON_FINITE;
+                }
+            }
+        }
+    }
+    for (r = 0u; r < n_rows; ++r) {
+        const float *src = in_f32 + r * head_dim;
+        float *dst = out_f32 + r * head_dim;
+        for (i = 0u; i < head_dim; ++i) {
+            buf[i] = (double)src[i];
+        }
+        mk_fwht_row_f64(buf, head_dim, inv_sqrt);
+        for (i = 0u; i < head_dim; ++i) {
+            if (!isfinite(buf[i]) || fabs(buf[i]) > (double)FLT_MAX) {
+                free(buf);
+                return MK_ERR_NON_FINITE;
+            }
+            dst[i] = (float)buf[i];
+        }
+    }
+    free(buf);
+    return MK_OK;
+}
+
+MK_API mk_status_t mk_fwht_block512_f32_rows(
+    const float *in_f32, size_t in_len,
+    size_t n_rows,
+    float *out_f32, size_t out_len) {
+    const size_t hd = (size_t)MK_MLA_B512_HEAD_DIM;
+    const size_t rot = (size_t)MK_MLA_B512_ROT_DIM;
+    uint64_t n_el_u64 = 0u;
+    size_t n_el, i, r;
+    double max_rot_abs = 0.0;
+    double inv_sqrt;
+    double safe_threshold;
+    double buf[512];
+
+    if (!mk_mul_u64((uint64_t)n_rows, (uint64_t)hd, &n_el_u64) ||
+        n_el_u64 > (uint64_t)(SIZE_MAX / sizeof(float))) {
+        return MK_ERR_OVERFLOW;
+    }
+    n_el = (size_t)n_el_u64;
+    if (n_el > 0u && (in_f32 == NULL || out_f32 == NULL)) {
+        return MK_ERR_INVALID_ARG;
+    }
+    if (in_len < n_el || out_len < n_el) {
+        return MK_ERR_BUFFER_TOO_SMALL;
+    }
+    if (mk_f32_ranges_partially_overlap(in_f32, out_f32, n_el)) {
+        return MK_ERR_INVALID_ARG;
+    }
+    for (r = 0u; r < n_rows; ++r) {
+        const float *src = in_f32 + r * hd;
+        for (i = 0u; i < hd; ++i) {
+            if (!mk_f32_is_finite_fast(src[i])) {
+                return MK_ERR_NON_FINITE;
+            }
+            if (i < rot) {
+                double ax = fabs((double)src[i]);
+                if (ax > max_rot_abs) {
+                    max_rot_abs = ax;
+                }
+            }
+        }
+    }
+    if (n_el == 0u) {
+        return MK_OK;
+    }
+    inv_sqrt = mk_fwht_inv_sqrt_f64(rot);
+    /* Conservative 1.001 safety factor on exact bound FLT_MAX / sqrt(512); FP64
+     * rounding error across 9 butterfly stages is <= 512 * 2^-53 < 1e-13. */
+    safe_threshold = (double)FLT_MAX * (inv_sqrt / 1.001);
+    if (max_rot_abs >= safe_threshold) {
+        for (r = 0u; r < n_rows; ++r) {
+            const float *src = in_f32 + r * hd;
+            for (i = 0u; i < rot; ++i) {
+                buf[i] = (double)src[i];
+            }
+            mk_fwht_row_f64(buf, rot, inv_sqrt);
+            for (i = 0u; i < rot; ++i) {
+                if (!isfinite(buf[i]) || fabs(buf[i]) > (double)FLT_MAX) {
+                    return MK_ERR_NON_FINITE;
+                }
+            }
+        }
+    }
+    for (r = 0u; r < n_rows; ++r) {
+        const float *src = in_f32 + r * hd;
+        float *dst = out_f32 + r * hd;
+        for (i = 0u; i < rot; ++i) {
+            buf[i] = (double)src[i];
+        }
+        mk_fwht_row_f64(buf, rot, inv_sqrt);
+        for (i = 0u; i < rot; ++i) {
+            if (!isfinite(buf[i]) || fabs(buf[i]) > (double)FLT_MAX) {
+                return MK_ERR_NON_FINITE;
+            }
+            dst[i] = (float)buf[i];
+        }
+        if (dst != src) {
+            memcpy(dst + rot, src + rot, (hd - rot) * sizeof(float));
+        }
+    }
+    return MK_OK;
 }
 
 static mk_status_t mk_resolve_positive_env_limit(
@@ -4979,6 +5326,44 @@ static mk_status_t mk_mkkv_expected_layer_lens_bounded(
         return MK_OK;
     }
     return MK_ERR_BAD_QUANT;
+}
+
+static mk_status_t mk_mkkv_expected_layer_kv_lens_bounded(
+    mk_mkkv_scope_t scope, mk_mkkv_quant_t quant,
+    uint32_t n_tokens, uint16_t n_kv_heads, uint16_t head_dim,
+    size_t max_page_bytes,
+    size_t *out_n_el,
+    size_t *out_k_dlen, size_t *out_v_dlen,
+    size_t *out_k_slen, size_t *out_v_slen) {
+    mk_mkkv_quant_t kq = MK_MKKV_QUANT_BF16;
+    mk_mkkv_quant_t vq = MK_MKKV_QUANT_BF16;
+    size_t v_n_el = 0u;
+    mk_status_t st = mk_mkkv_validate_layer_quant_scope_hd(scope, quant, head_dim);
+    if (st != MK_OK) {
+        return st;
+    }
+    st = mk_mkkv_quant_k_storage(quant, &kq);
+    if (st != MK_OK) {
+        return st;
+    }
+    st = mk_mkkv_expected_layer_lens_bounded(
+        kq, n_tokens, n_kv_heads, head_dim, max_page_bytes,
+        out_n_el, out_k_dlen, out_k_slen);
+    if (st != MK_OK) {
+        return st;
+    }
+    if (scope == MK_SCOPE_GENERIC_MLA) {
+        *out_v_dlen = 0u;
+        *out_v_slen = 0u;
+        return MK_OK;
+    }
+    st = mk_mkkv_quant_v_storage(quant, &vq);
+    if (st != MK_OK) {
+        return st;
+    }
+    return mk_mkkv_expected_layer_lens_bounded(
+        vq, n_tokens, n_kv_heads, head_dim, max_page_bytes,
+        &v_n_el, out_v_dlen, out_v_slen);
 }
 
 static mk_status_t mk_mkkv_validate_finite_tensor(
@@ -5170,7 +5555,7 @@ MK_API mk_status_t mk_mkkv_parse(
         int exp_global;
         mk_mkkv_quant_t lq;
         uint32_t k_len, v_len, ks_len, vs_len;
-        size_t n_el = 0u, exp_dlen = 0u, exp_slen = 0u;
+        size_t n_el = 0u, exp_k_dlen = 0u, exp_v_dlen = 0u, exp_k_slen = 0u, exp_v_slen = 0u;
         size_t end_off = 0u;
         uint64_t layer_fp32 = 0u;
 
@@ -5248,19 +5633,20 @@ MK_API mk_status_t mk_mkkv_parse(
             }
         }
 
-        st = mk_mkkv_expected_layer_lens_bounded(lq, n_tokens, n_kv_heads, head_dim,
-                                                 max_page_bytes,
-                                                 &n_el, &exp_dlen, &exp_slen);
+        st = mk_mkkv_expected_layer_kv_lens_bounded(scope, lq, n_tokens, n_kv_heads, head_dim,
+                                                    max_page_bytes,
+                                                    &n_el, &exp_k_dlen, &exp_v_dlen,
+                                                    &exp_k_slen, &exp_v_slen);
         if (st != MK_OK) {
             free(layers);
             return st;
         }
         {
-            size_t exp_v_dlen = is_mla ? 0u : exp_dlen;
-            size_t exp_v_slen = is_mla ? 0u : exp_slen;
             uint64_t plane_bytes = is_mla ? 4u : 8u;
-            if ((size_t)k_len != exp_dlen || (size_t)v_len != exp_v_dlen ||
-                (size_t)ks_len != exp_slen || (size_t)vs_len != exp_v_slen) {
+            mk_mkkv_quant_t k_sq = MK_MKKV_QUANT_BF16;
+            mk_mkkv_quant_t v_sq = MK_MKKV_QUANT_BF16;
+            if ((size_t)k_len != exp_k_dlen || (size_t)v_len != exp_v_dlen ||
+                (size_t)ks_len != exp_k_slen || (size_t)vs_len != exp_v_slen) {
                 free(layers);
                 return MK_ERR_BAD_HEADER;
             }
@@ -5278,12 +5664,12 @@ MK_API mk_status_t mk_mkkv_parse(
             layers[i].is_global = is_global;
             layers[i].quant = lq;
 
-            if (!mk_add_size(pos, exp_dlen, &end_off) || end_off > len) {
+            if (!mk_add_size(pos, exp_k_dlen, &end_off) || end_off > len) {
                 free(layers);
                 return MK_ERR_TRUNCATED;
             }
             layers[i].k_data = data + pos;
-            layers[i].k_data_len = exp_dlen;
+            layers[i].k_data_len = exp_k_dlen;
             pos = end_off;
 
             if (!mk_add_size(pos, exp_v_dlen, &end_off) || end_off > len) {
@@ -5294,12 +5680,12 @@ MK_API mk_status_t mk_mkkv_parse(
             layers[i].v_data_len = exp_v_dlen;
             pos = end_off;
 
-            if (!mk_add_size(pos, exp_slen, &end_off) || end_off > len) {
+            if (!mk_add_size(pos, exp_k_slen, &end_off) || end_off > len) {
                 free(layers);
                 return MK_ERR_TRUNCATED;
             }
-            layers[i].k_scales_f16 = (exp_slen > 0u) ? (data + pos) : NULL;
-            layers[i].k_scales_len = exp_slen;
+            layers[i].k_scales_f16 = (exp_k_slen > 0u) ? (data + pos) : NULL;
+            layers[i].k_scales_len = exp_k_slen;
             pos = end_off;
 
             if (!mk_add_size(pos, exp_v_slen, &end_off) || end_off > len) {
@@ -5310,15 +5696,25 @@ MK_API mk_status_t mk_mkkv_parse(
             layers[i].v_scales_len = exp_v_slen;
             pos = end_off;
 
+            st = mk_mkkv_quant_k_storage(lq, &k_sq);
+            if (st != MK_OK) {
+                free(layers);
+                return st;
+            }
             st = mk_mkkv_validate_finite_tensor(layers[i].k_data, layers[i].k_data_len,
-                                                layers[i].k_scales_f16, layers[i].k_scales_len, lq);
+                                                layers[i].k_scales_f16, layers[i].k_scales_len, k_sq);
             if (st != MK_OK) {
                 free(layers);
                 return st;
             }
             if (!is_mla) {
+                st = mk_mkkv_quant_v_storage(lq, &v_sq);
+                if (st != MK_OK) {
+                    free(layers);
+                    return st;
+                }
                 st = mk_mkkv_validate_finite_tensor(layers[i].v_data, layers[i].v_data_len,
-                                                    layers[i].v_scales_f16, layers[i].v_scales_len, lq);
+                                                    layers[i].v_scales_f16, layers[i].v_scales_len, v_sq);
                 if (st != MK_OK) {
                     free(layers);
                     return st;
@@ -6205,8 +6601,11 @@ MK_API mk_status_t mk_mkkv_dequantize_layer(
     const mk_mkkv_page_t *page, size_t layer_idx,
     float *out_k, float *out_v, size_t out_elems) {
     const mk_mkkv_layer_view_t *lv;
-    uint64_t n_el = 0u, tmp = 0u;
+    uint64_t n_rows_u64 = 0u, n_el = 0u;
+    size_t n_rows;
     int is_mla;
+    mk_mkkv_quant_t k_sq = MK_MKKV_QUANT_BF16;
+    mk_mkkv_quant_t v_sq = MK_MKKV_QUANT_BF16;
     mk_status_t st;
 
     if (page == NULL || page->layers == NULL || layer_idx >= (size_t)page->n_layers ||
@@ -6218,26 +6617,67 @@ MK_API mk_status_t mk_mkkv_dequantize_layer(
         return MK_ERR_INVALID_ARG;
     }
     lv = &page->layers[layer_idx];
+    if (page->n_tokens == 0u || page->n_kv_heads == 0u || lv->head_dim == 0u) {
+        return MK_ERR_BAD_HEADER;
+    }
+    st = mk_mkkv_validate_layer_quant_scope_hd(page->scope, lv->quant, lv->head_dim);
+    if (st != MK_OK) {
+        return st;
+    }
     if (is_mla && (lv->v_data_len != 0u || lv->v_scales_len != 0u)) {
         return MK_ERR_BAD_HEADER;
     }
-    if (!mk_mul_u64((uint64_t)page->n_tokens, (uint64_t)page->n_kv_heads, &tmp) ||
-        !mk_mul_u64(tmp, (uint64_t)lv->head_dim, &n_el) ||
+    if (!mk_mul_u64((uint64_t)page->n_tokens, (uint64_t)page->n_kv_heads, &n_rows_u64) ||
+        n_rows_u64 > (uint64_t)SIZE_MAX ||
+        !mk_mul_u64(n_rows_u64, (uint64_t)lv->head_dim, &n_el) ||
         n_el > (uint64_t)SIZE_MAX) {
         return MK_ERR_OVERFLOW;
     }
     if (out_elems < (size_t)n_el) {
         return MK_ERR_BUFFER_TOO_SMALL;
     }
-    st = mk_mkkv_dequantize_tensor(lv->k_data, lv->k_data_len,
-                                   lv->k_scales_f16, lv->k_scales_len,
-                                   lv->quant, (size_t)n_el, out_k);
-    if (st != MK_OK || is_mla) {
+    n_rows = (size_t)n_rows_u64;
+    st = mk_mkkv_quant_k_storage(lv->quant, &k_sq);
+    if (st != MK_OK) {
         return st;
     }
-    return mk_mkkv_dequantize_tensor(lv->v_data, lv->v_data_len,
-                                     lv->v_scales_f16, lv->v_scales_len,
-                                     lv->quant, (size_t)n_el, out_v);
+    st = mk_mkkv_dequantize_tensor(lv->k_data, lv->k_data_len,
+                                   lv->k_scales_f16, lv->k_scales_len,
+                                   k_sq, (size_t)n_el, out_k);
+    if (st != MK_OK) {
+        return st;
+    }
+    if (lv->quant == MK_MKKV_QUANT_MLA_INT4_G32_FWHT) {
+        st = mk_fwht_f32_rows(out_k, (size_t)n_el, n_rows, (size_t)lv->head_dim,
+                              out_k, (size_t)n_el);
+        if (st != MK_OK) {
+            return st;
+        }
+    } else if (lv->quant == MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512) {
+        st = mk_fwht_block512_f32_rows(out_k, (size_t)n_el, n_rows, out_k, (size_t)n_el);
+        if (st != MK_OK) {
+            return st;
+        }
+    }
+    if (is_mla) {
+        return MK_OK;
+    }
+    st = mk_mkkv_quant_v_storage(lv->quant, &v_sq);
+    if (st != MK_OK) {
+        return st;
+    }
+    st = mk_mkkv_dequantize_tensor(lv->v_data, lv->v_data_len,
+                                   lv->v_scales_f16, lv->v_scales_len,
+                                   v_sq, (size_t)n_el, out_v);
+    if (st != MK_OK) {
+        return st;
+    }
+    if (lv->quant == MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT ||
+        lv->quant == MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT) {
+        return mk_fwht_f32_rows(out_v, (size_t)n_el, n_rows, (size_t)lv->head_dim,
+                                out_v, (size_t)n_el);
+    }
+    return MK_OK;
 }
 
 MK_API mk_status_t mk_mkkv_dequantize_tensor_to_bf16(
@@ -6463,12 +6903,75 @@ MK_API mk_status_t mk_mkkv_dequantize_tensor_to_f16(
     return MK_ERR_BAD_QUANT;
 }
 
+/* Stream row-by-row zero-borrow SWAR/AVX2 int4_g32 dequant + inverse FP64 FWHT -> finite BF16/FP16. */
+static mk_status_t mk_mkkv_dequantize_int4_fwht_plane_to_u16(
+    const uint8_t *data, size_t data_len,
+    const uint8_t *scales_f16, size_t scales_len,
+    size_t n_rows, size_t head_dim, int block_512, int to_f16,
+    uint16_t *out_u16) {
+    size_t row_dlen, row_slen, r, j;
+    uint64_t exp_d = 0u, exp_s = 0u;
+    float *row_f32;
+    mk_status_t st;
+
+    if (head_dim == 0u || (head_dim % 32u) != 0u) {
+        return MK_ERR_BAD_HEADER;
+    }
+    row_dlen = head_dim / 2u;
+    row_slen = (head_dim / 32u) * 2u;
+    if (!mk_mul_u64((uint64_t)n_rows, (uint64_t)row_dlen, &exp_d) ||
+        !mk_mul_u64((uint64_t)n_rows, (uint64_t)row_slen, &exp_s) ||
+        exp_d > (uint64_t)SIZE_MAX || exp_s > (uint64_t)SIZE_MAX) {
+        return MK_ERR_OVERFLOW;
+    }
+    if (data_len != (size_t)exp_d || scales_len != (size_t)exp_s) {
+        return MK_ERR_BAD_HEADER;
+    }
+    row_f32 = (float *)malloc(head_dim * sizeof(float));
+    if (row_f32 == NULL) {
+        return MK_ERR_ALLOC;
+    }
+    for (r = 0u; r < n_rows; ++r) {
+        uint16_t *dst = out_u16 + r * head_dim;
+        st = mk_mkkv_dequantize_tensor(
+            data + r * row_dlen, row_dlen,
+            scales_f16 + r * row_slen, row_slen,
+            MK_MKKV_QUANT_INT4_G32, head_dim, row_f32);
+        if (st != MK_OK) {
+            free(row_f32);
+            return st;
+        }
+        if (block_512) {
+            st = mk_fwht_block512_f32_rows(row_f32, head_dim, 1u, row_f32, head_dim);
+        } else {
+            st = mk_fwht_f32_rows(row_f32, head_dim, 1u, head_dim, row_f32, head_dim);
+        }
+        if (st != MK_OK) {
+            free(row_f32);
+            return st;
+        }
+        for (j = 0u; j < head_dim; ++j) {
+            st = to_f16 ? mk_f32_to_f16_finite(row_f32[j], &dst[j])
+                        : mk_f32_to_bf16_finite(row_f32[j], &dst[j]);
+            if (st != MK_OK) {
+                free(row_f32);
+                return st;
+            }
+        }
+    }
+    free(row_f32);
+    return MK_OK;
+}
+
 MK_API mk_status_t mk_mkkv_dequantize_layer_to_bf16(
     const mk_mkkv_page_t *page, size_t layer_idx,
     uint16_t *out_k_bf16, uint16_t *out_v_bf16, size_t out_elems) {
     const mk_mkkv_layer_view_t *lv;
-    uint64_t n_el = 0u, tmp = 0u;
+    uint64_t n_rows_u64 = 0u, n_el = 0u;
+    size_t n_rows;
     int is_mla;
+    mk_mkkv_quant_t k_sq = MK_MKKV_QUANT_BF16;
+    mk_mkkv_quant_t v_sq = MK_MKKV_QUANT_BF16;
     mk_status_t st;
 
     if (page == NULL || page->layers == NULL || layer_idx >= (size_t)page->n_layers ||
@@ -6480,34 +6983,68 @@ MK_API mk_status_t mk_mkkv_dequantize_layer_to_bf16(
         return MK_ERR_INVALID_ARG;
     }
     lv = &page->layers[layer_idx];
+    if (page->n_tokens == 0u || page->n_kv_heads == 0u || lv->head_dim == 0u) {
+        return MK_ERR_BAD_HEADER;
+    }
+    st = mk_mkkv_validate_layer_quant_scope_hd(page->scope, lv->quant, lv->head_dim);
+    if (st != MK_OK) {
+        return st;
+    }
     if (is_mla && (lv->v_data_len != 0u || lv->v_scales_len != 0u)) {
         return MK_ERR_BAD_HEADER;
     }
-    if (!mk_mul_u64((uint64_t)page->n_tokens, (uint64_t)page->n_kv_heads, &tmp) ||
-        !mk_mul_u64(tmp, (uint64_t)lv->head_dim, &n_el) ||
+    if (!mk_mul_u64((uint64_t)page->n_tokens, (uint64_t)page->n_kv_heads, &n_rows_u64) ||
+        n_rows_u64 > (uint64_t)SIZE_MAX ||
+        !mk_mul_u64(n_rows_u64, (uint64_t)lv->head_dim, &n_el) ||
         n_el > (uint64_t)SIZE_MAX) {
         return MK_ERR_OVERFLOW;
     }
     if (out_elems < (size_t)n_el) {
         return MK_ERR_BUFFER_TOO_SMALL;
     }
-    st = mk_mkkv_dequantize_tensor_to_bf16(lv->k_data, lv->k_data_len,
-                                           lv->k_scales_f16, lv->k_scales_len,
-                                           lv->quant, (size_t)n_el, out_k_bf16);
+    n_rows = (size_t)n_rows_u64;
+    if (lv->quant == MK_MKKV_QUANT_MLA_INT4_G32_FWHT ||
+        lv->quant == MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512) {
+        int b512 = (lv->quant == MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512) ? 1 : 0;
+        st = mk_mkkv_dequantize_int4_fwht_plane_to_u16(
+            lv->k_data, lv->k_data_len, lv->k_scales_f16, lv->k_scales_len,
+            n_rows, (size_t)lv->head_dim, b512, 0, out_k_bf16);
+    } else {
+        st = mk_mkkv_quant_k_storage(lv->quant, &k_sq);
+        if (st != MK_OK) {
+            return st;
+        }
+        st = mk_mkkv_dequantize_tensor_to_bf16(lv->k_data, lv->k_data_len,
+                                               lv->k_scales_f16, lv->k_scales_len,
+                                               k_sq, (size_t)n_el, out_k_bf16);
+    }
     if (st != MK_OK || is_mla) {
+        return st;
+    }
+    if (lv->quant == MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT ||
+        lv->quant == MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT) {
+        return mk_mkkv_dequantize_int4_fwht_plane_to_u16(
+            lv->v_data, lv->v_data_len, lv->v_scales_f16, lv->v_scales_len,
+            n_rows, (size_t)lv->head_dim, 0, 0, out_v_bf16);
+    }
+    st = mk_mkkv_quant_v_storage(lv->quant, &v_sq);
+    if (st != MK_OK) {
         return st;
     }
     return mk_mkkv_dequantize_tensor_to_bf16(lv->v_data, lv->v_data_len,
                                              lv->v_scales_f16, lv->v_scales_len,
-                                             lv->quant, (size_t)n_el, out_v_bf16);
+                                             v_sq, (size_t)n_el, out_v_bf16);
 }
 
 MK_API mk_status_t mk_mkkv_dequantize_layer_to_f16(
     const mk_mkkv_page_t *page, size_t layer_idx,
     uint16_t *out_k_f16, uint16_t *out_v_f16, size_t out_elems) {
     const mk_mkkv_layer_view_t *lv;
-    uint64_t n_el = 0u, tmp = 0u;
+    uint64_t n_rows_u64 = 0u, n_el = 0u;
+    size_t n_rows;
     int is_mla;
+    mk_mkkv_quant_t k_sq = MK_MKKV_QUANT_BF16;
+    mk_mkkv_quant_t v_sq = MK_MKKV_QUANT_BF16;
     mk_status_t st;
 
     if (page == NULL || page->layers == NULL || layer_idx >= (size_t)page->n_layers ||
@@ -6519,26 +7056,57 @@ MK_API mk_status_t mk_mkkv_dequantize_layer_to_f16(
         return MK_ERR_INVALID_ARG;
     }
     lv = &page->layers[layer_idx];
+    if (page->n_tokens == 0u || page->n_kv_heads == 0u || lv->head_dim == 0u) {
+        return MK_ERR_BAD_HEADER;
+    }
+    st = mk_mkkv_validate_layer_quant_scope_hd(page->scope, lv->quant, lv->head_dim);
+    if (st != MK_OK) {
+        return st;
+    }
     if (is_mla && (lv->v_data_len != 0u || lv->v_scales_len != 0u)) {
         return MK_ERR_BAD_HEADER;
     }
-    if (!mk_mul_u64((uint64_t)page->n_tokens, (uint64_t)page->n_kv_heads, &tmp) ||
-        !mk_mul_u64(tmp, (uint64_t)lv->head_dim, &n_el) ||
+    if (!mk_mul_u64((uint64_t)page->n_tokens, (uint64_t)page->n_kv_heads, &n_rows_u64) ||
+        n_rows_u64 > (uint64_t)SIZE_MAX ||
+        !mk_mul_u64(n_rows_u64, (uint64_t)lv->head_dim, &n_el) ||
         n_el > (uint64_t)SIZE_MAX) {
         return MK_ERR_OVERFLOW;
     }
     if (out_elems < (size_t)n_el) {
         return MK_ERR_BUFFER_TOO_SMALL;
     }
-    st = mk_mkkv_dequantize_tensor_to_f16(lv->k_data, lv->k_data_len,
-                                          lv->k_scales_f16, lv->k_scales_len,
-                                          lv->quant, (size_t)n_el, out_k_f16);
+    n_rows = (size_t)n_rows_u64;
+    if (lv->quant == MK_MKKV_QUANT_MLA_INT4_G32_FWHT ||
+        lv->quant == MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512) {
+        int b512 = (lv->quant == MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512) ? 1 : 0;
+        st = mk_mkkv_dequantize_int4_fwht_plane_to_u16(
+            lv->k_data, lv->k_data_len, lv->k_scales_f16, lv->k_scales_len,
+            n_rows, (size_t)lv->head_dim, b512, 1, out_k_f16);
+    } else {
+        st = mk_mkkv_quant_k_storage(lv->quant, &k_sq);
+        if (st != MK_OK) {
+            return st;
+        }
+        st = mk_mkkv_dequantize_tensor_to_f16(lv->k_data, lv->k_data_len,
+                                              lv->k_scales_f16, lv->k_scales_len,
+                                              k_sq, (size_t)n_el, out_k_f16);
+    }
     if (st != MK_OK || is_mla) {
+        return st;
+    }
+    if (lv->quant == MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT ||
+        lv->quant == MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT) {
+        return mk_mkkv_dequantize_int4_fwht_plane_to_u16(
+            lv->v_data, lv->v_data_len, lv->v_scales_f16, lv->v_scales_len,
+            n_rows, (size_t)lv->head_dim, 0, 1, out_v_f16);
+    }
+    st = mk_mkkv_quant_v_storage(lv->quant, &v_sq);
+    if (st != MK_OK) {
         return st;
     }
     return mk_mkkv_dequantize_tensor_to_f16(lv->v_data, lv->v_data_len,
                                             lv->v_scales_f16, lv->v_scales_len,
-                                            lv->quant, (size_t)n_el, out_v_f16);
+                                            v_sq, (size_t)n_el, out_v_f16);
 }
 
 static mk_status_t mk_mkkv_quantize_tensor_direct(
@@ -6704,16 +7272,60 @@ MK_API mk_status_t mk_mkkv_quantize_tensor(
     }
 }
 
+/* Stream row-by-row FP64 FWHT + canonical int4_g32 quantization with O(head_dim) scratch. */
+static mk_status_t mk_mkkv_quantize_int4_fwht_direct(
+    const float *values, size_t n_rows, size_t head_dim, int block_512,
+    uint8_t *dst_data, uint8_t *dst_scales) {
+    size_t row_dlen, row_slen, r;
+    float *row_f32;
+    mk_status_t st;
+
+    if (head_dim == 0u || (head_dim % 32u) != 0u) {
+        return MK_ERR_BAD_HEADER;
+    }
+    row_dlen = head_dim / 2u;
+    row_slen = (head_dim / 32u) * 2u;
+
+    row_f32 = (float *)malloc(head_dim * sizeof(float));
+    if (row_f32 == NULL) {
+        return MK_ERR_ALLOC;
+    }
+    for (r = 0u; r < n_rows; ++r) {
+        const float *src = values + r * head_dim;
+        if (block_512) {
+            st = mk_fwht_block512_f32_rows(src, head_dim, 1u, row_f32, head_dim);
+        } else {
+            st = mk_fwht_f32_rows(src, head_dim, 1u, head_dim, row_f32, head_dim);
+        }
+        if (st != MK_OK) {
+            free(row_f32);
+            return st;
+        }
+        st = mk_mkkv_quantize_tensor_direct(
+            row_f32, head_dim, MK_MKKV_QUANT_INT4_G32,
+            dst_data + r * row_dlen, dst_scales + r * row_slen);
+        if (st != MK_OK) {
+            free(row_f32);
+            return st;
+        }
+    }
+    free(row_f32);
+    return MK_OK;
+}
+
 typedef struct mk_mkkv_encode_ctx {
     uint8_t                     *buf;
     uint16_t                     version;
     mk_mkkv_quant_t              page_quant;
     int                          is_mla;
+    size_t                       n_rows;
     const mk_mkkv_layer_input_t *layers;
     const size_t                *layer_off;
     const size_t                *layer_n_el;
-    const size_t                *layer_dlen;
-    const size_t                *layer_slen;
+    const size_t                *layer_kdlen;
+    const size_t                *layer_vdlen;
+    const size_t                *layer_kslen;
+    const size_t                *layer_vslen;
 } mk_mkkv_encode_ctx_t;
 
 static mk_status_t mk_mkkv_encode_layer_task(size_t idx, void *arg) {
@@ -6721,15 +7333,17 @@ static mk_status_t mk_mkkv_encode_layer_task(size_t idx, void *arg) {
     const mk_mkkv_layer_input_t *li = &c->layers[idx];
     mk_mkkv_quant_t lq = (c->version == MK_MKKV_VERSION_V1) ? c->page_quant : li->quant;
     size_t n_el = c->layer_n_el[idx];
-    size_t kd_len = c->layer_dlen[idx];
-    size_t vd_len = c->is_mla ? 0u : kd_len;
-    size_t ks_len = c->layer_slen[idx];
-    size_t vs_len = c->is_mla ? 0u : ks_len;
+    size_t kd_len = c->layer_kdlen[idx];
+    size_t vd_len = c->layer_vdlen[idx];
+    size_t ks_len = c->layer_kslen[idx];
+    size_t vs_len = c->layer_vslen[idx];
     uint8_t *p = c->buf + c->layer_off[idx];
     uint8_t *kd_dst;
     uint8_t *vd_dst;
     uint8_t *ks_dst;
     uint8_t *vs_dst;
+    mk_mkkv_quant_t k_sq = MK_MKKV_QUANT_BF16;
+    mk_mkkv_quant_t v_sq = MK_MKKV_QUANT_BF16;
     mk_status_t st;
 
     mk_write_u16_le(p, li->layer_id); p += 2u;
@@ -6739,7 +7353,12 @@ static mk_status_t mk_mkkv_encode_layer_task(size_t idx, void *arg) {
         p[1] = 0u;
         p += 2u;
     } else {
-        p[0] = mk_mkkv_quant_to_v2_u8(lq);
+        uint8_t v2_q = 0u;
+        st = mk_mkkv_quant_to_v2_u8(lq, &v2_q);
+        if (st != MK_OK) {
+            return st;
+        }
+        p[0] = v2_q;
         p[1] = (uint8_t)mk_mkkv_quant_group_size(lq);
         p[2] = 0u;
         p[3] = 0u;
@@ -6755,9 +7374,31 @@ static mk_status_t mk_mkkv_encode_layer_task(size_t idx, void *arg) {
     ks_dst = vd_dst + vd_len;
     vs_dst = ks_dst + ks_len;
 
-    st = mk_mkkv_quantize_tensor_direct(li->k_f32, n_el, lq, kd_dst, ks_len > 0u ? ks_dst : NULL);
+    if (lq == MK_MKKV_QUANT_MLA_INT4_G32_FWHT || lq == MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512) {
+        int b512 = (lq == MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512) ? 1 : 0;
+        st = mk_mkkv_quantize_int4_fwht_direct(
+            li->k_f32, c->n_rows, (size_t)li->head_dim, b512, kd_dst, ks_dst);
+    } else {
+        st = mk_mkkv_quant_k_storage(lq, &k_sq);
+        if (st != MK_OK) {
+            return st;
+        }
+        st = mk_mkkv_quantize_tensor_direct(
+            li->k_f32, n_el, k_sq, kd_dst, ks_len > 0u ? ks_dst : NULL);
+    }
     if (st == MK_OK && !c->is_mla) {
-        st = mk_mkkv_quantize_tensor_direct(li->v_f32, n_el, lq, vd_dst, vs_len > 0u ? vs_dst : NULL);
+        if (lq == MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT ||
+            lq == MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT) {
+            st = mk_mkkv_quantize_int4_fwht_direct(
+                li->v_f32, c->n_rows, (size_t)li->head_dim, 0, vd_dst, vs_dst);
+        } else {
+            st = mk_mkkv_quant_v_storage(lq, &v_sq);
+            if (st != MK_OK) {
+                return st;
+            }
+            st = mk_mkkv_quantize_tensor_direct(
+                li->v_f32, n_el, v_sq, vd_dst, vs_len > 0u ? vs_dst : NULL);
+        }
     }
     return st;
 }
@@ -6773,14 +7414,18 @@ static mk_status_t mk_mkkv_encode_impl(
     int is_mla = 0;
     int is_generic_global = 0;
     uint8_t *buf = NULL;
+    uint8_t v1_q_byte = 0u;
+    uint64_t n_rows_u64 = 0u;
     uint64_t expanded_fp32_bytes = 0u;
     uint64_t total_wire_bytes = (uint64_t)MK_MKKV_HEADER_BYTES;
     size_t max_page_bytes = 0u;
     size_t max_decoded_bytes = 0u;
     size_t layer_off[MK_MKKV_MAX_GENERIC_LAYERS];
     size_t layer_n_el[MK_MKKV_MAX_GENERIC_LAYERS];
-    size_t layer_dlen[MK_MKKV_MAX_GENERIC_LAYERS];
-    size_t layer_slen[MK_MKKV_MAX_GENERIC_LAYERS];
+    size_t layer_kdlen[MK_MKKV_MAX_GENERIC_LAYERS];
+    size_t layer_vdlen[MK_MKKV_MAX_GENERIC_LAYERS];
+    size_t layer_kslen[MK_MKKV_MAX_GENERIC_LAYERS];
+    size_t layer_vslen[MK_MKKV_MAX_GENERIC_LAYERS];
     mk_mkkv_encode_ctx_t ctx;
     size_t i;
     mk_status_t st;
@@ -6789,6 +7434,12 @@ static mk_status_t mk_mkkv_encode_impl(
     if (out_len != NULL) { *out_len = 0u; }
     if (layers == NULL || out_bytes == NULL || out_len == NULL) {
         return MK_ERR_INVALID_ARG;
+    }
+    if (version == MK_MKKV_VERSION_V1) {
+        st = mk_mkkv_quant_to_v1_u8(page_quant, &v1_q_byte);
+        if (st != MK_OK) {
+            return st;
+        }
     }
     st = mk_resolve_max_page_bytes(&max_page_bytes);
     if (st != MK_OK) {
@@ -6823,6 +7474,10 @@ static mk_status_t mk_mkkv_encode_impl(
             return MK_ERR_BAD_HEADER;
         }
     }
+    if (!mk_mul_u64((uint64_t)n_tokens, (uint64_t)n_kv_heads, &n_rows_u64) ||
+        n_rows_u64 > (uint64_t)SIZE_MAX) {
+        return MK_ERR_OVERFLOW;
+    }
 
     /* Pass 1: validate ALL layers, compute exact disjoint offsets, and enforce
      * aggregate expanded FP32 + wire budgets BEFORE allocating the output buffer. */
@@ -6835,7 +7490,7 @@ static mk_status_t mk_mkkv_encode_impl(
         for (i = 0u; i < n_layers; ++i) {
             const mk_mkkv_layer_input_t *li = &layers[i];
             mk_mkkv_quant_t lq = (version == MK_MKKV_VERSION_V1) ? page_quant : li->quant;
-            size_t n_el = 0u, exp_dlen = 0u, exp_slen = 0u;
+            size_t n_el = 0u, kd_len = 0u, vd_len = 0u, ks_len = 0u, vs_len = 0u;
             uint64_t layer_fp32 = 0u, layer_wire = 0u;
             if (li->k_f32 == NULL || (is_mla ? (li->v_f32 != NULL) : (li->v_f32 == NULL))) {
                 return MK_ERR_BAD_HEADER;
@@ -6854,15 +7509,22 @@ static mk_status_t mk_mkkv_encode_impl(
             if (version == MK_MKKV_VERSION_V1 && li->quant != page_quant) {
                 return MK_ERR_BAD_QUANT;
             }
+            if (version == MK_MKKV_VERSION_V2) {
+                uint8_t v2_q = 0u;
+                st = mk_mkkv_quant_to_v2_u8(lq, &v2_q);
+                if (st != MK_OK) {
+                    return st;
+                }
+            }
             if (strict_bolt_geometry) {
                 uint16_t exp_hd = li->is_global ? MK_BOLT_GLOBAL_HEAD_DIM : MK_BOLT_LOCAL_HEAD_DIM;
                 if (li->head_dim != exp_hd) {
                     return MK_ERR_BAD_HEADER;
                 }
             }
-            st = mk_mkkv_expected_layer_lens_bounded(lq, n_tokens, n_kv_heads, li->head_dim,
-                                                     max_page_bytes,
-                                                     &n_el, &exp_dlen, &exp_slen);
+            st = mk_mkkv_expected_layer_kv_lens_bounded(scope, lq, n_tokens, n_kv_heads, li->head_dim,
+                                                        max_page_bytes,
+                                                        &n_el, &kd_len, &vd_len, &ks_len, &vs_len);
             if (st != MK_OK) {
                 return st;
             }
@@ -6871,14 +7533,16 @@ static mk_status_t mk_mkkv_encode_impl(
                 expanded_fp32_bytes > (uint64_t)max_decoded_bytes) {
                 return MK_ERR_SIZE_LIMIT;
             }
-            layer_off[i] = (size_t)total_wire_bytes;
-            layer_n_el[i] = n_el;
-            layer_dlen[i] = exp_dlen;
-            layer_slen[i] = exp_slen;
-            if (!mk_add_u64(desc_bytes, (uint64_t)exp_dlen, &layer_wire) ||
-                (!is_mla && !mk_add_u64(layer_wire, (uint64_t)exp_dlen, &layer_wire)) ||
-                !mk_add_u64(layer_wire, (uint64_t)exp_slen, &layer_wire) ||
-                (!is_mla && !mk_add_u64(layer_wire, (uint64_t)exp_slen, &layer_wire)) ||
+            layer_off[i]   = (size_t)total_wire_bytes;
+            layer_n_el[i]  = n_el;
+            layer_kdlen[i] = kd_len;
+            layer_vdlen[i] = vd_len;
+            layer_kslen[i] = ks_len;
+            layer_vslen[i] = vs_len;
+            if (!mk_add_u64(desc_bytes, (uint64_t)kd_len, &layer_wire) ||
+                !mk_add_u64(layer_wire, (uint64_t)vd_len, &layer_wire) ||
+                !mk_add_u64(layer_wire, (uint64_t)ks_len, &layer_wire) ||
+                !mk_add_u64(layer_wire, (uint64_t)vs_len, &layer_wire) ||
                 !mk_add_u64(total_wire_bytes, layer_wire, &total_wire_bytes) ||
                 total_wire_bytes > (uint64_t)max_page_bytes) {
                 return MK_ERR_SIZE_LIMIT;
@@ -6896,7 +7560,7 @@ static mk_status_t mk_mkkv_encode_impl(
     memcpy(buf, "MKKV", 4u);
     mk_write_u16_le(buf + 4u, version);
     buf[6u] = (uint8_t)scope;
-    buf[7u] = (version == MK_MKKV_VERSION_V1) ? (uint8_t)page_quant : MK_MKKV_QUANT_MIXED_V2;
+    buf[7u] = (version == MK_MKKV_VERSION_V1) ? v1_q_byte : MK_MKKV_QUANT_MIXED_V2;
     mk_write_u16_le(buf + 8u, (version == MK_MKKV_VERSION_V1)
                                   ? mk_mkkv_quant_group_size(page_quant)
                                   : 0u);
@@ -6909,11 +7573,14 @@ static mk_status_t mk_mkkv_encode_impl(
     ctx.version = version;
     ctx.page_quant = page_quant;
     ctx.is_mla = is_mla;
+    ctx.n_rows = (size_t)n_rows_u64;
     ctx.layers = layers;
     ctx.layer_off = layer_off;
     ctx.layer_n_el = layer_n_el;
-    ctx.layer_dlen = layer_dlen;
-    ctx.layer_slen = layer_slen;
+    ctx.layer_kdlen = layer_kdlen;
+    ctx.layer_vdlen = layer_vdlen;
+    ctx.layer_kslen = layer_kslen;
+    ctx.layer_vslen = layer_vslen;
 
     st = mk_run_tasks_parallel(
         n_layers, n_threads, (size_t)total_wire_bytes - MK_MKKV_HEADER_BYTES,

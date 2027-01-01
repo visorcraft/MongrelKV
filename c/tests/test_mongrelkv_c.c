@@ -1245,6 +1245,21 @@ static int json_next_array_obj(
     return 0;
 }
 
+static int json_get_bool_default(
+    const char *s, size_t start, size_t end, const char *key, int default_val) {
+    size_t vs = 0u;
+    if (!json_find_key_in_span(s, start, end, key, &vs) || vs >= end) {
+        return default_val;
+    }
+    if (vs + 4u <= end && memcmp(s + vs, "true", 4u) == 0) {
+        return 1;
+    }
+    if (vs + 5u <= end && memcmp(s + vs, "false", 5u) == 0) {
+        return 0;
+    }
+    return default_val;
+}
+
 static void sha256_f32_update(mk_sha256_ctx_t *ctx, const float *vals, size_t n) {
     size_t i;
     uint8_t le[4];
@@ -1304,11 +1319,14 @@ static void test_official_conformance_suite(void) {
             mk_mkkv_page_t page;
             char exp_deq_sha[80];
             mk_sha256_ctx_t sctx;
+            int strict_bolt = json_get_bool_default(vj, os, oe, "strict_bolt_geometry", 1);
+            int is_mla;
             size_t li;
             MK_ASSERT(json_get_string(vj, os, oe, "dequant_f32_le_sha256", exp_deq_sha, sizeof(exp_deq_sha)));
             MK_ASSERT(mk_detect_format(raw, raw_len) == MK_FORMAT_MKKV);
-            MK_ASSERT_STATUS(mk_mkkv_parse(raw, raw_len, 1, &page), MK_OK);
+            MK_ASSERT_STATUS(mk_mkkv_parse(raw, raw_len, strict_bolt, &page), MK_OK);
             MK_ASSERT(page.version == (uint16_t)exp_ver);
+            is_mla = (page.scope == MK_SCOPE_GENERIC_MLA) ? 1 : 0;
 
             mk_sha256_init(&sctx);
             {
@@ -1320,11 +1338,13 @@ static void test_official_conformance_suite(void) {
                 for (li = 0u; li < (size_t)page.n_layers; ++li) {
                     size_t n_el = (size_t)page.n_tokens * (size_t)page.n_kv_heads * (size_t)page.layers[li].head_dim;
                     re_ks[li] = (float *)malloc(n_el * sizeof(float));
-                    re_vs[li] = (float *)malloc(n_el * sizeof(float));
-                    MK_ASSERT(re_ks[li] != NULL && re_vs[li] != NULL);
+                    re_vs[li] = is_mla ? NULL : (float *)malloc(n_el * sizeof(float));
+                    MK_ASSERT(re_ks[li] != NULL && (is_mla || re_vs[li] != NULL));
                     MK_ASSERT_STATUS(mk_mkkv_dequantize_layer(&page, li, re_ks[li], re_vs[li], n_el), MK_OK);
                     sha256_f32_update(&sctx, re_ks[li], n_el);
-                    sha256_f32_update(&sctx, re_vs[li], n_el);
+                    if (!is_mla) {
+                        sha256_f32_update(&sctx, re_vs[li], n_el);
+                    }
                     re_inputs[li].layer_id  = page.layers[li].layer_id;
                     re_inputs[li].head_dim  = page.layers[li].head_dim;
                     re_inputs[li].is_global = page.layers[li].is_global;
@@ -1336,7 +1356,7 @@ static void test_official_conformance_suite(void) {
                 mk_hex_encode(dig, 32u, got_sha);
                 MK_ASSERT(strcmp(got_sha, exp_deq_sha) == 0);
 
-                /* Verify BF16 re-encode is 100% byte-identical and quantized re-encode parses cleanly */
+                /* Verify bit-exact re-encode parity across ALL positive MKKV fixtures (incl. FWHT!) */
                 {
                     uint8_t *reenc = NULL;
                     size_t reenc_len = 0u;
@@ -1344,19 +1364,17 @@ static void test_official_conformance_suite(void) {
                     if (page.is_mixed_v2) {
                         MK_ASSERT_STATUS(
                             mk_mkkv_encode_v2(page.scope, page.n_tokens, page.n_kv_heads,
-                                              re_inputs, (size_t)page.n_layers, 1, &reenc, &reenc_len),
+                                              re_inputs, (size_t)page.n_layers, strict_bolt, &reenc, &reenc_len),
                             MK_OK);
                     } else {
                         MK_ASSERT_STATUS(
                             mk_mkkv_encode_v1(page.scope, page.page_quant, page.n_tokens, page.n_kv_heads,
-                                              re_inputs, (size_t)page.n_layers, 1, &reenc, &reenc_len),
+                                              re_inputs, (size_t)page.n_layers, strict_bolt, &reenc, &reenc_len),
                             MK_OK);
                     }
                     MK_ASSERT(reenc_len == raw_len);
-                    if (!page.is_mixed_v2 && page.page_quant == MK_MKKV_QUANT_BF16) {
-                        MK_ASSERT(memcmp(reenc, raw, raw_len) == 0);
-                    }
-                    MK_ASSERT_STATUS(mk_mkkv_parse(reenc, reenc_len, 1, &reparsed), MK_OK);
+                    MK_ASSERT(memcmp(reenc, raw, raw_len) == 0);
+                    MK_ASSERT_STATUS(mk_mkkv_parse(reenc, reenc_len, strict_bolt, &reparsed), MK_OK);
                     mk_mkkv_page_free(&reparsed);
                     mk_free(reenc);
                 }
@@ -1481,9 +1499,9 @@ static void test_official_conformance_suite(void) {
         mk_free(raw);
         n_pos++;
     }
-    MK_ASSERT(n_pos == 11);
+    MK_ASSERT(n_pos == 15);
 
-    /* 2. ALL 33 adversarial negative binary fixtures must fail closed with EXACT status! */
+    /* 2. ALL 38 adversarial negative binary fixtures must fail closed with EXACT status! */
     MK_ASSERT(json_find_container_span(vj, 0u, vjson_len, "negative", '[', ']', &arr_s, &arr_e));
     cur = arr_s + 1u;
     while (json_next_array_obj(vj, arr_e, &cur, &os, &oe)) {
@@ -1524,7 +1542,8 @@ static void test_official_conformance_suite(void) {
         else MK_ASSERT(0);
 
         if (strcmp(fmt, "MKKV") == 0) {
-            st = mk_mkkv_parse(raw, raw_len, 1, &mp);
+            int strict_bolt = json_get_bool_default(vj, os, oe, "strict_bolt_geometry", 1);
+            st = mk_mkkv_parse(raw, raw_len, strict_bolt, &mp);
             MK_ASSERT_STATUS(st, want);
         } else if (strcmp(fmt, "MHSP") == 0) {
             st = mk_mhsp_decode(raw, raw_len, &hp);
@@ -1541,7 +1560,7 @@ static void test_official_conformance_suite(void) {
         mk_free(raw);
         n_neg++;
     }
-    MK_ASSERT(n_neg == 33);
+    MK_ASSERT(n_neg == 38);
 
     /* 3. ALL 3 RoPE reference vectors (with checked dimension & allocation arithmetic) */
     MK_ASSERT(json_find_container_span(vj, 0u, vjson_len, "rope", '[', ']', &arr_s, &arr_e));
@@ -3400,6 +3419,293 @@ static void test_zero_borrow_int4_swar_and_simd_parity(void) {
     }
 }
 
+static void test_hadamard_fwht_v_mla_and_heavy_tail_snr(void) {
+    /* 1. Direct FWHT involutivity, Parseval energy preservation, bit-exact [512..576) RoPE tail,
+     *    and atomic rollback on FP32 overflow. */
+    {
+        const size_t dims[5] = {32u, 64u, 128u, 256u, 512u};
+        uint32_t rng = 0x2027F00Du;
+        size_t di, i;
+        for (di = 0u; di < 5u; ++di) {
+            size_t d = dims[di];
+            size_t n = 3u * d;
+            float *inp = (float *)malloc(n * sizeof(float));
+            float *h   = (float *)malloc(n * sizeof(float));
+            float *hh  = (float *)malloc(n * sizeof(float));
+            double e_in = 0.0, e_h = 0.0;
+            MK_ASSERT(inp != NULL && h != NULL && hh != NULL);
+            for (i = 0u; i < n; ++i) {
+                inp[i] = mk_det_val(&rng, 2.0f);
+                e_in += (double)inp[i] * (double)inp[i];
+            }
+            MK_ASSERT_STATUS(mk_fwht_f32_rows(inp, n, 3u, d, h, n), MK_OK);
+            for (i = 0u; i < n; ++i) {
+                e_h += (double)h[i] * (double)h[i];
+            }
+            MK_ASSERT(fabs(e_in - e_h) < e_in * 1e-5);
+            /* In-place inverse == out-of-place inverse == original */
+            memcpy(hh, h, n * sizeof(float));
+            MK_ASSERT_STATUS(mk_fwht_f32_rows(hh, n, 3u, d, hh, n), MK_OK);
+            for (i = 0u; i < n; ++i) {
+                MK_ASSERT(fabsf(hh[i] - inp[i]) < 1e-5f);
+            }
+            free(inp);
+            free(h);
+            free(hh);
+        }
+
+        /* Block-512 FWHT preserves [512..576) bit-for-bit (including -0.0f) */
+        {
+            float orig[2u * 576u];
+            float work[2u * 576u];
+            for (i = 0u; i < 2u * 576u; ++i) {
+                orig[i] = mk_det_val(&rng, 1.5f);
+            }
+            orig[512u] = -0.0f;
+            memcpy(work, orig, sizeof(orig));
+            MK_ASSERT_STATUS(mk_fwht_block512_f32_rows(work, 2u * 576u, 2u, work, 2u * 576u), MK_OK);
+            for (i = 512u; i < 576u; ++i) {
+                MK_ASSERT(memcmp(&work[i], &orig[i], sizeof(float)) == 0);
+                MK_ASSERT(memcmp(&work[576u + i], &orig[576u + i], sizeof(float)) == 0);
+            }
+            MK_ASSERT_STATUS(mk_fwht_block512_f32_rows(work, 2u * 576u, 2u, work, 2u * 576u), MK_OK);
+            for (i = 0u; i < 2u * 576u; ++i) {
+                MK_ASSERT(fabsf(work[i] - orig[i]) < 1e-5f);
+            }
+        }
+
+        /* Atomic error rollback on in-place FP32 overflow: row 0 MUST remain untouched! */
+        {
+            float buf[64], orig[64];
+            for (i = 0u; i < 32u; ++i) buf[i] = 1.0f;
+            for (i = 32u; i < 64u; ++i) buf[i] = 3.0e38f;
+            memcpy(orig, buf, sizeof(orig));
+            MK_ASSERT_STATUS(mk_fwht_f32_rows(buf, 64u, 2u, 32u, buf, 64u), MK_ERR_NON_FINITE);
+            MK_ASSERT(memcmp(buf, orig, sizeof(orig)) == 0);
+            MK_ASSERT_STATUS(mk_fwht_f32_rows(buf, 64u, 2u, 96u, buf, 64u), MK_ERR_BAD_HEADER);
+            MK_ASSERT_STATUS(mk_fwht_f32_rows(buf, 31u, 1u, 32u, buf, 32u), MK_ERR_BUFFER_TOO_SMALL);
+        }
+    }
+
+    /* 2. Full MKKV v2 FWHT encode (serial + parallel), parse, F32/BF16/F16 parity, & negatives. */
+    {
+        const uint16_t lids[4] = {5u, 11u, 17u, 23u};
+        const uint32_t n_tokens = 4u;
+        const uint16_t n_kv_heads = 2u;
+        const uint16_t hd = 512u;
+        const size_t n_el = (size_t)n_tokens * (size_t)n_kv_heads * (size_t)hd;
+        float *k_src = (float *)malloc(n_el * sizeof(float));
+        float *v_src = (float *)malloc(n_el * sizeof(float));
+        float *dk32  = (float *)malloc(n_el * sizeof(float));
+        float *dv32  = (float *)malloc(n_el * sizeof(float));
+        uint16_t *dkbf = (uint16_t *)malloc(n_el * sizeof(uint16_t));
+        uint16_t *dvbf = (uint16_t *)malloc(n_el * sizeof(uint16_t));
+        uint16_t *dk16 = (uint16_t *)malloc(n_el * sizeof(uint16_t));
+        uint16_t *dv16 = (uint16_t *)malloc(n_el * sizeof(uint16_t));
+        mk_mkkv_layer_input_t inputs[4];
+        uint8_t *blob_ser = NULL, *blob_par = NULL;
+        size_t len_ser = 0u, len_par = 0u;
+        mk_mkkv_page_t page;
+        uint32_t rng = 0x55AA1234u;
+        size_t i;
+
+        MK_ASSERT(k_src && v_src && dk32 && dv32 && dkbf && dvbf && dk16 && dv16);
+        for (i = 0u; i < n_el; ++i) {
+            k_src[i] = mk_det_val(&rng, 1.5f);
+            v_src[i] = mk_det_val(&rng, 1.5f);
+        }
+        for (i = 0u; i < 4u; ++i) {
+            inputs[i].layer_id  = lids[i];
+            inputs[i].head_dim  = hd;
+            inputs[i].is_global = 1u;
+            inputs[i].quant     = (i == 3u) ? MK_MKKV_QUANT_K_INT4_V_INT4_G32_FWHT
+                                            : MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT;
+            inputs[i].k_f32     = k_src;
+            inputs[i].v_f32     = v_src;
+        }
+        /* Reject FWHT in v1 encode! */
+        {
+            uint8_t *bad_b = NULL;
+            size_t bad_l = 0u;
+            MK_ASSERT_STATUS(
+                mk_mkkv_encode_v1(MK_SCOPE_FA_5_11_17_23, MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT,
+                                  n_tokens, n_kv_heads, inputs, 4u, 1, &bad_b, &bad_l),
+                MK_ERR_BAD_QUANT);
+            MK_ASSERT(bad_b == NULL && bad_l == 0u);
+        }
+        MK_ASSERT_STATUS(
+            mk_mkkv_encode_v2(MK_SCOPE_FA_5_11_17_23, n_tokens, n_kv_heads,
+                              inputs, 4u, 1, &blob_ser, &len_ser),
+            MK_OK);
+        MK_ASSERT_STATUS(
+            mk_mkkv_encode_v2_parallel(MK_SCOPE_FA_5_11_17_23, n_tokens, n_kv_heads,
+                                       inputs, 4u, 1, 2u, &blob_par, &len_par),
+            MK_OK);
+        MK_ASSERT(len_ser == len_par && memcmp(blob_ser, blob_par, len_ser) == 0);
+        MK_ASSERT_STATUS(mk_mkkv_parse(blob_ser, len_ser, 1, &page), MK_OK);
+        MK_ASSERT(page.layers[0].k_data_len == n_el && page.layers[0].v_data_len == n_el / 2u);
+        MK_ASSERT(page.layers[3].k_data_len == n_el / 2u && page.layers[3].v_data_len == n_el / 2u);
+
+        for (i = 0u; i < 4u; i += 3u) {
+            size_t j;
+            MK_ASSERT_STATUS(mk_mkkv_dequantize_layer(&page, i, dk32, dv32, n_el), MK_OK);
+            MK_ASSERT_STATUS(mk_mkkv_dequantize_layer_to_bf16(&page, i, dkbf, dvbf, n_el), MK_OK);
+            MK_ASSERT_STATUS(mk_mkkv_dequantize_layer_to_f16(&page, i, dk16, dv16, n_el), MK_OK);
+            for (j = 0u; j < n_el; ++j) {
+                uint16_t exp_bf = 0u, exp_16 = 0u;
+                MK_ASSERT_STATUS(mk_f32_to_bf16_finite(dk32[j], &exp_bf), MK_OK);
+                MK_ASSERT(dkbf[j] == exp_bf);
+                MK_ASSERT_STATUS(mk_f32_to_bf16_finite(dv32[j], &exp_bf), MK_OK);
+                MK_ASSERT(dvbf[j] == exp_bf);
+                MK_ASSERT_STATUS(mk_f32_to_f16_finite(dk32[j], &exp_16), MK_OK);
+                MK_ASSERT(dk16[j] == exp_16);
+                MK_ASSERT_STATUS(mk_f32_to_f16_finite(dv32[j], &exp_16), MK_OK);
+                MK_ASSERT(dv16[j] == exp_16);
+            }
+        }
+
+        /* Single-plane tensor APIs MUST reject composite/FWHT quant kinds fail closed. */
+        {
+            uint8_t *qd = NULL, *qs = NULL;
+            size_t qdl = 0u, qsl = 0u;
+            MK_ASSERT_STATUS(
+                mk_mkkv_quantize_tensor(k_src, n_el, MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT,
+                                        &qd, &qdl, &qs, &qsl),
+                MK_ERR_BAD_QUANT);
+            MK_ASSERT_STATUS(
+                mk_mkkv_dequantize_tensor(page.layers[0].k_data, page.layers[0].k_data_len,
+                                          page.layers[0].k_scales_f16, page.layers[0].k_scales_len,
+                                          MK_MKKV_QUANT_K_INT8_V_INT4_G32_FWHT, n_el, dk32),
+                MK_ERR_BAD_QUANT);
+        }
+
+        mk_mkkv_page_free(&page);
+        mk_free(blob_ser);
+        mk_free(blob_par);
+        free(k_src); free(v_src); free(dk32); free(dv32);
+        free(dkbf); free(dvbf); free(dk16); free(dv16);
+    }
+
+    /* 3. Synthetic heavy-tail MLA d=576 (512 c_KV + 64 k_pe) MSE/SNR gain vs std int4_g32 */
+    {
+        const uint32_t n_tok = 16u;
+        const uint16_t hd = 576u;
+        const size_t n_el = (size_t)n_tok * (size_t)hd;
+        float *mla_ht = (float *)malloc(n_el * sizeof(float));
+        float *dec_std = (float *)malloc(n_el * sizeof(float));
+        float *dec_fwht = (float *)malloc(n_el * sizeof(float));
+        uint16_t *dec_bf16 = (uint16_t *)malloc(n_el * sizeof(uint16_t));
+        uint16_t *dec_f16  = (uint16_t *)malloc(n_el * sizeof(uint16_t));
+        uint32_t rng = 0xCAFE1234u;
+        mk_mkkv_layer_input_t in;
+        uint8_t *b_std = NULL, *b_fwht = NULL;
+        size_t l_std = 0u, l_fwht = 0u;
+        mk_mkkv_page_t p_std, p_fwht;
+        double mse_std = 0.0, mse_fwht = 0.0;
+        size_t r, c, i;
+
+        MK_ASSERT(mla_ht && dec_std && dec_fwht && dec_bf16 && dec_f16);
+        for (r = 0u; r < (size_t)n_tok; ++r) {
+            for (c = 0u; c < (size_t)hd; ++c) {
+                float val = mk_det_val(&rng, 0.90f);
+                if (c < 512u && (c % 32u) == (((c / 32u) * 7u + 3u) % 32u)) {
+                    float sign;
+                    float amp;
+                    rng = (rng * 1664525u) + 1013904223u;
+                    sign = (((rng >> 24u) & 1u) == 0u) ? 1.0f : -1.0f;
+                    amp = 8.0f + ((float)((rng >> 16u) & 0xFFu) / 255.0f) * 8.0f;
+                    val += sign * amp;
+                }
+                mla_ht[r * (size_t)hd + c] = val;
+            }
+        }
+        in.layer_id = 0u; in.head_dim = hd; in.is_global = 1u;
+        in.k_f32 = mla_ht; in.v_f32 = NULL;
+
+        in.quant = MK_MKKV_QUANT_INT4_G32;
+        MK_ASSERT_STATUS(mk_mkkv_encode_v2(MK_SCOPE_GENERIC_MLA, n_tok, 1u, &in, 1u, 0, &b_std, &l_std), MK_OK);
+        in.quant = MK_MKKV_QUANT_MLA_INT4_G32_FWHT_B512;
+        MK_ASSERT_STATUS(mk_mkkv_encode_v2(MK_SCOPE_GENERIC_MLA, n_tok, 1u, &in, 1u, 0, &b_fwht, &l_fwht), MK_OK);
+        /* Identical wire size! */
+        MK_ASSERT(l_std == l_fwht);
+
+        MK_ASSERT_STATUS(mk_mkkv_parse(b_std, l_std, 0, &p_std), MK_OK);
+        MK_ASSERT_STATUS(mk_mkkv_parse(b_fwht, l_fwht, 0, &p_fwht), MK_OK);
+        MK_ASSERT_STATUS(mk_mkkv_dequantize_layer(&p_std, 0u, dec_std, NULL, n_el), MK_OK);
+        MK_ASSERT_STATUS(mk_mkkv_dequantize_layer(&p_fwht, 0u, dec_fwht, NULL, n_el), MK_OK);
+        MK_ASSERT_STATUS(mk_mkkv_dequantize_layer_to_bf16(&p_fwht, 0u, dec_bf16, NULL, n_el), MK_OK);
+        MK_ASSERT_STATUS(mk_mkkv_dequantize_layer_to_f16(&p_fwht, 0u, dec_f16, NULL, n_el), MK_OK);
+
+        for (i = 0u; i < n_el; ++i) {
+            double ds = (double)dec_std[i] - (double)mla_ht[i];
+            double df = (double)dec_fwht[i] - (double)mla_ht[i];
+            uint16_t exp_bf = 0u, exp_16 = 0u;
+            mse_std += ds * ds;
+            mse_fwht += df * df;
+            MK_ASSERT_STATUS(mk_f32_to_bf16_finite(dec_fwht[i], &exp_bf), MK_OK);
+            MK_ASSERT_STATUS(mk_f32_to_f16_finite(dec_fwht[i], &exp_16), MK_OK);
+            MK_ASSERT(dec_bf16[i] == exp_bf && dec_f16[i] == exp_16);
+        }
+        mse_std /= (double)n_el;
+        mse_fwht /= (double)n_el;
+        MK_ASSERT(mse_fwht < mse_std * 0.50);
+
+        mk_mkkv_page_free(&p_std);
+        mk_mkkv_page_free(&p_fwht);
+        mk_free(b_std);
+        mk_free(b_fwht);
+        free(mla_ht); free(dec_std); free(dec_fwht); free(dec_bf16); free(dec_f16);
+    }
+
+    /* 4. Partial-overlap rejection + canonical 1/sqrt(d) binary64 parity across all 11 dims */
+    {
+        float ov_buf[64];
+        float ov_b512[600];
+        size_t i;
+        static const struct { size_t d; uint64_t bits; } k_dims[11] = {
+            {    32u, UINT64_C(0x3fc6a09e667f3bcc) },
+            {    64u, UINT64_C(0x3fc0000000000000) },
+            {   128u, UINT64_C(0x3fb6a09e667f3bcc) },
+            {   256u, UINT64_C(0x3fb0000000000000) },
+            {   512u, UINT64_C(0x3fa6a09e667f3bcc) },
+            {  1024u, UINT64_C(0x3fa0000000000000) },
+            {  2048u, UINT64_C(0x3f96a09e667f3bcc) },
+            {  4096u, UINT64_C(0x3f90000000000000) },
+            {  8192u, UINT64_C(0x3f86a09e667f3bcc) },
+            { 16384u, UINT64_C(0x3f80000000000000) },
+            { 32768u, UINT64_C(0x3f76a09e667f3bcc) }
+        };
+
+        for (i = 0u; i < 64u; ++i) ov_buf[i] = (float)i;
+        MK_ASSERT_STATUS(mk_fwht_f32_rows(ov_buf, 32u, 1u, 32u, ov_buf + 1, 32u), MK_ERR_INVALID_ARG);
+        MK_ASSERT_STATUS(mk_fwht_f32_rows(ov_buf + 1, 32u, 1u, 32u, ov_buf, 32u), MK_ERR_INVALID_ARG);
+        MK_ASSERT(ov_buf[0] == 0.0f && ov_buf[1] == 1.0f);
+
+        for (i = 0u; i < 600u; ++i) ov_b512[i] = (float)i;
+        MK_ASSERT_STATUS(mk_fwht_block512_f32_rows(ov_b512, 576u, 1u, ov_b512 + 8, 576u), MK_ERR_INVALID_ARG);
+        MK_ASSERT_STATUS(mk_fwht_block512_f32_rows(ov_b512 + 8, 576u, 1u, ov_b512, 576u), MK_ERR_INVALID_ARG);
+
+        for (i = 0u; i < 11u; ++i) {
+            size_t d = k_dims[i].d;
+            float *basis = (float *)calloc(d, sizeof(float));
+            double dv = 0.0;
+            float want;
+            uint32_t got_u32 = 0u, want_u32 = 0u;
+            MK_ASSERT(basis != NULL);
+            basis[0] = 1.0f;
+            MK_ASSERT_STATUS(mk_fwht_f32_rows(basis, d, 1u, d, basis, d), MK_OK);
+            memcpy(&dv, &k_dims[i].bits, sizeof(dv));
+            want = (float)dv;
+            memcpy(&got_u32, &basis[0], sizeof(got_u32));
+            memcpy(&want_u32, &want, sizeof(want_u32));
+            MK_ASSERT(got_u32 == want_u32);
+            memcpy(&got_u32, &basis[d - 1u], sizeof(got_u32));
+            MK_ASSERT(got_u32 == want_u32);
+            free(basis);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     const char *env_dir = getenv("MONGRELKV_CONFORMANCE_DIR");
     int i;
@@ -3429,6 +3735,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_parallel_direct_buffer_encode_determinism_and_rounding);
     RUN_TEST(test_mkkv_byte_caps_and_env_overrides);
     RUN_TEST(test_zero_borrow_int4_swar_and_simd_parity);
+    RUN_TEST(test_hadamard_fwht_v_mla_and_heavy_tail_snr);
 
     printf("C11 tests: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;

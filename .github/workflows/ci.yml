@@ -34,7 +34,7 @@ jobs:
         run: make test
 
   python:
-    name: Python (pytest & 59-vector conformance)
+    name: Python (pytest & 68-vector conformance)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,7 +45,7 @@ jobs:
         run: pip install -e "./python[dev]"
       - name: Run pytest
         run: pytest -q python/tests
-      - name: Run 59-vector conformance CLI
+      - name: Run 68-vector conformance CLI
         run: mongrelkv-verify --conformance conformance/
 
   lean4:

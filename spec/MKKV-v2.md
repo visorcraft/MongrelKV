@@ -49,7 +49,7 @@ Layer IDs in the file MUST appear in strictly ascending order matching the scope
 | `6` | `fa_plus_top17` | `5, 11, 17, 18, 19, 20, 21, 22, 23` | Global layers + upper local layers |
 | `7` | `top_11_23` | `11..=23` (13 layers) | Mid-to-top owning layers |
 | `8` | `generic_global` | Dynamic `1..=64` strictly ascending `u16` layer IDs (`layer_id[i] > layer_id[i-1]`) | Arbitrary global full-attention layer set (Gemma 4 30L `[5,11,17,23,29]`, Gemma 4 60L `[5,11,17,23,29,35,41,47,53,59]`, Gemma 4 E2B `[4,9,14]`, pure-GQA models). Every layer is unconditionally global (`is_global = true`, `has_local_layers = false`, RoPE rebasing allowed). |
-| `9` | `generic_mla` | Dynamic `1..=64` strictly ascending `u16` layer IDs (`layer_id[i] > layer_id[i-1]`) | Generic K-only 1-plane compressed MLA latent (e.g. DeepSeek-V2-Lite 27L, `n_kv_heads = 1`, `head_dim = 576 = 512 c_KV + 64 k_pe`). Every layer is global (`is_global = true`, `has_local_layers = false`) and stores K only (`v_data_len == 0`, `v_scales_len == 0`; expanded FP32 budget accounts for 1 plane `N * 4` bytes). Canonical production precision is uniform `int8_g32` (explicit `bf16` allowed for reference). |
+| `9` | `generic_mla` | Dynamic `1..=64` strictly ascending `u16` layer IDs (`layer_id[i] > layer_id[i-1]`) | Generic K-only 1-plane compressed MLA latent (e.g. DeepSeek-V2-Lite / DeepSeek-V3/V4 27L–61L, `n_kv_heads = 1`, `head_dim = 512` RoPE-free `c_KV` or `head_dim = 576 = 512 c_KV + 64 k_pe`). Every layer is global (`is_global = true`, `has_local_layers = false`) and stores K only (`v_data_len == 0`, `v_scales_len == 0`; expanded FP32 budget accounts for 1 plane `N * 4` bytes). Canonical production precision is uniform `int8_g32` (explicit `bf16` for reference) or policy-gated v2 Hadamard-rotated `mla_int4_g32_fwht` (`layer_quant_id = 6`, power-of-2 `head_dim >= 32`) / `mla_int4_g32_fwht_b512` (`layer_quant_id = 7`, RoPE-safe $H_{512} \oplus I_{64}$ on `head_dim = 576`), controllable via `allow_mla_int4` / `allow_mla_int4_fwht` (`spec/SECURITY.md`). |
 
 Canonical global vs local layer classification:
 - **Legacy Bolt E4B scopes (`scope_id` in `0..=7`):** Enforced in **BOTH** strict and relaxed geometry modes so `has_local_layers` cannot be spoofed:
@@ -88,28 +88,34 @@ Immediately following the 20-byte file header, `n_layers` layer records appear s
 
 | Offset | Size | Type | Field | Normative Requirement |
 |---:|---:|---|---|---|
-| `0` | 2 | `u16` | `layer_id` | For `scope_id` in `0..=7`: MUST equal `scope.layer_ids()[i]`. For `scope_id = 8`: strictly ascending (`layer_id[i] > layer_id[i-1]`, unconditionally `is_global = true`); duplicates or unsorted IDs fail closed. |
-| `2` | 2 | `u16` | `head_dim` | MUST be `>= 1`. |
-| `4` | 1 | `u8` | `layer_quant_id` | **`1=bf16`, `2=int8_g32`, `3=int4_g32`**. **`0` MUST fail closed.** |
-| `5` | 1 | `u8` | `layer_group_size` | MUST be `0` for `bf16`, `32` for `int8_g32`/`int4_g32`. |
+| `0` | 2 | `u16` | `layer_id` | For `scope_id` in `0..=7`: MUST equal `scope.layer_ids()[i]`. For `scope_id` in `{8, 9}`: strictly ascending (`layer_id[i] > layer_id[i-1]`, unconditionally `is_global = true`); duplicates or unsorted IDs fail closed. |
+| `2` | 2 | `u16` | `head_dim` | MUST be `>= 1` (see Section 4.3 for per-quant alignment/power-of-2 constraints). |
+| `4` | 1 | `u8` | `layer_quant_id` | **`1=bf16`, `2=int8_g32`, `3=int4_g32`, `4=k_int8_v_int4_g32_fwht`, `5=k_int4_v_int4_g32_fwht`, `6=mla_int4_g32_fwht`, `7=mla_int4_g32_fwht_b512`**. **`0` and `>= 8` MUST fail closed.** |
+| `5` | 1 | `u8` | `layer_group_size` | MUST be `0` for `bf16`, `32` for `layer_quant_id` in `2..=7`. |
 | `6` | 1 | `u8` | `reserved0` | MUST be `0x00`. |
 | `7` | 1 | `u8` | `reserved1` | MUST be `0x00`. |
-| `8` | 4 | `u32` | `k_data_len` | Byte length of `k_data`. |
-| `12` | 4 | `u32` | `v_data_len` | Byte length of `v_data` (MUST equal `k_data_len` for scopes `0..=8`; MUST be `0` for `scope_id = 9` `generic_mla`). |
-| `16` | 4 | `u32` | `k_scales_len` | Byte length of `k_scales_f16`. |
+| `8` | 4 | `u32` | `k_data_len` | Byte length of `k_data` (Section 4.3). |
+| `12` | 4 | `u32` | `v_data_len` | Byte length of `v_data` (Section 4.3: equals `k_data_len` for uniform non-MLA modes `{1, 2, 3, 5}`; equals `N / 2` for asymmetric `4=k_int8_v_int4_g32_fwht`; MUST be `0` for `scope_id = 9` `generic_mla`). |
+| `16` | 4 | `u32` | `k_scales_len` | Byte length of `k_scales_f16` (Section 4.3). |
 | `20` | 4 | `u32` | `v_scales_len` | Byte length of `v_scales_f16` (MUST equal `k_scales_len` for scopes `0..=8`; MUST be `0` for `scope_id = 9` `generic_mla`). |
 
-> **Important Wire-ID Distinction:** MongrelKV v1 header `quant_id` uses `{0, 1, 2}` while MongrelKV v2 per-layer `layer_quant_id` intentionally shifts to `{1, 2, 3}` so an uninitialized `0` byte in a v2 descriptor always fails closed.
+> **Important Wire-ID Distinction:** MongrelKV v1 header `quant_id` remains strictly `{0, 1, 2}` (`bf16`, `int8_g32`, `int4_g32`). MongrelKV v2 per-layer `layer_quant_id` intentionally starts at `1` (`{1..=7}`) so an uninitialized `0` byte in a v2 descriptor always fails closed. Hadamard-rotated FWHT modes (`4..=7`) are strictly v2-only and MUST be rejected in v1 headers.
 
 ### 4.3 Exact Payload Byte Lengths & Tensor Shape
 
 Each K and V tensor is stored in row-major `[n_tokens, n_kv_heads, head_dim]` order with `N = n_tokens * n_kv_heads * head_dim` elements (checked for overflow):
 
-| Quant Kind | Requirement | `data_len` (bytes) | `scales_len` (bytes) |
-|---|---|---|---|
-| `bf16` | — | `2 * N` | `0` |
-| `int8_g32` | `head_dim % 32 == 0` | `N` | `2 * (N / 32)` |
-| `int4_g32` | `head_dim % 32 == 0` and `N % 2 == 0` | `N / 2` | `2 * (N / 32)` |
+| v2 `layer_quant_id` | Canonical Name | Allowed Scopes | `head_dim` Requirement | `k_data_len` | `v_data_len` | `k_scales_len` | `v_scales_len` |
+|---:|---|---|---|---|---|---|---|
+| `1` | `bf16` | `0..=9` | `>= 1` | `2 * N` | `2 * N` (`0` on MLA `9`) | `0` | `0` |
+| `2` | `int8_g32` | `0..=9` | `head_dim % 32 == 0` | `N` | `N` (`0` on MLA `9`) | `2 * (N / 32)` | `2 * (N / 32)` (`0` on MLA `9`) |
+| `3` | `int4_g32` | `0..=9` | `head_dim % 32 == 0` | `N / 2` | `N / 2` (`0` on MLA `9`) | `2 * (N / 32)` | `2 * (N / 32)` (`0` on MLA `9`) |
+| `4` | `k_int8_v_int4_g32_fwht` | `0..=8` ONLY | Power of 2 `>= 32` | `N` | `N / 2` | `2 * (N / 32)` | `2 * (N / 32)` |
+| `5` | `k_int4_v_int4_g32_fwht` | `0..=8` ONLY | Power of 2 `>= 32` | `N / 2` | `N / 2` | `2 * (N / 32)` | `2 * (N / 32)` |
+| `6` | `mla_int4_g32_fwht` | `9` (`generic_mla`) ONLY | Power of 2 `>= 32` | `N / 2` | `0` | `2 * (N / 32)` | `0` |
+| `7` | `mla_int4_g32_fwht_b512` | `9` (`generic_mla`) ONLY | Strictly `head_dim == 576` | `N / 2` | `0` | `2 * (N / 32)` | `0` |
+
+Scope/quant mismatches (e.g. IDs `4` or `5` on `scope_id = 9`, or IDs `6` or `7` on `scope_id` in `0..=8`) and violated `head_dim` constraints (non-power-of-2 `head_dim` or `head_dim < 32` on IDs `4, 5, 6`; `head_dim != 576` on ID `7`) **MUST fail closed**.
 
 No trailing bytes are permitted after the final layer's `v_scales_f16`. Both total wire bytes AND total expanded FP32 K+V bytes (`sum_l 2 * N_l * 4`, or `sum_l N_l * 4` for K-only `generic_mla`) MUST be `<=` the configured ceilings (default `1 GiB` wire / `4 GiB` expanded FP32 on 64-bit; hard caps `4 GiB` / `16 GiB`; optional `256 MiB` strict baseline profile).
 
@@ -154,6 +160,45 @@ No trailing bytes are permitted after the final layer's `v_scales_f16`. Both tot
      - `lo = ((packed as i8) << 4) >> 4` (equivalently `(packed & 0x0F) - 16` if `>= 8`)
      - `hi = (packed as i8) >> 4` (equivalently `(packed >> 4) - 16` if `>= 8`)
   3. `x_{2k} = (lo as f32) * scale`, `x_{2k+1} = (hi as f32) * scale`. Reject non-finite results.
+  - **Zero-borrow fast unpack equivalence:** Because `packed ^ 0x88` (or `packed_u32 ^ 0x88888888`) maps every two's-complement nibble `q ∈ [-8, 7]` bijectively to unsigned `q + 8 ∈ [0, 15]` without inter-lane borrow (`proofs/lean4/MongrelKV/Int4Bijection.lean`, `ZeroBorrowDP4A.lean`), decoders MAY unpack via `(packed ^ 0x88)` offset-8 SWAR/SIMD/DP4A instructions with `0.0` bit-exact parity.
+
+### 5.4 Hadamard-Rotated (FWHT) `int4_g32` (`layer_quant_id` `4, 5, 6, 7`)
+
+Hadamard-rotated `int4_g32` spreads heavy-tailed channel outliers uniformly across groups of 32 before canonical `int4_g32` quantization while keeping RoPE-bearing Key coordinates untouched for exact position rebasing:
+
+- **Canonical Orthonormal Sylvester FWHT (`H_d`, power-of-2 `d` in `32..=32768`):**
+  Applied independently to each contiguous row `x[0..d]` of `[n_tokens * n_kv_heads, head_dim]` under IEEE-754 binary64/binary32 default round-to-nearest-ties-to-even (`FE_TONEAREST`, with no `-ffast-math` or FMA contraction):
+  1. Reject any non-finite FP32 input. Widen row `x[0..d]` to IEEE-754 binary64 (`buf[0..d]`).
+  2. Perform iterative Sylvester butterflies in strictly ascending half-stride order `h = 1, 2, 4, ..., d / 2`:
+     for `base = 0, 2*h, 4*h, ..., d - 2*h` and `j = 0 .. h - 1`:
+     `a = buf[base + j]`, `b = buf[base + j + h]`, `buf[base + j] = a + b`, `buf[base + j + h] = a - b`.
+  3. Multiply every element by the normative canonical IEEE-754 binary64 `inv_sqrt_d` bit constant from the table below (eliminating cross-platform `libm` `sqrt()` variance):
+
+     | `d` | Binary64 Hex Bits (`u64`) | Exact Hex Float | `d` | Binary64 Hex Bits (`u64`) | Exact Hex Float |
+     |---:|---|---|---:|---|---|
+     | `32` | `0x3fc6a09e667f3bcc` | `0x1.6a09e667f3bccp-3` | `2048` | `0x3f96a09e667f3bcc` | `0x1.6a09e667f3bccp-6` |
+     | `64` | `0x3fc0000000000000` | `0x1.0p-3` (`0.125`) | `4096` | `0x3f90000000000000` | `0x1.0p-6` (`0.015625`) |
+     | `128` | `0x3fb6a09e667f3bcc` | `0x1.6a09e667f3bccp-4` | `8192` | `0x3f86a09e667f3bcc` | `0x1.6a09e667f3bccp-7` |
+     | `256` | `0x3fb0000000000000` | `0x1.0p-4` (`0.0625`) | `16384` | `0x3f80000000000000` | `0x1.0p-7` (`0.0078125`) |
+     | `512` | `0x3fa6a09e667f3bcc` | `0x1.6a09e667f3bccp-5` | `32768` | `0x3f76a09e667f3bcc` | `0x1.6a09e667f3bccp-8` |
+     | `1024` | `0x3fa0000000000000` | `0x1.0p-5` (`0.03125`) | | | |
+
+  4. Narrow each `y = buf[i] * inv_sqrt_d` to IEEE-754 binary32 (round-ties-to-even); reject any non-finite result (`|y| > FLT_MAX`).
+  - Because `H_d` is symmetric and orthogonal (`H_d^T H_d = H_d^2 = I_d`), the inverse transform on decode is identical to the forward transform (`FWHT^{-1} = FWHT`). The exact integer unnormalized identities (`wht k (wht k v) = 2^k · v`, `⟨wht u, wht v⟩ = 2^k · ⟨u, v⟩`, symmetry, iterative-butterfly equivalence `whtIter = wht`, and `blockWht576` RoPE-tail invariance) are formally proved in `proofs/lean4/MongrelKV/WalshHadamard.lean`; the orthonormal identity follows in real arithmetic upon scaling by `1/sqrt(2^k)`, while IEEE-754 FP64 rounding and cross-language FP32 bit parity on conformant `FE_TONEAREST` IEEE-754 platforms are verified by the conformance suite (`conformance/vectors.json`).
+- **RoPE-Safe Block-FWHT (`H_512 ⊕ I_64`, strictly `head_dim == 576`):**
+  Applies canonical orthonormal `H_512` to `row[0..512]` (the compressed `c_KV` latent) and copies `row[512..576]` (the decoupled `k_pe` RoPE tail) **bit-for-bit unchanged**, verifying finiteness of all 576 coordinates.
+- **Per-ID Plane Contract:**
+  - `4 = k_int8_v_int4_g32_fwht` (scopes `0..=8` only, power-of-2 `head_dim >= 32`; policy-gated via `allow_kv_int4_fwht` in `spec/SECURITY.md`):
+    - **K:** unrotated canonical `int8_g32` (§5.2) — 100% RoPE-rebase-safe.
+    - **V:** `H_d` -> canonical `int4_g32` (§5.3) on encode; canonical `int4_g32` dequant -> `H_d` on decode.
+  - `5 = k_int4_v_int4_g32_fwht` (scopes `0..=8` only, power-of-2 `head_dim >= 32`; policy-gated via `allow_kv_int4_fwht` in `spec/SECURITY.md`):
+    - **K:** unrotated canonical `int4_g32` (§5.3) — 100% RoPE-rebase-safe.
+    - **V:** `H_d` -> canonical `int4_g32` (§5.3) on encode; canonical `int4_g32` dequant -> `H_d` on decode.
+  - `6 = mla_int4_g32_fwht` (`scope_id = 9` `generic_mla` only, power-of-2 `head_dim >= 32`):
+    - **K (MLA latent):** `H_d` -> canonical `int4_g32` on encode; canonical `int4_g32` dequant -> `H_d` on decode. **V:** omitted (`0` bytes).
+  - `7 = mla_int4_g32_fwht_b512` (`scope_id = 9` `generic_mla` only, strictly `head_dim == 576`):
+    - **K (MLA `c_KV || k_pe`):** `(H_512 ⊕ I_64)` -> canonical `int4_g32` on encode; canonical `int4_g32` dequant -> `(H_512 ⊕ I_64)` on decode. **V:** omitted (`0` bytes). `[512..576)` stays unrotated for exact RoPE rebasing.
+- **Validation at Parse Time:** Each stored plane is validated under its underlying storage format (`int8_g32` strict canonical checks for K on `layer_quant_id = 4`; finite FP16 scales for every `int4_g32` plane).
 
 ---
 

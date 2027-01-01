@@ -55,7 +55,7 @@ fn conformance_all_positive_vectors_roundtrip_and_match_digests() {
     assert_eq!(vectors["schema_version"], 1);
 
     let pos = vectors["positive"].as_array().expect("positive array");
-    assert!(pos.len() >= 11, "expected at least 11 positive vectors");
+    assert_eq!(pos.len(), 15, "expected 15 positive vectors");
 
     for entry in pos {
         let id = entry["id"].as_str().unwrap();
@@ -82,7 +82,12 @@ fn conformance_all_positive_vectors_roundtrip_and_match_digests() {
 
         match format {
             "MKKV" => {
-                let page = decode_mkkv(&bytes).unwrap_or_else(|e| panic!("decode {id}: {e}"));
+                let strict_bolt = entry
+                    .get("strict_bolt_geometry")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let page = decode_mkkv_with_options(&bytes, strict_bolt)
+                    .unwrap_or_else(|e| panic!("decode {id}: {e}"));
                 let version = entry["version"].as_u64().unwrap() as u16;
                 assert_eq!(page.is_mixed_v2, version == 2, "{id}");
                 assert_eq!(
@@ -107,9 +112,9 @@ fn conformance_all_positive_vectors_roundtrip_and_match_digests() {
                 );
 
                 let reencoded = if page.is_mixed_v2 {
-                    encode_mkkv_v2(&page).unwrap()
+                    encode_mkkv_v2_with_options(&page, strict_bolt).unwrap()
                 } else {
-                    encode_mkkv_v1(&page).unwrap()
+                    encode_mkkv_v1_with_options(&page, strict_bolt).unwrap()
                 };
                 assert_eq!(reencoded, bytes, "re-encode {id} must be byte-exact");
 
@@ -117,7 +122,9 @@ fn conformance_all_positive_vectors_roundtrip_and_match_digests() {
                 let mut all_slices: Vec<&[f32]> = Vec::with_capacity(ks.len() * 2);
                 for (k, v) in ks.iter().zip(vs.iter()) {
                     all_slices.push(k.as_slice());
-                    all_slices.push(v.as_slice());
+                    if !page.scope.is_k_only_mla() {
+                        all_slices.push(v.as_slice());
+                    }
                 }
                 assert_eq!(
                     f32_slice_le_sha256(&all_slices),
@@ -270,6 +277,47 @@ fn conformance_all_positive_vectors_roundtrip_and_match_digests() {
     }
 }
 
+fn assert_matches_expected_error(id: &str, exp_err: &str, msg: &str) {
+    let lower = msg.to_ascii_lowercase();
+    let ok = match exp_err {
+        "bad_magic" => lower.contains("magic"),
+        "bad_version" => lower.contains("version"),
+        "truncated" => {
+            lower.contains("truncat") || lower.contains("too short") || lower.contains("size")
+        }
+        "trailing_bytes" => lower.contains("trailing"),
+        "nonzero_flags" => lower.contains("flag"),
+        "enable_thinking_forbidden" => lower.contains("enable_thinking") || lower.contains("flag"),
+        "invalid_quant_id" => {
+            lower.contains("quant") || lower.contains("restricted") || lower.contains("forbidden")
+        }
+        "unsupported_kv_type" => lower.contains("kv_type") || lower.contains("f32"),
+        "non_canonical_int8" => lower.contains("-128") || lower.contains("non-canonical"),
+        "negative_scale" => lower.contains("negative"),
+        "non_canonical_zero_scale" => lower.contains("zero scale"),
+        "non_finite" => lower.contains("non-finite") || lower.contains("finite"),
+        "prefix_sha_mismatch" => {
+            lower.contains("prefix_token_sha256") || lower.contains("mismatch")
+        }
+        "invalid_layer_id" => lower.contains("layer") || lower.contains("is_global"),
+        "n_pos_exceeds_tmax" => lower.contains("n_pos") || lower.contains("tmax"),
+        "invalid_header" => {
+            lower.contains("head_dim")
+                || lower.contains("header")
+                || lower.contains("ssm_inner")
+                || lower.contains("layer_pattern")
+                || lower.contains("position_contract")
+                || lower.contains("printable")
+                || lower.contains("power of 2")
+        }
+        other => panic!("unmapped expected_error {other:?} for fixture {id}"),
+    };
+    assert!(
+        ok,
+        "fixture {id}: expected error category {exp_err:?}, got unrelated error: {msg}"
+    );
+}
+
 #[test]
 fn conformance_all_negative_vectors_fail_closed() {
     let cdir = conformance_dir();
@@ -277,27 +325,33 @@ fn conformance_all_negative_vectors_fail_closed() {
         serde_json::from_slice(&fs::read(cdir.join("vectors.json")).expect("read vectors.json"))
             .expect("parse vectors.json");
     let negs = vectors["negative"].as_array().expect("negative array");
-    assert!(negs.len() >= 24);
+    assert_eq!(negs.len(), 38);
 
     for entry in negs {
         let id = entry["id"].as_str().unwrap();
         let format = entry["format"].as_str().unwrap();
         let rel = entry["path"].as_str().unwrap();
+        let exp_err = entry["expected_error"].as_str().unwrap();
         let bytes = fs::read(cdir.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"));
 
-        match format {
-            "ANY" => assert!(PageFormat::detect(&bytes).is_err(), "{id} must fail"),
-            "MKKV" => assert!(decode_mkkv(&bytes).is_err(), "{id} must fail closed"),
-            "MHSP" => assert!(
-                Qwen4StatePage::decode(&bytes).is_err(),
-                "{id} must fail closed"
-            ),
-            "CHSP" => assert!(
-                CascadeStatePage::decode(&bytes).is_err(),
-                "{id} must fail closed"
-            ),
+        let err = match format {
+            "ANY" => PageFormat::detect(&bytes).expect_err(&format!("{id} must fail")),
+            "MKKV" => {
+                let strict_bolt = entry
+                    .get("strict_bolt_geometry")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                decode_mkkv_with_options(&bytes, strict_bolt).expect_err(&format!(
+                    "{id} must fail closed (strict_bolt={strict_bolt})"
+                ))
+            }
+            "MHSP" => Qwen4StatePage::decode(&bytes).expect_err(&format!("{id} must fail closed")),
+            "CHSP" => {
+                CascadeStatePage::decode(&bytes).expect_err(&format!("{id} must fail closed"))
+            }
             other => panic!("unexpected negative format {other}"),
-        }
+        };
+        assert_matches_expected_error(id, exp_err, &err.to_string());
     }
 }
 
@@ -2003,7 +2057,10 @@ fn mkkv_byte_caps_gemma4_31b_and_limits_enforcement() {
     };
 
     assert_eq!(MAX_MKKV_BLOB_BYTES, 1024 * 1024 * 1024);
+    #[cfg(target_pointer_width = "64")]
     assert_eq!(MAX_MKKV_DECODED_BYTES, 4 * 1024 * 1024 * 1024);
+    #[cfg(not(target_pointer_width = "64"))]
+    assert_eq!(MAX_MKKV_DECODED_BYTES, 1024 * 1024 * 1024);
 
     // Gemma-4-31B 4,004-token page (~95.8 MiB wire, 656,015,360 B expanded FP32):
     // succeeds under default 1 GiB blob / 4 GiB decoded caps, fails under 256 MiB cap.
@@ -2067,20 +2124,17 @@ fn mkkv_byte_caps_gemma4_31b_and_limits_enforcement() {
     // Zero or above hard ceiling fails closed.
     assert!(decode_mkkv_with_limits(&blob, false, 0, MAX_MKKV_DECODED_BYTES).is_err());
     assert!(decode_mkkv_with_limits(&blob, false, MAX_MKKV_BLOB_BYTES, 0).is_err());
-    assert!(decode_mkkv_with_limits(
-        &blob,
-        false,
-        HARD_MAX_MKKV_BLOB_BYTES + 1,
-        MAX_MKKV_DECODED_BYTES
-    )
-    .is_err());
-    assert!(decode_mkkv_with_limits(
-        &blob,
-        false,
-        MAX_MKKV_BLOB_BYTES,
-        HARD_MAX_MKKV_DECODED_BYTES + 1
-    )
-    .is_err());
+    if let Some(over_blob) = HARD_MAX_MKKV_BLOB_BYTES.checked_add(1) {
+        assert!(decode_mkkv_with_limits(&blob, false, over_blob, MAX_MKKV_DECODED_BYTES).is_err());
+    }
+    if let Some(over_dec) = HARD_MAX_MKKV_DECODED_BYTES.checked_add(1) {
+        assert!(decode_mkkv_with_limits(&blob, false, MAX_MKKV_BLOB_BYTES, over_dec).is_err());
+    }
+    // Custom decoded ceiling slightly above page's expanded FP32 size (656,015,360 B) passes;
+    // one byte below fails closed consistently across parse and post-parse validation.
+    let exact_decoded = 10usize * 4004 * 4 * 512 * 2 * 4;
+    assert!(decode_mkkv_with_limits(&blob, false, MAX_MKKV_BLOB_BYTES, exact_decoded).is_ok());
+    assert!(decode_mkkv_with_limits(&blob, false, MAX_MKKV_BLOB_BYTES, exact_decoded - 1).is_err());
 }
 
 #[test]
@@ -2244,4 +2298,490 @@ fn zero_borrow_int4_swar_bit_exact_parity_and_edge_cases() {
     let mut bad_qs = q_scales.clone();
     bad_qs[0] = f32::NAN;
     assert!(dot_int4_g32_f32(&k_data, &k_scales, &prepared, &bad_qs).is_err());
+}
+
+#[test]
+fn mkkv_v2_hadamard_fwht_v_mla_roundtrip_negatives_and_heavy_tail_snr() {
+    use mongrelkv::{
+        block_fwht_512_f32_rows, block_fwht_512_f32_rows_in_place, expected_layer_kv_lengths,
+        expected_layer_lengths, fwht_f32_rows, fwht_f32_rows_in_place, quantize_mkkv_layer_kv,
+        MLA_B512_HEAD_DIM,
+    };
+
+    // 1. Self-involutivity, Parseval energy preservation, bit-exact [512..576) RoPE tail,
+    //    and atomic in-place rollback on FP32 overflow.
+    let mut rng: u32 = 0x2027_F00D;
+    let mut next_f32 = |scale: f32| -> f32 {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let centered = ((rng >> 8) & 0xFFFF) as i32 - 32_768;
+        (centered as f32 / 32_768.0) * scale
+    };
+    for &d in &[32usize, 64, 128, 256, 512] {
+        let inp: Vec<f32> = (0..(3 * d)).map(|_| next_f32(2.0)).collect();
+        let h = fwht_f32_rows(&inp, d).unwrap();
+        let hh = fwht_f32_rows(&h, d).unwrap();
+        let e_in: f64 = inp.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        let e_h: f64 = h.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        assert!((e_in - e_h).abs() < e_in * 1e-5, "d={d} energy drift");
+        for (i, (&a, &b)) in inp.iter().zip(hh.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-5, "d={d}[{i}]: {a} vs {b}");
+        }
+    }
+
+    let mut x576: Vec<f32> = (0..(2 * MLA_B512_HEAD_DIM))
+        .map(|_| next_f32(1.5))
+        .collect();
+    x576[512] = -0.0f32;
+    let orig576 = x576.clone();
+    block_fwht_512_f32_rows_in_place(&mut x576).unwrap();
+    for r in 0..2 {
+        for j in 512..576 {
+            assert_eq!(
+                x576[r * 576 + j].to_bits(),
+                orig576[r * 576 + j].to_bits(),
+                "MLA RoPE tail altered at row {r} dim {j}"
+            );
+        }
+    }
+    let back576 = block_fwht_512_f32_rows(&x576).unwrap();
+    for (&a, &b) in orig576.iter().zip(back576.iter()) {
+        assert!((a - b).abs() < 1e-5);
+    }
+
+    // Atomic in-place rollback: row 0 valid, row 1 overflows FP32 -> row 0 MUST remain untouched!
+    let mut atomic_buf = vec![1.0f32; 64];
+    for v in &mut atomic_buf[32..64] {
+        *v = 3.0e38f32;
+    }
+    let atomic_orig = atomic_buf.clone();
+    assert!(fwht_f32_rows_in_place(&mut atomic_buf, 32).is_err());
+    assert_eq!(atomic_buf, atomic_orig);
+
+    let mut atomic_576 = vec![1.0f32; 2 * 576];
+    for v in &mut atomic_576[576..(576 + 512)] {
+        *v = 3.0e38f32;
+    }
+    let atomic_576_orig = atomic_576.clone();
+    assert!(block_fwht_512_f32_rows_in_place(&mut atomic_576).is_err());
+    assert_eq!(atomic_576, atomic_576_orig);
+
+    // 2. All 4 v2 FWHT modes: encode -> decode -> F32/BF16/F16 bit-exact parity & RoPE-safe K
+    let n_tok = 4u32;
+    let n_kv = 2u16;
+    let hd = 512u16;
+    let n_el = (n_tok as usize) * (n_kv as usize) * (hd as usize);
+    let k_src: Vec<f32> = (0..n_el).map(|_| next_f32(1.5)).collect();
+    let v_src: Vec<f32> = (0..n_el).map(|_| next_f32(1.5)).collect();
+
+    for &q in &[
+        KvQuantKind::KInt8VInt4Group32Fwht,
+        KvQuantKind::KInt4VInt4Group32Fwht,
+    ] {
+        let mut layers = Vec::new();
+        for &lid in &[5u16, 11, 17, 23] {
+            let (kd, vd, ks, vs) = quantize_mkkv_layer_kv(
+                &k_src,
+                Some(&v_src),
+                MongrelKvScope::Fa5To23GlobalOnly,
+                q,
+                n_tok,
+                n_kv,
+                hd,
+            )
+            .unwrap();
+            // Verify K plane bytes are bit-identical to unrotated K storage quant!
+            let (ref_kd, ref_ks) = quantize_mkkv_tensor(&k_src, q.k_storage_quant()).unwrap();
+            assert_eq!(kd, ref_kd);
+            assert_eq!(ks, ref_ks);
+            layers.push(MkkvLayer {
+                layer_id: lid,
+                head_dim: hd,
+                is_global: true,
+                quant: Some(q),
+                k_data: kd,
+                v_data: vd,
+                k_scales_f16: ks,
+                v_scales_f16: vs,
+            });
+        }
+        let page = MkkvPage {
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens: n_tok,
+            n_kv_heads: n_kv,
+            is_mixed_v2: true,
+            layers,
+        };
+        let wire = encode_mkkv_v2(&page).unwrap();
+        let dec = decode_mkkv(&wire).unwrap();
+        assert_eq!(dec, page);
+        let (dk32, dv32) =
+            dequantize_mkkv_layer_to_f32(&dec.layers[0], dec.quant, n_tok, n_kv).unwrap();
+        let (dkbf, dvbf) =
+            dequantize_mkkv_layer_to_bf16(&dec.layers[0], dec.quant, n_tok, n_kv).unwrap();
+        let (dk16, dv16) =
+            dequantize_mkkv_layer_to_f16(&dec.layers[0], dec.quant, n_tok, n_kv).unwrap();
+        for i in 0..n_el {
+            assert_eq!(dkbf[i], f32_to_bf16(dk32[i]));
+            assert_eq!(dvbf[i], f32_to_bf16(dv32[i]));
+            assert_eq!(dk16[i], f32_to_f16(dk32[i]));
+            assert_eq!(dv16[i], f32_to_f16(dv32[i]));
+        }
+    }
+
+    // 3. MLA d=512 and d=576 FWHT encode -> decode -> F32/BF16/F16 bit-exact parity
+    for &(q, mla_hd) in &[
+        (KvQuantKind::MlaInt4Group32Fwht, 512u16),
+        (KvQuantKind::MlaInt4Group32FwhtB512, 576u16),
+    ] {
+        let m_el = (n_tok as usize) * (mla_hd as usize);
+        let mk_src: Vec<f32> = (0..m_el).map(|_| next_f32(1.5)).collect();
+        let (kd, vd, ks, vs) = quantize_mkkv_layer_kv(
+            &mk_src,
+            None,
+            MongrelKvScope::GenericMla,
+            q,
+            n_tok,
+            1,
+            mla_hd,
+        )
+        .unwrap();
+        assert!(vd.is_empty() && vs.is_empty());
+        let page = MkkvPage {
+            scope: MongrelKvScope::GenericMla,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens: n_tok,
+            n_kv_heads: 1,
+            is_mixed_v2: true,
+            layers: vec![MkkvLayer {
+                layer_id: 0,
+                head_dim: mla_hd,
+                is_global: true,
+                quant: Some(q),
+                k_data: kd,
+                v_data: vd,
+                k_scales_f16: ks,
+                v_scales_f16: vs,
+            }],
+        };
+        let wire = encode_mkkv_v2_with_options(&page, false).unwrap();
+        let dec = decode_mkkv_with_options(&wire, false).unwrap();
+        assert_eq!(dec, page);
+        let (dk32, dv32) =
+            dequantize_mkkv_layer_to_f32(&dec.layers[0], dec.quant, n_tok, 1).unwrap();
+        let (dkbf, dvbf) =
+            dequantize_mkkv_layer_to_bf16(&dec.layers[0], dec.quant, n_tok, 1).unwrap();
+        let (dk16, dv16) =
+            dequantize_mkkv_layer_to_f16(&dec.layers[0], dec.quant, n_tok, 1).unwrap();
+        assert!(dv32.is_empty() && dvbf.is_empty() && dv16.is_empty());
+        for i in 0..m_el {
+            assert_eq!(dkbf[i], f32_to_bf16(dk32[i]));
+            assert_eq!(dk16[i], f32_to_f16(dk32[i]));
+        }
+    }
+
+    // 4. Fail-closed negatives
+    for &fwht_q in &[
+        KvQuantKind::KInt8VInt4Group32Fwht,
+        KvQuantKind::KInt4VInt4Group32Fwht,
+        KvQuantKind::MlaInt4Group32Fwht,
+        KvQuantKind::MlaInt4Group32FwhtB512,
+    ] {
+        assert!(!fwht_q.is_v1_supported());
+        assert_eq!(fwht_q.try_as_v1_u8(), None);
+        assert!(expected_layer_lengths(fwht_q, 2, 2, 512).is_err());
+        assert!(quantize_mkkv_tensor(&k_src, fwht_q).is_err());
+        assert!(dequantize_mkkv_tensor_to_f32(&[0u8; 16], &[0u8, 0x3C], fwht_q, 32).is_err());
+        assert!(dequantize_mkkv_tensor_to_bf16(&[0u8; 16], &[0u8, 0x3C], fwht_q, 32).is_err());
+        assert!(dequantize_mkkv_tensor_to_f16(&[0u8; 16], &[0u8, 0x3C], fwht_q, 32).is_err());
+    }
+    assert_eq!(KvQuantKind::from_v2_u8(0), None);
+    assert_eq!(KvQuantKind::from_v2_u8(8), None);
+    assert_eq!(KvQuantKind::from_v2_u8(255), None);
+    for &bad_hd in &[16u16, 48, 96, 160, 192, 384, 576] {
+        assert!(expected_layer_kv_lengths(
+            MongrelKvScope::GenericGlobal,
+            KvQuantKind::KInt8VInt4Group32Fwht,
+            2,
+            2,
+            bad_hd
+        )
+        .is_err());
+        assert!(expected_layer_kv_lengths(
+            MongrelKvScope::GenericMla,
+            KvQuantKind::MlaInt4Group32Fwht,
+            2,
+            1,
+            bad_hd
+        )
+        .is_err());
+    }
+    assert!(expected_layer_kv_lengths(
+        MongrelKvScope::GenericMla,
+        KvQuantKind::MlaInt4Group32FwhtB512,
+        2,
+        1,
+        512
+    )
+    .is_err());
+    assert!(expected_layer_kv_lengths(
+        MongrelKvScope::GenericMla,
+        KvQuantKind::KInt8VInt4Group32Fwht,
+        2,
+        1,
+        512
+    )
+    .is_err());
+    assert!(expected_layer_kv_lengths(
+        MongrelKvScope::Fa5To23GlobalOnly,
+        KvQuantKind::MlaInt4Group32Fwht,
+        2,
+        2,
+        512
+    )
+    .is_err());
+
+    // 4b. Direct page & scope-explicit dequantization fail-closed checks (wrong scope, missing V, v2 quant=None)
+    {
+        use mongrelkv::{
+            dequantize_mkkv_layer_with_scope_to_bf16, dequantize_mkkv_layer_with_scope_to_f16,
+            dequantize_mkkv_layer_with_scope_to_f32,
+        };
+        let (kd_m, vd_m, ks_m, vs_m) = quantize_mkkv_layer_kv(
+            &[0.25f32; 32],
+            None,
+            MongrelKvScope::GenericMla,
+            KvQuantKind::MlaInt4Group32Fwht,
+            1,
+            1,
+            32,
+        )
+        .unwrap();
+        let mla_layer = MkkvLayer {
+            layer_id: 0,
+            head_dim: 32,
+            is_global: true,
+            quant: Some(KvQuantKind::MlaInt4Group32Fwht),
+            k_data: kd_m,
+            v_data: vd_m,
+            k_scales_f16: ks_m,
+            v_scales_f16: vs_m,
+        };
+        // MLA quant (id=6) under non-MLA GenericGlobal MUST fail closed across page + F32/BF16/F16!
+        let bad_scope_page = MkkvPage {
+            is_mixed_v2: true,
+            scope: MongrelKvScope::GenericGlobal,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_kv_heads: 1,
+            n_tokens: 1,
+            layers: vec![mla_layer.clone()],
+        };
+        assert!(dequantize_mkkv_page_to_f32(&bad_scope_page).is_err());
+        assert!(dequantize_mkkv_layer_with_scope_to_f32(
+            &mla_layer,
+            MongrelKvScope::GenericGlobal,
+            KvQuantKind::Bf16,
+            1,
+            1
+        )
+        .is_err());
+        assert!(dequantize_mkkv_layer_with_scope_to_bf16(
+            &mla_layer,
+            MongrelKvScope::GenericGlobal,
+            KvQuantKind::Bf16,
+            1,
+            1
+        )
+        .is_err());
+        assert!(dequantize_mkkv_layer_with_scope_to_f16(
+            &mla_layer,
+            MongrelKvScope::GenericGlobal,
+            KvQuantKind::Bf16,
+            1,
+            1
+        )
+        .is_err());
+
+        // Non-MLA Int8Group32 missing V MUST fail closed on page & scope-explicit APIs!
+        let (kd_8, ks_8) = quantize_mkkv_tensor(&[0.5f32; 32], KvQuantKind::Int8Group32).unwrap();
+        let missing_v_layer = MkkvLayer {
+            layer_id: 0,
+            head_dim: 32,
+            is_global: true,
+            quant: Some(KvQuantKind::Int8Group32),
+            k_data: kd_8.clone(),
+            v_data: Vec::new(),
+            k_scales_f16: ks_8.clone(),
+            v_scales_f16: Vec::new(),
+        };
+        let missing_v_page = MkkvPage {
+            is_mixed_v2: true,
+            scope: MongrelKvScope::GenericGlobal,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_kv_heads: 1,
+            n_tokens: 1,
+            layers: vec![missing_v_layer.clone()],
+        };
+        assert!(dequantize_mkkv_page_to_f32(&missing_v_page).is_err());
+        assert!(dequantize_mkkv_layer_with_scope_to_f32(
+            &missing_v_layer,
+            MongrelKvScope::GenericGlobal,
+            KvQuantKind::Bf16,
+            1,
+            1
+        )
+        .is_err());
+        assert!(dequantize_mkkv_layer_with_scope_to_bf16(
+            &missing_v_layer,
+            MongrelKvScope::GenericGlobal,
+            KvQuantKind::Bf16,
+            1,
+            1
+        )
+        .is_err());
+        assert!(dequantize_mkkv_layer_with_scope_to_f16(
+            &missing_v_layer,
+            MongrelKvScope::GenericGlobal,
+            KvQuantKind::Bf16,
+            1,
+            1
+        )
+        .is_err());
+
+        // MLA Int8Group32 with non-empty V MUST fail closed!
+        let extra_v_layer = MkkvLayer {
+            layer_id: 0,
+            head_dim: 32,
+            is_global: true,
+            quant: Some(KvQuantKind::Int8Group32),
+            k_data: kd_8.clone(),
+            v_data: kd_8.clone(),
+            k_scales_f16: ks_8.clone(),
+            v_scales_f16: ks_8.clone(),
+        };
+        assert!(dequantize_mkkv_layer_with_scope_to_f32(
+            &extra_v_layer,
+            MongrelKvScope::GenericMla,
+            KvQuantKind::Bf16,
+            1,
+            1
+        )
+        .is_err());
+
+        // v2 page with layer.quant == None MUST fail closed!
+        let none_quant_page = MkkvPage {
+            is_mixed_v2: true,
+            scope: MongrelKvScope::GenericGlobal,
+            quant: KvQuantKind::Int8Group32,
+            group_size: 0,
+            n_kv_heads: 1,
+            n_tokens: 1,
+            layers: vec![MkkvLayer {
+                layer_id: 0,
+                head_dim: 32,
+                is_global: true,
+                quant: None,
+                k_data: kd_8.clone(),
+                v_data: kd_8,
+                k_scales_f16: ks_8.clone(),
+                v_scales_f16: ks_8,
+            }],
+        };
+        assert!(dequantize_mkkv_page_to_f32(&none_quant_page).is_err());
+
+        // Canonical 1/sqrt(d) bit parity across all 11 permitted power-of-2 dims (32..=32768):
+        // FWHT([1, 0, ..., 0]) must equal [canonical_inv_sqrt(d) as f32; d].
+        let expected_bits: [(usize, u64); 11] = [
+            (32, 0x3fc6_a09e_667f_3bcc),
+            (64, 0x3fc0_0000_0000_0000),
+            (128, 0x3fb6_a09e_667f_3bcc),
+            (256, 0x3fb0_0000_0000_0000),
+            (512, 0x3fa6_a09e_667f_3bcc),
+            (1024, 0x3fa0_0000_0000_0000),
+            (2048, 0x3f96_a09e_667f_3bcc),
+            (4096, 0x3f90_0000_0000_0000),
+            (8192, 0x3f86_a09e_667f_3bcc),
+            (16384, 0x3f80_0000_0000_0000),
+            (32768, 0x3f76_a09e_667f_3bcc),
+        ];
+        for (d, bits) in expected_bits {
+            let mut basis = vec![0.0f32; d];
+            basis[0] = 1.0f32;
+            let got = fwht_f32_rows(&basis, d).unwrap();
+            let want = (f64::from_bits(bits)) as f32;
+            assert_eq!(got[0].to_bits(), want.to_bits(), "dim={d} idx=0");
+            assert_eq!(got[d - 1].to_bits(), want.to_bits(), "dim={d} idx=last");
+        }
+    }
+
+    // 5. Synthetic heavy-tail MSE/SNR gain vs standard unrotated int4_g32
+    let make_heavy_tail = |rows: usize, dim: usize, state: &mut u32| -> Vec<f32> {
+        let mut out = Vec::with_capacity(rows * dim);
+        for _ in 0..rows {
+            for c in 0..dim {
+                *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let u = (((*state >> 8) & 0xFFFF) as i32 - 32_768) as f32 / 32_768.0;
+                let mut val = u * 0.90;
+                if c < 512 && (c % 32) == (((c / 32) * 7 + 3) % 32) {
+                    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let sign = if ((*state >> 24) & 1) == 0 {
+                        1.0f32
+                    } else {
+                        -1.0f32
+                    };
+                    let amp = 8.0f32 + (((*state >> 16) & 0xFF) as f32 / 255.0f32) * 8.0f32;
+                    val += sign * amp;
+                }
+                out.push(val);
+            }
+        }
+        out
+    };
+    let mut ht_rng = 0xCAFE_1234u32;
+    let mla_ht = make_heavy_tail(16, 576, &mut ht_rng);
+    let (std_d, std_s) = quantize_mkkv_tensor(&mla_ht, KvQuantKind::Int4Group32).unwrap();
+    let std_dec =
+        dequantize_mkkv_tensor_to_f32(&std_d, &std_s, KvQuantKind::Int4Group32, mla_ht.len())
+            .unwrap();
+    let (fd, fv, fs, fvs) = quantize_mkkv_layer_kv(
+        &mla_ht,
+        None,
+        MongrelKvScope::GenericMla,
+        KvQuantKind::MlaInt4Group32FwhtB512,
+        16,
+        1,
+        576,
+    )
+    .unwrap();
+    let f_layer = MkkvLayer {
+        layer_id: 0,
+        head_dim: 576,
+        is_global: true,
+        quant: Some(KvQuantKind::MlaInt4Group32FwhtB512),
+        k_data: fd,
+        v_data: fv,
+        k_scales_f16: fs,
+        v_scales_f16: fvs,
+    };
+    let (f_dec, _) = dequantize_mkkv_layer_to_f32(&f_layer, KvQuantKind::Bf16, 16, 1).unwrap();
+    let mse_std: f64 = mla_ht
+        .iter()
+        .zip(std_dec.iter())
+        .map(|(&a, &b)| ((a - b) as f64).powi(2))
+        .sum::<f64>()
+        / (mla_ht.len() as f64);
+    let mse_fwht: f64 = mla_ht
+        .iter()
+        .zip(f_dec.iter())
+        .map(|(&a, &b)| ((a - b) as f64).powi(2))
+        .sum::<f64>()
+        / (mla_ht.len() as f64);
+    assert!(
+        mse_fwht < mse_std * 0.50,
+        "MLA576 FWHT MSE ({mse_fwht:.6}) did not beat std int4_g32 ({mse_std:.6}) by >50%"
+    );
 }

@@ -13,7 +13,7 @@ Run all checks from the repository root before opening a pull request:
 # 2. Single-header C11 / C++17 library (ASan + UBSan)
 (cd c && make test)
 
-# 3. Python reference package & 59-vector conformance suite
+# 3. Python reference package & 68-vector conformance suite
 PYTHONPATH=python pytest -q python/tests
 PYTHONPATH=python python3 -m mongrelkv.cli --conformance conformance/
 ```

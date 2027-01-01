@@ -2704,6 +2704,8 @@ def verify_page_security(
     min_transaction_generation: Optional[int] = None,
     current_unix_ts: Optional[int] = None,
     allow_mla_int4: bool = True,
+    allow_mla_int4_fwht: Optional[bool] = None,
+    allow_kv_int4_fwht: bool = True,
 ) -> Tuple[str, int]:
     """Enforce fail-closed CRC32, SHA-256, HMAC, manifest, system_prompt, and provenance checks."""
     from .chsp import CascadeStatePage
@@ -2718,13 +2720,39 @@ def verify_page_security(
         precomputed_crc32=precomputed_crc32,
     )
 
-    if isinstance(page, MongrelKVPage) and page.is_mla and not allow_mla_int4:
-        for lv in page.layers:
-            if lv.quant == KvQuantKind.INT4_G32:
-                raise MongrelKVSecurityError(
-                    f"MongrelKV generic_mla layer {lv.layer_id} uses int4_g32, "
-                    "which is rejected by production MLA policy (allow_mla_int4=False)"
-                )
+    if isinstance(page, MongrelKVPage):
+        if page.is_mla:
+            eff_allow_fwht = (
+                allow_mla_int4 if allow_mla_int4_fwht is None else allow_mla_int4_fwht
+            )
+            for lv in page.layers:
+                if lv.quant == KvQuantKind.INT4_G32 and not allow_mla_int4:
+                    raise MongrelKVSecurityError(
+                        f"MongrelKV generic_mla layer {lv.layer_id} uses int4_g32, "
+                        "which is rejected by production MLA policy (allow_mla_int4=False)"
+                    )
+                if (
+                    lv.quant
+                    in (
+                        KvQuantKind.MLA_INT4_G32_FWHT,
+                        KvQuantKind.MLA_INT4_G32_FWHT_B512,
+                    )
+                    and not eff_allow_fwht
+                ):
+                    raise MongrelKVSecurityError(
+                        f"MongrelKV generic_mla layer {lv.layer_id} uses {lv.quant.label}, "
+                        "which is rejected by MLA INT4 policy (allow_mla_int4_fwht=False)"
+                    )
+        elif not allow_kv_int4_fwht:
+            for lv in page.layers:
+                if lv.quant in (
+                    KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+                    KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+                ):
+                    raise MongrelKVSecurityError(
+                        f"MongrelKV layer {lv.layer_id} uses {lv.quant.label}, "
+                        "which is rejected by KV FWHT policy (allow_kv_int4_fwht=False)"
+                    )
 
     need_manifest_auth = (
         require_manifest
@@ -3257,6 +3285,8 @@ def load_mongrelkv_page(
     decode_recurrent_states: bool = True,
     validate_numeric: bool = True,
     allow_mla_int4: bool = True,
+    allow_mla_int4_fwht: Optional[bool] = None,
+    allow_kv_int4_fwht: bool = True,
     max_blob_bytes: Optional[int] = None,
     max_decoded_bytes: Optional[int] = None,
 ) -> LoadedMongrelKVPage:
@@ -3403,6 +3433,8 @@ def load_mongrelkv_page(
         min_transaction_generation=min_transaction_generation,
         current_unix_ts=current_unix_ts,
         allow_mla_int4=allow_mla_int4,
+        allow_mla_int4_fwht=allow_mla_int4_fwht,
+        allow_kv_int4_fwht=allow_kv_int4_fwht,
     )
     return LoadedMongrelKVPage(
         page=page,

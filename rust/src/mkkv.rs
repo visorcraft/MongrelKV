@@ -9,9 +9,10 @@
 //!   `is_global`, `reserved=0`, `k_len`, `v_len`, `ks_len`, `vs_len`).
 //! - `MKKV` v2 (`version=2`, mixed per-layer precision): header `quant_id=0xFF`,
 //!   `group_size=0`; each layer has a 24-byte descriptor (`<HHBBBBIIII`:
-//!   `layer_id`, `head_dim`, `layer_quant_id` in `{1=bf16, 2=int8_g32, 3=int4_g32}`,
-//!   `layer_group_size` in `{0, 32}`, `reserved0=0`, `reserved1=0`, `k_len`,
-//!   `v_len`, `ks_len`, `vs_len`).
+//!   `layer_id`, `head_dim`, `layer_quant_id` in `{1=bf16, 2=int8_g32, 3=int4_g32,
+//!   4=k_int8_v_int4_g32_fwht, 5=k_int4_v_int4_g32_fwht, 6=mla_int4_g32_fwht,
+//!   7=mla_int4_g32_fwht_b512}`, `layer_group_size` in `{0, 32}`, `reserved0=0`,
+//!   `reserved1=0`, `k_len`, `v_len`, `ks_len`, `vs_len`).
 //! - Immediately after each descriptor follow `k_data`, `v_data`, `k_scales_f16`,
 //!   and `v_scales_f16`.
 
@@ -138,18 +139,29 @@ pub const BOLT_GLOBAL_HEAD_DIM: u16 = 512;
 pub const BOLT_SLIDING_WINDOW_TOKENS: usize = 512;
 pub const BOLT_GLOBAL_ROPE_DIM: usize = 128;
 pub const BOLT_GLOBAL_ROPE_BASE: f64 = 1_000_000.0;
+/// Rotated `c_KV` prefix width for `mla_int4_g32_fwht_b512` (`H_512 (+) I_64`).
+pub const MLA_B512_ROT_DIM: usize = 512;
+/// Required total `head_dim` (`512 c_KV + 64 k_pe`) for `mla_int4_g32_fwht_b512`.
+pub const MLA_B512_HEAD_DIM: usize = 576;
 
 /// Quantization layout for `MKKV` v1/v2 K and V tensors.
 ///
 /// NOTE: Wire IDs intentionally differ between v1 headers and v2 layer descriptors:
-/// - v1 header `quant_id` (`from_v1_u8` / `as_v1_u8`): `0=bf16, 1=int8_g32, 2=int4_g32`.
-/// - v2 layer `layer_quant_id` (`from_v2_u8` / `as_v2_u8`): `1=bf16, 2=int8_g32, 3=int4_g32`
-///   (`0` fails closed in v2).
+/// - v1 header `quant_id` (`from_v1_u8` / `try_as_v1_u8`): `0=bf16, 1=int8_g32, 2=int4_g32`.
+///   FWHT modes are strictly v2-only and fail closed in v1.
+/// - v2 layer `layer_quant_id` (`from_v2_u8` / `as_v2_u8`):
+///   `1=bf16, 2=int8_g32, 3=int4_g32, 4=k_int8_v_int4_g32_fwht,
+///    5=k_int4_v_int4_g32_fwht, 6=mla_int4_g32_fwht, 7=mla_int4_g32_fwht_b512`
+///   (`0` and `>= 8` fail closed in v2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum KvQuantKind {
     Bf16 = 0,
     Int8Group32 = 1,
     Int4Group32 = 2,
+    KInt8VInt4Group32Fwht = 4,
+    KInt4VInt4Group32Fwht = 5,
+    MlaInt4Group32Fwht = 6,
+    MlaInt4Group32FwhtB512 = 7,
 }
 
 impl KvQuantKind {
@@ -163,34 +175,109 @@ impl KvQuantKind {
         }
     }
 
-    /// Encode a v1 header `quant_id` (`0=bf16, 1=int8_g32, 2=int4_g32`).
-    pub const fn as_v1_u8(self) -> u8 {
-        self as u8
+    /// Returns `true` if this quant kind is supported in MKKV v1 uniform headers.
+    pub const fn is_v1_supported(self) -> bool {
+        matches!(self, Self::Bf16 | Self::Int8Group32 | Self::Int4Group32)
     }
 
-    /// Decode a v2 per-layer `layer_quant_id` (`1=bf16, 2=int8_g32, 3=int4_g32`; `0` fails closed).
+    /// Returns `true` if this quant kind applies an orthonormal Walsh-Hadamard transform.
+    pub const fn is_fwht(self) -> bool {
+        matches!(
+            self,
+            Self::KInt8VInt4Group32Fwht
+                | Self::KInt4VInt4Group32Fwht
+                | Self::MlaInt4Group32Fwht
+                | Self::MlaInt4Group32FwhtB512
+        )
+    }
+
+    /// Checked encoding of a v1 header `quant_id`; returns `None` for v2-only FWHT kinds.
+    pub const fn try_as_v1_u8(self) -> Option<u8> {
+        match self {
+            Self::Bf16 => Some(0),
+            Self::Int8Group32 => Some(1),
+            Self::Int4Group32 => Some(2),
+            Self::KInt8VInt4Group32Fwht
+            | Self::KInt4VInt4Group32Fwht
+            | Self::MlaInt4Group32Fwht
+            | Self::MlaInt4Group32FwhtB512 => None,
+        }
+    }
+
+    /// Encode a v1 header `quant_id` (`0=bf16, 1=int8_g32, 2=int4_g32`).
+    /// For v2-only FWHT variants returns `MKKV_QUANT_MIXED_V2` (`0xFF`, rejected in v1);
+    /// prefer [`Self::try_as_v1_u8`].
+    #[deprecated(
+        since = "1.1.0",
+        note = "use try_as_v1_u8() for fallible v1 wire encoding; returns 0xFF sentinel for v2-only composite/FWHT kinds"
+    )]
+    pub const fn as_v1_u8(self) -> u8 {
+        match self.try_as_v1_u8() {
+            Some(v) => v,
+            None => MKKV_QUANT_MIXED_V2,
+        }
+    }
+
+    /// Decode a v2 per-layer `layer_quant_id` (`1..=7`; `0` and `>= 8` fail closed).
     pub const fn from_v2_u8(v: u8) -> Option<Self> {
         match v {
             1 => Some(Self::Bf16),
             2 => Some(Self::Int8Group32),
             3 => Some(Self::Int4Group32),
+            4 => Some(Self::KInt8VInt4Group32Fwht),
+            5 => Some(Self::KInt4VInt4Group32Fwht),
+            6 => Some(Self::MlaInt4Group32Fwht),
+            7 => Some(Self::MlaInt4Group32FwhtB512),
             _ => None,
         }
     }
 
-    /// Encode a v2 per-layer `layer_quant_id` (`1=bf16, 2=int8_g32, 3=int4_g32`).
+    /// Encode a v2 per-layer `layer_quant_id` (`1..=7`).
     pub const fn as_v2_u8(self) -> u8 {
         match self {
             Self::Bf16 => 1,
             Self::Int8Group32 => 2,
             Self::Int4Group32 => 3,
+            Self::KInt8VInt4Group32Fwht => 4,
+            Self::KInt4VInt4Group32Fwht => 5,
+            Self::MlaInt4Group32Fwht => 6,
+            Self::MlaInt4Group32FwhtB512 => 7,
+        }
+    }
+
+    /// Underlying single-plane wire storage quant for the K plane.
+    pub const fn k_storage_quant(self) -> Self {
+        match self {
+            Self::Bf16 => Self::Bf16,
+            Self::Int8Group32 | Self::KInt8VInt4Group32Fwht => Self::Int8Group32,
+            Self::Int4Group32
+            | Self::KInt4VInt4Group32Fwht
+            | Self::MlaInt4Group32Fwht
+            | Self::MlaInt4Group32FwhtB512 => Self::Int4Group32,
+        }
+    }
+
+    /// Underlying single-plane wire storage quant for the V plane (`None` for MLA-only FWHT kinds).
+    pub const fn v_storage_quant(self) -> Option<Self> {
+        match self {
+            Self::Bf16 => Some(Self::Bf16),
+            Self::Int8Group32 => Some(Self::Int8Group32),
+            Self::Int4Group32 | Self::KInt8VInt4Group32Fwht | Self::KInt4VInt4Group32Fwht => {
+                Some(Self::Int4Group32)
+            }
+            Self::MlaInt4Group32Fwht | Self::MlaInt4Group32FwhtB512 => None,
         }
     }
 
     pub const fn group_size(self) -> u16 {
         match self {
             Self::Bf16 => 0,
-            Self::Int8Group32 | Self::Int4Group32 => 32,
+            Self::Int8Group32
+            | Self::Int4Group32
+            | Self::KInt8VInt4Group32Fwht
+            | Self::KInt4VInt4Group32Fwht
+            | Self::MlaInt4Group32Fwht
+            | Self::MlaInt4Group32FwhtB512 => 32,
         }
     }
 
@@ -199,6 +286,10 @@ impl KvQuantKind {
             Self::Bf16 => "bf16",
             Self::Int8Group32 => "int8_g32",
             Self::Int4Group32 => "int4_g32",
+            Self::KInt8VInt4Group32Fwht => "k_int8_v_int4_g32_fwht",
+            Self::KInt4VInt4Group32Fwht => "k_int4_v_int4_g32_fwht",
+            Self::MlaInt4Group32Fwht => "mla_int4_g32_fwht",
+            Self::MlaInt4Group32FwhtB512 => "mla_int4_g32_fwht_b512",
         }
     }
 }
@@ -435,7 +526,266 @@ impl MkkvPage {
 /// Decoded `(layers_k_f32, layers_v_f32)` FP32 tensor pair.
 pub type DecodedMkkvPage = (Vec<Vec<f32>>, Vec<Vec<f32>>);
 
-/// Exact `(data_len, scales_len)` expected for one K (or V) tensor.
+/// Validate `(scope, quant, head_dim)` compatibility for FWHT and standard v2 layer quants.
+fn validate_layer_quant_scope_and_head_dim(
+    scope: MongrelKvScope,
+    quant: KvQuantKind,
+    head_dim: u16,
+) -> Result<()> {
+    let is_mla = scope.is_k_only_mla();
+    match quant {
+        KvQuantKind::Bf16 | KvQuantKind::Int8Group32 | KvQuantKind::Int4Group32 => Ok(()),
+        KvQuantKind::KInt8VInt4Group32Fwht | KvQuantKind::KInt4VInt4Group32Fwht => {
+            if is_mla {
+                return Err(Error::Validation(format!(
+                    "MKKV quant '{}' is forbidden on K-only scope 'generic_mla'",
+                    quant.as_str()
+                )));
+            }
+            if head_dim < 32 || !head_dim.is_power_of_two() {
+                return Err(Error::Validation(format!(
+                    "MKKV '{}' head_dim ({head_dim}) must be a power of 2 >= 32",
+                    quant.as_str()
+                )));
+            }
+            Ok(())
+        }
+        KvQuantKind::MlaInt4Group32Fwht => {
+            if !is_mla {
+                return Err(Error::Validation(format!(
+                    "MKKV quant '{}' is restricted to scope 'generic_mla' (got '{}')",
+                    quant.as_str(),
+                    scope.as_str()
+                )));
+            }
+            if head_dim < 32 || !head_dim.is_power_of_two() {
+                return Err(Error::Validation(format!(
+                    "MKKV '{}' head_dim ({head_dim}) must be a power of 2 >= 32",
+                    quant.as_str()
+                )));
+            }
+            Ok(())
+        }
+        KvQuantKind::MlaInt4Group32FwhtB512 => {
+            if !is_mla {
+                return Err(Error::Validation(format!(
+                    "MKKV quant '{}' is restricted to scope 'generic_mla' (got '{}')",
+                    quant.as_str(),
+                    scope.as_str()
+                )));
+            }
+            if (head_dim as usize) != MLA_B512_HEAD_DIM {
+                return Err(Error::Validation(format!(
+                    "MKKV '{}' requires head_dim={MLA_B512_HEAD_DIM} (got {head_dim})",
+                    quant.as_str()
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Normative IEEE-754 binary64 `1 / sqrt(d)` constants for all 11 permitted power-of-2
+/// FWHT dimensions (`32..=32768`, `spec/MKKV-v2.md` §5.4). Using exact bit patterns removes
+/// platform libm `sqrt()` rounding variance across Rust, Python, and C11.
+#[inline]
+const fn fwht_inv_sqrt_f64(d: usize) -> Option<f64> {
+    let bits: u64 = match d {
+        32 => 0x3fc6_a09e_667f_3bcc,
+        64 => 0x3fc0_0000_0000_0000,
+        128 => 0x3fb6_a09e_667f_3bcc,
+        256 => 0x3fb0_0000_0000_0000,
+        512 => 0x3fa6_a09e_667f_3bcc,
+        1024 => 0x3fa0_0000_0000_0000,
+        2048 => 0x3f96_a09e_667f_3bcc,
+        4096 => 0x3f90_0000_0000_0000,
+        8192 => 0x3f86_a09e_667f_3bcc,
+        16384 => 0x3f80_0000_0000_0000,
+        32768 => 0x3f76_a09e_667f_3bcc,
+        _ => return None,
+    };
+    Some(f64::from_bits(bits))
+}
+
+/// Canonical orthonormal Sylvester FWHT on one FP64 row (`d` must be a power of 2 in `32..=32768`).
+#[inline]
+fn fwht_row_f64(buf: &mut [f64], d: usize, inv_sqrt: f64) {
+    let mut h = 1usize;
+    while h < d {
+        let step = h * 2;
+        let mut base = 0usize;
+        while base < d {
+            for j in 0..h {
+                let a = buf[base + j];
+                let b = buf[base + j + h];
+                buf[base + j] = a + b;
+                buf[base + j + h] = a - b;
+            }
+            base += step;
+        }
+        h = step;
+    }
+    for v in buf.iter_mut() {
+        *v *= inv_sqrt;
+    }
+}
+
+/// In-place canonical orthonormal self-inverse Sylvester FWHT across rows of width `head_dim`.
+///
+/// Requires `head_dim` to be a power of 2 in `32..=32768` and `values.len() % head_dim == 0`.
+/// Accumulates butterflies and canonical binary64 `1 / sqrt(head_dim)` scaling in IEEE-754 FP64,
+/// validating finiteness and `|y| <= f32::MAX` atomically before mutating `values` on overflow risk.
+pub fn fwht_f32_rows_in_place(values: &mut [f32], head_dim: usize) -> Result<()> {
+    let Some(inv_sqrt) = fwht_inv_sqrt_f64(head_dim) else {
+        return Err(Error::Validation(format!(
+            "FWHT head_dim ({head_dim}) must be a power of 2 in 32..=32768"
+        )));
+    };
+    if !values.len().is_multiple_of(head_dim) {
+        return Err(Error::Validation(format!(
+            "FWHT slice length ({}) must be a multiple of head_dim ({head_dim})",
+            values.len()
+        )));
+    }
+    let mut max_abs = 0.0f64;
+    for &x in values.iter() {
+        if !x.is_finite() {
+            return Err(Error::Validation(
+                "FWHT input contains non-finite value".into(),
+            ));
+        }
+        let ax = (x as f64).abs();
+        if ax > max_abs {
+            max_abs = ax;
+        }
+    }
+    if values.is_empty() {
+        return Ok(());
+    }
+    let f32_max = f32::MAX as f64;
+    // Exact bound: |y_i| <= sqrt(d) * max_abs. Across log2(d) <= 15 FP64 butterfly stages
+    // plus one scale, rounding amplification is O(d * 2^-53) <= 4e-12 for d <= 32768;
+    // dividing the exact threshold (f32::MAX * inv_sqrt) by 1.001 leaves >8 orders of
+    // magnitude margin before skipping the dry-run overflow preflight.
+    let safe_threshold = f32_max * (inv_sqrt / 1.001);
+    let mut buf = vec![0.0f64; head_dim];
+    if max_abs >= safe_threshold {
+        for row in values.chunks_exact(head_dim) {
+            for (dst, &src) in buf.iter_mut().zip(row.iter()) {
+                *dst = src as f64;
+            }
+            fwht_row_f64(&mut buf, head_dim, inv_sqrt);
+            for &y in &buf {
+                if !y.is_finite() || y.abs() > f32_max {
+                    return Err(Error::Validation(
+                        "FWHT output overflowed IEEE-754 FP32".into(),
+                    ));
+                }
+            }
+        }
+    }
+    for row in values.chunks_exact_mut(head_dim) {
+        for (dst, &src) in buf.iter_mut().zip(row.iter()) {
+            *dst = src as f64;
+        }
+        fwht_row_f64(&mut buf, head_dim, inv_sqrt);
+        for (dst, &y) in row.iter_mut().zip(buf.iter()) {
+            if !y.is_finite() || y.abs() > f32_max {
+                return Err(Error::Validation(
+                    "FWHT output overflowed IEEE-754 FP32".into(),
+                ));
+            }
+            *dst = y as f32;
+        }
+    }
+    Ok(())
+}
+
+/// Out-of-place canonical orthonormal self-inverse Sylvester FWHT across rows of width `head_dim`.
+pub fn fwht_f32_rows(input: &[f32], head_dim: usize) -> Result<Vec<f32>> {
+    let mut out = input.to_vec();
+    fwht_f32_rows_in_place(&mut out, head_dim)?;
+    Ok(out)
+}
+
+/// In-place RoPE-safe block-diagonal FWHT `H_512 (+) I_64` across rows of width `576`.
+///
+/// Transforms `[0..512)` with canonical orthonormal `H_512` and preserves `[512..576)`
+/// bit-for-bit unchanged (failing closed atomically on non-finite input or FP32 overflow).
+pub fn block_fwht_512_f32_rows_in_place(values: &mut [f32]) -> Result<()> {
+    if !values.len().is_multiple_of(MLA_B512_HEAD_DIM) {
+        return Err(Error::Validation(format!(
+            "Block-512 FWHT slice length ({}) must be a multiple of {MLA_B512_HEAD_DIM}",
+            values.len()
+        )));
+    }
+    let mut max_rot_abs = 0.0f64;
+    for row in values.chunks_exact(MLA_B512_HEAD_DIM) {
+        for (idx, &x) in row.iter().enumerate() {
+            if !x.is_finite() {
+                return Err(Error::Validation(
+                    "Block-512 FWHT input contains non-finite value".into(),
+                ));
+            }
+            if idx < MLA_B512_ROT_DIM {
+                let ax = (x as f64).abs();
+                if ax > max_rot_abs {
+                    max_rot_abs = ax;
+                }
+            }
+        }
+    }
+    if values.is_empty() {
+        return Ok(());
+    }
+    let inv_sqrt = f64::from_bits(0x3fa6_a09e_667f_3bcc); // canonical 1 / sqrt(512)
+    let f32_max = f32::MAX as f64;
+    // Conservative safety factor (1.001) on exact bound f32::MAX / sqrt(512); FP64
+    // rounding across 9 butterfly stages is <= 512 * 2^-53 < 1e-13.
+    let safe_threshold = f32_max * (inv_sqrt / 1.001);
+    let mut buf = [0.0f64; MLA_B512_ROT_DIM];
+    if max_rot_abs >= safe_threshold {
+        for row in values.chunks_exact(MLA_B512_HEAD_DIM) {
+            for (dst, &src) in buf.iter_mut().zip(row[..MLA_B512_ROT_DIM].iter()) {
+                *dst = src as f64;
+            }
+            fwht_row_f64(&mut buf, MLA_B512_ROT_DIM, inv_sqrt);
+            for &y in &buf {
+                if !y.is_finite() || y.abs() > f32_max {
+                    return Err(Error::Validation(
+                        "Block-512 FWHT output overflowed IEEE-754 FP32".into(),
+                    ));
+                }
+            }
+        }
+    }
+    for row in values.chunks_exact_mut(MLA_B512_HEAD_DIM) {
+        for (dst, &src) in buf.iter_mut().zip(row[..MLA_B512_ROT_DIM].iter()) {
+            *dst = src as f64;
+        }
+        fwht_row_f64(&mut buf, MLA_B512_ROT_DIM, inv_sqrt);
+        for (dst, &y) in row[..MLA_B512_ROT_DIM].iter_mut().zip(buf.iter()) {
+            if !y.is_finite() || y.abs() > f32_max {
+                return Err(Error::Validation(
+                    "Block-512 FWHT output overflowed IEEE-754 FP32".into(),
+                ));
+            }
+            *dst = y as f32;
+        }
+    }
+    Ok(())
+}
+
+/// Out-of-place RoPE-safe block-diagonal FWHT `H_512 (+) I_64` across rows of width `576`.
+pub fn block_fwht_512_f32_rows(input: &[f32]) -> Result<Vec<f32>> {
+    let mut out = input.to_vec();
+    block_fwht_512_f32_rows_in_place(&mut out)?;
+    Ok(out)
+}
+
+/// Exact `(data_len, scales_len)` expected for one single-plane K (or V) tensor
+/// (`Bf16`, `Int8Group32`, or `Int4Group32`). For composite/FWHT v2 layer quants, use
+/// [`expected_layer_kv_lengths`].
 pub fn expected_layer_lengths(
     quant: KvQuantKind,
     n_tokens: u32,
@@ -488,7 +838,117 @@ pub fn expected_layer_lengths(
                 .ok_or_else(|| Error::Validation("MKKV int4_g32 scales size overflow".into()))?;
             Ok((n_el / 2, scales_len))
         }
+        KvQuantKind::KInt8VInt4Group32Fwht
+        | KvQuantKind::KInt4VInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32FwhtB512 => Err(Error::Validation(format!(
+            "MKKV quant '{}' requires scope-aware expected_layer_kv_lengths",
+            quant.as_str()
+        ))),
     }
+}
+
+/// Exact `(k_data_len, v_data_len, k_scales_len, v_scales_len)` expected for one layer,
+/// validating scope and `head_dim` constraints for all v1 and v2 (including FWHT) quants.
+pub fn expected_layer_kv_lengths(
+    scope: MongrelKvScope,
+    quant: KvQuantKind,
+    n_tokens: u32,
+    n_kv_heads: u16,
+    head_dim: u16,
+) -> Result<(usize, usize, usize, usize)> {
+    validate_layer_quant_scope_and_head_dim(scope, quant, head_dim)?;
+    let (k_dlen, k_slen) =
+        expected_layer_lengths(quant.k_storage_quant(), n_tokens, n_kv_heads, head_dim)?;
+    if scope.is_k_only_mla() {
+        return Ok((k_dlen, 0, k_slen, 0));
+    }
+    let v_q = quant.v_storage_quant().ok_or_else(|| {
+        Error::Validation(format!("MKKV quant '{}' has no V plane", quant.as_str()))
+    })?;
+    let (v_dlen, v_slen) = expected_layer_lengths(v_q, n_tokens, n_kv_heads, head_dim)?;
+    Ok((k_dlen, v_dlen, k_slen, v_slen))
+}
+
+/// Quantized `(k_data, v_data, k_scales_f16, v_scales_f16)` wire payload bytes for one MKKV layer.
+pub type QuantizedMkkvLayerBytes = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// Quantize one layer's contiguous FP32 `(K, Option<V>)` tensors into canonical
+/// `(k_data, v_data, k_scales_f16, v_scales_f16)` bytes, applying FWHT when dictated by `quant`.
+pub fn quantize_mkkv_layer_kv(
+    k: &[f32],
+    v: Option<&[f32]>,
+    scope: MongrelKvScope,
+    quant: KvQuantKind,
+    n_tokens: u32,
+    n_kv_heads: u16,
+    head_dim: u16,
+) -> Result<QuantizedMkkvLayerBytes> {
+    if n_tokens == 0 || n_kv_heads == 0 || head_dim == 0 {
+        return Err(Error::Validation(
+            "MKKV n_tokens, n_kv_heads, and head_dim must be >= 1".into(),
+        ));
+    }
+    validate_layer_quant_scope_and_head_dim(scope, quant, head_dim)?;
+    let n_el = (n_tokens as usize)
+        .checked_mul(n_kv_heads as usize)
+        .and_then(|x| x.checked_mul(head_dim as usize))
+        .ok_or_else(|| Error::Validation("MKKV element count overflow".into()))?;
+    if k.len() != n_el {
+        return Err(Error::Validation(format!(
+            "MKKV K length ({}) != expected {n_el}",
+            k.len()
+        )));
+    }
+    let is_mla = scope.is_k_only_mla();
+    if is_mla {
+        if v.is_some() {
+            return Err(Error::Validation(
+                "MKKV generic_mla requires v=None (K-only MLA)".into(),
+            ));
+        }
+    } else {
+        let Some(v_sl) = v else {
+            return Err(Error::Validation(format!(
+                "MKKV scope '{}' requires non-None V slice",
+                scope.as_str()
+            )));
+        };
+        if v_sl.len() != n_el {
+            return Err(Error::Validation(format!(
+                "MKKV V length ({}) != expected {n_el}",
+                v_sl.len()
+            )));
+        }
+    }
+
+    let (k_data, k_scales) = match quant {
+        KvQuantKind::MlaInt4Group32Fwht => {
+            let rot = fwht_f32_rows(k, head_dim as usize)?;
+            quantize_mkkv_tensor(&rot, KvQuantKind::Int4Group32)?
+        }
+        KvQuantKind::MlaInt4Group32FwhtB512 => {
+            let rot = block_fwht_512_f32_rows(k)?;
+            quantize_mkkv_tensor(&rot, KvQuantKind::Int4Group32)?
+        }
+        _ => quantize_mkkv_tensor(k, quant.k_storage_quant())?,
+    };
+
+    if is_mla {
+        return Ok((k_data, Vec::new(), k_scales, Vec::new()));
+    }
+    let v_sl = v.ok_or_else(|| Error::Validation("MKKV V slice missing".into()))?;
+    let v_q = quant
+        .v_storage_quant()
+        .ok_or_else(|| Error::Validation("MKKV quant has no V plane".into()))?;
+    let (v_data, v_scales) = match quant {
+        KvQuantKind::KInt8VInt4Group32Fwht | KvQuantKind::KInt4VInt4Group32Fwht => {
+            let rot = fwht_f32_rows(v_sl, head_dim as usize)?;
+            quantize_mkkv_tensor(&rot, KvQuantKind::Int4Group32)?
+        }
+        _ => quantize_mkkv_tensor(v_sl, v_q)?,
+    };
+    Ok((k_data, v_data, k_scales, v_scales))
 }
 
 fn validate_tensor_numeric(
@@ -546,13 +1006,17 @@ fn validate_tensor_numeric(
                 }
             }
         }
+        KvQuantKind::KInt8VInt4Group32Fwht
+        | KvQuantKind::KInt4VInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32FwhtB512 => {
+            return Err(Error::Validation(format!(
+                "{label} composite/FWHT quant '{}' must be validated via per-plane storage quant",
+                quant.as_str()
+            )));
+        }
     }
     Ok(())
-}
-
-fn validate_mkkv_page(page: &MkkvPage, strict_bolt_geometry: bool) -> Result<()> {
-    let max_decoded = resolve_max_mkkv_decoded_bytes()?;
-    validate_mkkv_page_with_max_decoded(page, strict_bolt_geometry, max_decoded)
 }
 
 fn validate_mkkv_page_with_max_decoded(
@@ -593,6 +1057,12 @@ fn validate_mkkv_page_with_max_decoded(
             )));
         }
     } else {
+        if !page.quant.is_v1_supported() {
+            return Err(Error::Validation(format!(
+                "MKKV v1 does not support v2-only FWHT quant '{}'",
+                page.quant.as_str()
+            )));
+        }
         let expected_gs = page.quant.group_size();
         if page.group_size != expected_gs {
             return Err(Error::Validation(format!(
@@ -697,22 +1167,26 @@ fn validate_mkkv_page_with_max_decoded(
             }
         }
 
-        let (exp_data_len, exp_scales_len) =
-            expected_layer_lengths(eff_quant, page.n_tokens, page.n_kv_heads, layer.head_dim)?;
-        let exp_v_data_len = if is_mla { 0 } else { exp_data_len };
-        let exp_v_scales_len = if is_mla { 0 } else { exp_scales_len };
-        if layer.k_data.len() != exp_data_len || layer.v_data.len() != exp_v_data_len {
+        let (exp_k_data_len, exp_v_data_len, exp_k_scales_len, exp_v_scales_len) =
+            expected_layer_kv_lengths(
+                page.scope,
+                eff_quant,
+                page.n_tokens,
+                page.n_kv_heads,
+                layer.head_dim,
+            )?;
+        if layer.k_data.len() != exp_k_data_len || layer.v_data.len() != exp_v_data_len {
             return Err(Error::Validation(format!(
-                "MKKV layer {lid} k/v byte length ({}/{}) != expected {exp_data_len}/{exp_v_data_len}",
+                "MKKV layer {lid} k/v byte length ({}/{}) != expected {exp_k_data_len}/{exp_v_data_len}",
                 layer.k_data.len(),
                 layer.v_data.len()
             )));
         }
-        if layer.k_scales_f16.len() != exp_scales_len
+        if layer.k_scales_f16.len() != exp_k_scales_len
             || layer.v_scales_f16.len() != exp_v_scales_len
         {
             return Err(Error::Validation(format!(
-                "MKKV layer {lid} k/v scale byte length ({}/{}) != expected {exp_scales_len}/{exp_v_scales_len}",
+                "MKKV layer {lid} k/v scale byte length ({}/{}) != expected {exp_k_scales_len}/{exp_v_scales_len}",
                 layer.k_scales_f16.len(),
                 layer.v_scales_f16.len()
             )));
@@ -720,14 +1194,20 @@ fn validate_mkkv_page_with_max_decoded(
         validate_tensor_numeric(
             &layer.k_data,
             &layer.k_scales_f16,
-            eff_quant,
+            eff_quant.k_storage_quant(),
             &format!("MKKV layer {lid} K"),
         )?;
         if !is_mla {
+            let v_q = eff_quant.v_storage_quant().ok_or_else(|| {
+                Error::Validation(format!(
+                    "MKKV layer {lid} quant '{}' has no V plane",
+                    eff_quant.as_str()
+                ))
+            })?;
             validate_tensor_numeric(
                 &layer.v_data,
                 &layer.v_scales_f16,
-                eff_quant,
+                v_q,
                 &format!("MKKV layer {lid} V"),
             )?;
         }
@@ -825,6 +1305,13 @@ pub fn quantize_mkkv_tensor(values: &[f32], quant: KvQuantKind) -> Result<(Vec<u
             }
             Ok((data, scales))
         }
+        KvQuantKind::KInt8VInt4Group32Fwht
+        | KvQuantKind::KInt4VInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32FwhtB512 => Err(Error::Validation(format!(
+            "MKKV quant '{}' is a composite/FWHT layer quant; use quantize_mkkv_layer_kv",
+            quant.as_str()
+        ))),
     }
 }
 
@@ -1222,6 +1709,13 @@ pub fn dequantize_mkkv_tensor_to_f32(
             }
             Ok(out)
         }
+        KvQuantKind::KInt8VInt4Group32Fwht
+        | KvQuantKind::KInt4VInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32FwhtB512 => Err(Error::Validation(format!(
+            "MKKV quant '{}' is a composite/FWHT layer quant; use dequantize_mkkv_layer_to_f32",
+            quant.as_str()
+        ))),
     }
 }
 
@@ -1276,11 +1770,17 @@ pub fn encode_mkkv_v1_with_limits(
             format_blob_ceiling_hint(total)
         )));
     }
+    let quant_v1_byte = page.quant.try_as_v1_u8().ok_or_else(|| {
+        Error::Validation(format!(
+            "MKKV v1 does not support v2-only FWHT quant '{}'",
+            page.quant.as_str()
+        ))
+    })?;
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&MKKV_MAGIC);
     out.extend_from_slice(&MKKV_VERSION_V1.to_le_bytes());
     out.push(page.scope.to_wire_id());
-    out.push(page.quant.as_v1_u8());
+    out.push(quant_v1_byte);
     out.extend_from_slice(&page.group_size.to_le_bytes());
     out.extend_from_slice(&page.n_kv_heads.to_le_bytes());
     out.extend_from_slice(&page.n_tokens.to_le_bytes());
@@ -1701,7 +2201,7 @@ pub fn decode_mkkv_with_limits(
                 is_mixed_v2: false,
                 layers,
             };
-            validate_mkkv_page(&page, strict_bolt_geometry)?;
+            validate_mkkv_page_with_max_decoded(&page, strict_bolt_geometry, max_decoded_bytes)?;
             Ok(page)
         }
         MKKV_VERSION_V2 => {
@@ -1757,7 +2257,7 @@ pub fn decode_mkkv_with_limits(
                 }
                 let lq = KvQuantKind::from_v2_u8(d[4]).ok_or_else(|| {
                     Error::Validation(format!(
-                        "MKKV v2 layer {layer_id} invalid layer_quant_id {} (expected 1=bf16, 2=int8_g32, 3=int4_g32)",
+                        "MKKV v2 layer {layer_id} invalid layer_quant_id {} (expected 1..=7)",
                         d[4]
                     ))
                 })?;
@@ -1796,17 +2296,15 @@ pub fn decode_mkkv_with_limits(
                 let v_len = u32::from_le_bytes([d[12], d[13], d[14], d[15]]) as usize;
                 let ks_len = u32::from_le_bytes([d[16], d[17], d[18], d[19]]) as usize;
                 let vs_len = u32::from_le_bytes([d[20], d[21], d[22], d[23]]) as usize;
-                let (exp_dlen, exp_slen) =
-                    expected_layer_lengths(lq, n_tokens, n_kv_heads, head_dim)?;
-                let exp_v_dlen = if is_mla { 0 } else { exp_dlen };
-                let exp_v_slen = if is_mla { 0 } else { exp_slen };
-                if k_len != exp_dlen
+                let (exp_k_dlen, exp_v_dlen, exp_k_slen, exp_v_slen) =
+                    expected_layer_kv_lengths(scope, lq, n_tokens, n_kv_heads, head_dim)?;
+                if k_len != exp_k_dlen
                     || v_len != exp_v_dlen
-                    || ks_len != exp_slen
+                    || ks_len != exp_k_slen
                     || vs_len != exp_v_slen
                 {
                     return Err(Error::Validation(format!(
-                        "MKKV v2 layer {layer_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_v_dlen}/{exp_slen}/{exp_v_slen})"
+                        "MKKV v2 layer {layer_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_k_dlen}/{exp_v_dlen}/{exp_k_slen}/{exp_v_slen})"
                     )));
                 }
                 add_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
@@ -1857,7 +2355,7 @@ pub fn decode_mkkv_with_limits(
                 is_mixed_v2: true,
                 layers,
             };
-            validate_mkkv_page(&page, strict_bolt_geometry)?;
+            validate_mkkv_page_with_max_decoded(&page, strict_bolt_geometry, max_decoded_bytes)?;
             Ok(page)
         }
         other => Err(Error::Validation(format!(
@@ -1866,7 +2364,105 @@ pub fn decode_mkkv_with_limits(
     }
 }
 
+fn infer_standalone_layer_scope(layer: &MkkvLayer, eff_quant: KvQuantKind) -> MongrelKvScope {
+    let is_mla_layer =
+        matches!(
+            eff_quant,
+            KvQuantKind::MlaInt4Group32Fwht | KvQuantKind::MlaInt4Group32FwhtB512
+        ) || (layer.v_data.is_empty() && layer.v_scales_f16.is_empty() && !eff_quant.is_fwht());
+    if is_mla_layer {
+        MongrelKvScope::GenericMla
+    } else {
+        MongrelKvScope::GenericGlobal
+    }
+}
+
+/// Dequantize a single `MkkvLayer` with explicit `scope` validation into finite FP32 `(K, V)`
+/// vectors (`V` is empty for `MongrelKvScope::GenericMla`).
+///
+/// Validates scope/quant compatibility, `head_dim` constraints, and exact wire lengths
+/// (rejecting non-MLA missing V, MLA non-empty V, and cross-scope FWHT misuse) before
+/// decoding. Reuses the zero-borrow `u32 ^ 0x8888_8888` SWAR fast unpack for all `int4_g32`
+/// planes and applies the canonical self-inverse FP64 Walsh-Hadamard transform for FWHT layers.
+pub fn dequantize_mkkv_layer_with_scope_to_f32(
+    layer: &MkkvLayer,
+    scope: MongrelKvScope,
+    page_quant: KvQuantKind,
+    n_tokens: u32,
+    n_kv_heads: u16,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let eff_quant = layer.effective_quant(page_quant);
+    let (exp_k_d, exp_v_d, exp_k_s, exp_v_s) =
+        expected_layer_kv_lengths(scope, eff_quant, n_tokens, n_kv_heads, layer.head_dim)?;
+    if layer.k_data.len() != exp_k_d
+        || layer.v_data.len() != exp_v_d
+        || layer.k_scales_f16.len() != exp_k_s
+        || layer.v_scales_f16.len() != exp_v_s
+    {
+        return Err(Error::Validation(format!(
+            "MKKV layer {} wire length mismatch for scope '{}' quant '{}' (got k={}/{}, v={}/{}, expected k={}/{}, v={}/{})",
+            layer.layer_id,
+            scope.as_str(),
+            eff_quant.as_str(),
+            layer.k_data.len(),
+            layer.k_scales_f16.len(),
+            layer.v_data.len(),
+            layer.v_scales_f16.len(),
+            exp_k_d,
+            exp_k_s,
+            exp_v_d,
+            exp_v_s,
+        )));
+    }
+    let n_el = (n_tokens as usize)
+        .checked_mul(n_kv_heads as usize)
+        .and_then(|v| v.checked_mul(layer.head_dim as usize))
+        .ok_or_else(|| Error::Validation("MKKV layer element count overflow".into()))?;
+    let mut k = dequantize_mkkv_tensor_to_f32(
+        &layer.k_data,
+        &layer.k_scales_f16,
+        eff_quant.k_storage_quant(),
+        n_el,
+    )?;
+    match eff_quant {
+        KvQuantKind::MlaInt4Group32Fwht => {
+            fwht_f32_rows_in_place(&mut k, layer.head_dim as usize)?;
+        }
+        KvQuantKind::MlaInt4Group32FwhtB512 => {
+            block_fwht_512_f32_rows_in_place(&mut k)?;
+        }
+        _ => {}
+    }
+    let v = if scope == MongrelKvScope::GenericMla {
+        Vec::new()
+    } else {
+        let v_q = eff_quant.v_storage_quant().ok_or_else(|| {
+            Error::Validation(format!(
+                "MKKV layer {} quant '{}' has no V plane",
+                layer.layer_id,
+                eff_quant.as_str()
+            ))
+        })?;
+        let mut v_out =
+            dequantize_mkkv_tensor_to_f32(&layer.v_data, &layer.v_scales_f16, v_q, n_el)?;
+        if matches!(
+            eff_quant,
+            KvQuantKind::KInt8VInt4Group32Fwht | KvQuantKind::KInt4VInt4Group32Fwht
+        ) {
+            fwht_f32_rows_in_place(&mut v_out, layer.head_dim as usize)?;
+        }
+        v_out
+    };
+    Ok((k, v))
+}
+
 /// Dequantize a single `MkkvLayer` into finite FP32 `(K, V)` vectors (`V` is empty for K-only MLA layers).
+///
+/// NOTE: Because this standalone signature takes no [`MongrelKvScope`], it infers `GenericMla`
+/// when `eff_quant` is an MLA FWHT quant or when `v_data` and `v_scales_f16` are empty for
+/// non-FWHT quants. Callers holding a page or known scope SHOULD use
+/// [`dequantize_mkkv_layer_with_scope_to_f32`] or [`dequantize_mkkv_page_to_f32`] to enforce
+/// strict scope and missing-V validation.
 pub fn dequantize_mkkv_layer_to_f32(
     layer: &MkkvLayer,
     page_quant: KvQuantKind,
@@ -1874,17 +2470,8 @@ pub fn dequantize_mkkv_layer_to_f32(
     n_kv_heads: u16,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     let eff_quant = layer.effective_quant(page_quant);
-    let n_el = (n_tokens as usize)
-        .checked_mul(n_kv_heads as usize)
-        .and_then(|v| v.checked_mul(layer.head_dim as usize))
-        .ok_or_else(|| Error::Validation("MKKV layer element count overflow".into()))?;
-    let k = dequantize_mkkv_tensor_to_f32(&layer.k_data, &layer.k_scales_f16, eff_quant, n_el)?;
-    let v = if layer.v_data.is_empty() && layer.v_scales_f16.is_empty() {
-        Vec::new()
-    } else {
-        dequantize_mkkv_tensor_to_f32(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?
-    };
-    Ok((k, v))
+    let scope_hint = infer_standalone_layer_scope(layer, eff_quant);
+    dequantize_mkkv_layer_with_scope_to_f32(layer, scope_hint, page_quant, n_tokens, n_kv_heads)
 }
 
 /// Dequantize one packed `MKKV` tensor directly into finite IEEE-754 BF16 `u16` bits
@@ -2018,6 +2605,13 @@ pub fn dequantize_mkkv_tensor_to_bf16(
             }
             Ok(out)
         }
+        KvQuantKind::KInt8VInt4Group32Fwht
+        | KvQuantKind::KInt4VInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32FwhtB512 => Err(Error::Validation(format!(
+            "MKKV quant '{}' is a composite/FWHT layer quant; use dequantize_mkkv_layer_to_bf16",
+            quant.as_str()
+        ))),
     }
 }
 
@@ -2170,10 +2764,186 @@ pub fn dequantize_mkkv_tensor_to_f16(
             }
             Ok(out)
         }
+        KvQuantKind::KInt8VInt4Group32Fwht
+        | KvQuantKind::KInt4VInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32Fwht
+        | KvQuantKind::MlaInt4Group32FwhtB512 => Err(Error::Validation(format!(
+            "MKKV quant '{}' is a composite/FWHT layer quant; use dequantize_mkkv_layer_to_f16",
+            quant.as_str()
+        ))),
     }
 }
 
-/// Dequantize a single `MkkvLayer` directly into finite BF16 `(K, V)` `u16` bit vectors (`V` is empty for K-only MLA layers).
+/// Stream row-by-row zero-borrow SWAR `int4_g32` dequant + inverse FP64 FWHT -> finite BF16/FP16.
+fn dequantize_int4_fwht_plane_to_u16(
+    data: &[u8],
+    scales_f16: &[u8],
+    n_rows: usize,
+    head_dim: usize,
+    block_512: bool,
+    to_f16: bool,
+) -> Result<Vec<u16>> {
+    if head_dim == 0 || !head_dim.is_multiple_of(32) {
+        return Err(Error::Validation(format!(
+            "MKKV FWHT int4_g32 head_dim ({head_dim}) must be a positive multiple of 32"
+        )));
+    }
+    let n_el = n_rows
+        .checked_mul(head_dim)
+        .ok_or_else(|| Error::Validation("MKKV FWHT element count overflow".into()))?;
+    let groups_per_row = head_dim / 32;
+    let row_data_bytes = groups_per_row * 16;
+    let row_scale_bytes = groups_per_row * 2;
+    let exp_data = n_rows
+        .checked_mul(row_data_bytes)
+        .ok_or_else(|| Error::Validation("MKKV FWHT data size overflow".into()))?;
+    let exp_scales = n_rows
+        .checked_mul(row_scale_bytes)
+        .ok_or_else(|| Error::Validation("MKKV FWHT scale size overflow".into()))?;
+    if data.len() != exp_data || scales_f16.len() != exp_scales {
+        return Err(Error::Validation(format!(
+            "MKKV FWHT int4_g32 buffer length mismatch (data={}, scales={}, expected {exp_data}/{exp_scales})",
+            data.len(),
+            scales_f16.len()
+        )));
+    }
+    let mut out = vec![0u16; n_el];
+    let mut row_f32 = vec![0.0f32; head_dim];
+    for r in 0..n_rows {
+        let d_off = r * row_data_bytes;
+        let s_off = r * row_scale_bytes;
+        for g in 0..groups_per_row {
+            let sb = &scales_f16[s_off + g * 2..s_off + g * 2 + 2];
+            let s_bits = u16::from_le_bytes([sb[0], sb[1]]);
+            if f16_is_non_finite(s_bits) {
+                return Err(Error::Validation(format!(
+                    "MKKV FWHT int4_g32 scale contains non-finite FP16 value (0x{s_bits:04x})"
+                )));
+            }
+            let scale = f16_to_f32(s_bits);
+            dequant_int4_group32_swar_f32(
+                &data[d_off + g * 16..d_off + g * 16 + 16],
+                scale,
+                &mut row_f32[g * 32..g * 32 + 32],
+            );
+        }
+        if block_512 {
+            block_fwht_512_f32_rows_in_place(&mut row_f32)?;
+        } else {
+            fwht_f32_rows_in_place(&mut row_f32, head_dim)?;
+        }
+        let dst = &mut out[r * head_dim..(r + 1) * head_dim];
+        if to_f16 {
+            for (o, &v) in dst.iter_mut().zip(row_f32.iter()) {
+                let h = f32_to_f16(v);
+                if f16_is_non_finite(h) {
+                    return Err(Error::Validation(
+                        "MKKV FWHT int4_g32 FP16 conversion overflowed to non-finite".into(),
+                    ));
+                }
+                *o = h;
+            }
+        } else {
+            for (o, &v) in dst.iter_mut().zip(row_f32.iter()) {
+                let bf = f32_to_bf16(v);
+                if bf16_is_non_finite(bf) {
+                    return Err(Error::Validation(
+                        "MKKV FWHT int4_g32 BF16 conversion overflowed to non-finite".into(),
+                    ));
+                }
+                *o = bf;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Dequantize a single `MkkvLayer` with explicit `scope` validation directly into finite
+/// BF16 `(K, V)` `u16` bit vectors (`V` is empty for `MongrelKvScope::GenericMla`).
+pub fn dequantize_mkkv_layer_with_scope_to_bf16(
+    layer: &MkkvLayer,
+    scope: MongrelKvScope,
+    page_quant: KvQuantKind,
+    n_tokens: u32,
+    n_kv_heads: u16,
+) -> Result<(Vec<u16>, Vec<u16>)> {
+    let eff_quant = layer.effective_quant(page_quant);
+    let (exp_k_d, exp_v_d, exp_k_s, exp_v_s) =
+        expected_layer_kv_lengths(scope, eff_quant, n_tokens, n_kv_heads, layer.head_dim)?;
+    if layer.k_data.len() != exp_k_d
+        || layer.v_data.len() != exp_v_d
+        || layer.k_scales_f16.len() != exp_k_s
+        || layer.v_scales_f16.len() != exp_v_s
+    {
+        return Err(Error::Validation(format!(
+            "MKKV layer {} wire length mismatch for scope '{}' quant '{}'",
+            layer.layer_id,
+            scope.as_str(),
+            eff_quant.as_str(),
+        )));
+    }
+    let n_rows = (n_tokens as usize)
+        .checked_mul(n_kv_heads as usize)
+        .ok_or_else(|| Error::Validation("MKKV layer row count overflow".into()))?;
+    let n_el = n_rows
+        .checked_mul(layer.head_dim as usize)
+        .ok_or_else(|| Error::Validation("MKKV layer element count overflow".into()))?;
+    let k = match eff_quant {
+        KvQuantKind::MlaInt4Group32Fwht => dequantize_int4_fwht_plane_to_u16(
+            &layer.k_data,
+            &layer.k_scales_f16,
+            n_rows,
+            layer.head_dim as usize,
+            false,
+            false,
+        )?,
+        KvQuantKind::MlaInt4Group32FwhtB512 => dequantize_int4_fwht_plane_to_u16(
+            &layer.k_data,
+            &layer.k_scales_f16,
+            n_rows,
+            layer.head_dim as usize,
+            true,
+            false,
+        )?,
+        _ => dequantize_mkkv_tensor_to_bf16(
+            &layer.k_data,
+            &layer.k_scales_f16,
+            eff_quant.k_storage_quant(),
+            n_el,
+        )?,
+    };
+    let v = if scope == MongrelKvScope::GenericMla {
+        Vec::new()
+    } else {
+        match eff_quant {
+            KvQuantKind::KInt8VInt4Group32Fwht | KvQuantKind::KInt4VInt4Group32Fwht => {
+                dequantize_int4_fwht_plane_to_u16(
+                    &layer.v_data,
+                    &layer.v_scales_f16,
+                    n_rows,
+                    layer.head_dim as usize,
+                    false,
+                    false,
+                )?
+            }
+            _ => {
+                let v_q = eff_quant.v_storage_quant().ok_or_else(|| {
+                    Error::Validation(format!(
+                        "MKKV layer {} quant '{}' has no V plane",
+                        layer.layer_id,
+                        eff_quant.as_str()
+                    ))
+                })?;
+                dequantize_mkkv_tensor_to_bf16(&layer.v_data, &layer.v_scales_f16, v_q, n_el)?
+            }
+        }
+    };
+    Ok((k, v))
+}
+
+/// Dequantize a single `MkkvLayer` directly into finite BF16 `(K, V)` `u16` bit vectors
+/// (`V` is empty for K-only MLA layers). Prefer [`dequantize_mkkv_layer_with_scope_to_bf16`]
+/// when the enclosing [`MongrelKvScope`] is known.
 pub fn dequantize_mkkv_layer_to_bf16(
     layer: &MkkvLayer,
     page_quant: KvQuantKind,
@@ -2181,20 +2951,96 @@ pub fn dequantize_mkkv_layer_to_bf16(
     n_kv_heads: u16,
 ) -> Result<(Vec<u16>, Vec<u16>)> {
     let eff_quant = layer.effective_quant(page_quant);
-    let n_el = (n_tokens as usize)
+    let scope_hint = infer_standalone_layer_scope(layer, eff_quant);
+    dequantize_mkkv_layer_with_scope_to_bf16(layer, scope_hint, page_quant, n_tokens, n_kv_heads)
+}
+
+/// Dequantize a single `MkkvLayer` with explicit `scope` validation directly into finite
+/// FP16 `(K, V)` `u16` bit vectors (`V` is empty for `MongrelKvScope::GenericMla`).
+pub fn dequantize_mkkv_layer_with_scope_to_f16(
+    layer: &MkkvLayer,
+    scope: MongrelKvScope,
+    page_quant: KvQuantKind,
+    n_tokens: u32,
+    n_kv_heads: u16,
+) -> Result<(Vec<u16>, Vec<u16>)> {
+    let eff_quant = layer.effective_quant(page_quant);
+    let (exp_k_d, exp_v_d, exp_k_s, exp_v_s) =
+        expected_layer_kv_lengths(scope, eff_quant, n_tokens, n_kv_heads, layer.head_dim)?;
+    if layer.k_data.len() != exp_k_d
+        || layer.v_data.len() != exp_v_d
+        || layer.k_scales_f16.len() != exp_k_s
+        || layer.v_scales_f16.len() != exp_v_s
+    {
+        return Err(Error::Validation(format!(
+            "MKKV layer {} wire length mismatch for scope '{}' quant '{}'",
+            layer.layer_id,
+            scope.as_str(),
+            eff_quant.as_str(),
+        )));
+    }
+    let n_rows = (n_tokens as usize)
         .checked_mul(n_kv_heads as usize)
-        .and_then(|v| v.checked_mul(layer.head_dim as usize))
+        .ok_or_else(|| Error::Validation("MKKV layer row count overflow".into()))?;
+    let n_el = n_rows
+        .checked_mul(layer.head_dim as usize)
         .ok_or_else(|| Error::Validation("MKKV layer element count overflow".into()))?;
-    let k = dequantize_mkkv_tensor_to_bf16(&layer.k_data, &layer.k_scales_f16, eff_quant, n_el)?;
-    let v = if layer.v_data.is_empty() && layer.v_scales_f16.is_empty() {
+    let k = match eff_quant {
+        KvQuantKind::MlaInt4Group32Fwht => dequantize_int4_fwht_plane_to_u16(
+            &layer.k_data,
+            &layer.k_scales_f16,
+            n_rows,
+            layer.head_dim as usize,
+            false,
+            true,
+        )?,
+        KvQuantKind::MlaInt4Group32FwhtB512 => dequantize_int4_fwht_plane_to_u16(
+            &layer.k_data,
+            &layer.k_scales_f16,
+            n_rows,
+            layer.head_dim as usize,
+            true,
+            true,
+        )?,
+        _ => dequantize_mkkv_tensor_to_f16(
+            &layer.k_data,
+            &layer.k_scales_f16,
+            eff_quant.k_storage_quant(),
+            n_el,
+        )?,
+    };
+    let v = if scope == MongrelKvScope::GenericMla {
         Vec::new()
     } else {
-        dequantize_mkkv_tensor_to_bf16(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?
+        match eff_quant {
+            KvQuantKind::KInt8VInt4Group32Fwht | KvQuantKind::KInt4VInt4Group32Fwht => {
+                dequantize_int4_fwht_plane_to_u16(
+                    &layer.v_data,
+                    &layer.v_scales_f16,
+                    n_rows,
+                    layer.head_dim as usize,
+                    false,
+                    true,
+                )?
+            }
+            _ => {
+                let v_q = eff_quant.v_storage_quant().ok_or_else(|| {
+                    Error::Validation(format!(
+                        "MKKV layer {} quant '{}' has no V plane",
+                        layer.layer_id,
+                        eff_quant.as_str()
+                    ))
+                })?;
+                dequantize_mkkv_tensor_to_f16(&layer.v_data, &layer.v_scales_f16, v_q, n_el)?
+            }
+        }
     };
     Ok((k, v))
 }
 
-/// Dequantize a single `MkkvLayer` directly into finite FP16 `(K, V)` `u16` bit vectors (`V` is empty for K-only MLA layers).
+/// Dequantize a single `MkkvLayer` directly into finite FP16 `(K, V)` `u16` bit vectors
+/// (`V` is empty for K-only MLA layers). Prefer [`dequantize_mkkv_layer_with_scope_to_f16`]
+/// when the enclosing [`MongrelKvScope`] is known.
 pub fn dequantize_mkkv_layer_to_f16(
     layer: &MkkvLayer,
     page_quant: KvQuantKind,
@@ -2202,25 +3048,54 @@ pub fn dequantize_mkkv_layer_to_f16(
     n_kv_heads: u16,
 ) -> Result<(Vec<u16>, Vec<u16>)> {
     let eff_quant = layer.effective_quant(page_quant);
-    let n_el = (n_tokens as usize)
-        .checked_mul(n_kv_heads as usize)
-        .and_then(|v| v.checked_mul(layer.head_dim as usize))
-        .ok_or_else(|| Error::Validation("MKKV layer element count overflow".into()))?;
-    let k = dequantize_mkkv_tensor_to_f16(&layer.k_data, &layer.k_scales_f16, eff_quant, n_el)?;
-    let v = if layer.v_data.is_empty() && layer.v_scales_f16.is_empty() {
-        Vec::new()
-    } else {
-        dequantize_mkkv_tensor_to_f16(&layer.v_data, &layer.v_scales_f16, eff_quant, n_el)?
-    };
-    Ok((k, v))
+    let scope_hint = infer_standalone_layer_scope(layer, eff_quant);
+    dequantize_mkkv_layer_with_scope_to_f16(layer, scope_hint, page_quant, n_tokens, n_kv_heads)
 }
 
 /// Dequantize all layers in an `MkkvPage` into finite FP32 `(layers_k, layers_v)`.
+///
+/// Enforces fail-closed `page.scope` validation, v1/v2 `quant` presence, and exact K/V wire
+/// lengths (rejecting wrong-scope FWHT, non-MLA missing V, MLA non-empty V, and v2 `quant: None`).
 pub fn dequantize_mkkv_page_to_f32(page: &MkkvPage) -> Result<DecodedMkkvPage> {
+    if page.n_tokens == 0 || page.n_kv_heads == 0 {
+        return Err(Error::Validation(
+            "MKKV page n_tokens and n_kv_heads must be >= 1".into(),
+        ));
+    }
+    if !page.is_mixed_v2 && !page.quant.is_v1_supported() {
+        return Err(Error::Validation(format!(
+            "MKKV v1 page quant '{}' is not supported in v1",
+            page.quant.as_str()
+        )));
+    }
     let mut layers_k = Vec::with_capacity(page.layers.len());
     let mut layers_v = Vec::with_capacity(page.layers.len());
     for l in &page.layers {
-        let (k, v) = dequantize_mkkv_layer_to_f32(l, page.quant, page.n_tokens, page.n_kv_heads)?;
+        if page.is_mixed_v2 && l.quant.is_none() {
+            return Err(Error::Validation(format!(
+                "MKKV v2 layer {} is missing per-layer quant",
+                l.layer_id
+            )));
+        }
+        if !page.is_mixed_v2 {
+            if let Some(lq) = l.quant {
+                if lq != page.quant {
+                    return Err(Error::Validation(format!(
+                        "MKKV v1 layer {} quant '{}' disagrees with page quant '{}'",
+                        l.layer_id,
+                        lq.as_str(),
+                        page.quant.as_str()
+                    )));
+                }
+            }
+        }
+        let (k, v) = dequantize_mkkv_layer_with_scope_to_f32(
+            l,
+            page.scope,
+            page.quant,
+            page.n_tokens,
+            page.n_kv_heads,
+        )?;
         layers_k.push(k);
         layers_v.push(v);
     }

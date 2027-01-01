@@ -53,4 +53,4 @@ Never allow requests with different authorized page sets or tenants to alias the
 
 ## 5. Conformance Gating
 
-Before claiming **MongrelKV-compatible** or **MongrelKV Conformant** status (see [`TRADEMARKS.md`](../TRADEMARKS.md)), wire your engine's codec and verifier against [`conformance/vectors.json`](../conformance/vectors.json) and verify all **59/59** positive, negative, RoPE, numeric parity, and security vectors pass fail-closed.
+Before claiming **MongrelKV-compatible** or **MongrelKV Conformant** status (see [`TRADEMARKS.md`](../TRADEMARKS.md)), wire your engine's codec and verifier against [`conformance/vectors.json`](../conformance/vectors.json) and verify all **68/68** positive, negative, RoPE, numeric parity, and security vectors pass fail-closed.

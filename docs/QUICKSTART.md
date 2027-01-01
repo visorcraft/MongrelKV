@@ -53,7 +53,7 @@ Install the reference package in editable mode (requires Python 3.10+ and NumPy)
 pip install -e "./python[dev]"
 ```
 
-Verify a single page or run the complete 59-vector conformance suite from the CLI:
+Verify a single page or run the complete 68-vector conformance suite from the CLI:
 
 ```bash
 mongrelkv-verify conformance/positive/mkkv_v2_mixed_l23q8_restq4.mkkv
@@ -90,7 +90,7 @@ When compiling strict `-std=c11` on POSIX systems with standard headers included
 #include "mongrelkv.h"
 ```
 
-Build and run all six ASan + UBSan C11 and C++17 test binaries (including full 59-vector conformance verification):
+Build and run all six ASan + UBSan C11 and C++17 test binaries (including full 68-vector conformance verification):
 
 ```bash
 cd c

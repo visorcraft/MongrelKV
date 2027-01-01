@@ -273,6 +273,49 @@
       "format": "CHSP",
       "id": "chsp_nul_position_contract",
       "path": "negative/chsp_nul_position_contract.chsp"
+    },
+    {
+      "byte_len": 22644,
+      "description": "MKKV v2 unknown layer_quant_id=8 must fail closed",
+      "expected_error": "invalid_quant_id",
+      "format": "MKKV",
+      "id": "mkkv_v2_fwht_unknown_quant_id",
+      "path": "negative/mkkv_v2_fwht_unknown_quant_id.mkkv"
+    },
+    {
+      "byte_len": 22644,
+      "description": "MKKV v2 mla_int4_g32_fwht (id=6) on non-MLA scope must fail closed",
+      "expected_error": "invalid_quant_id",
+      "format": "MKKV",
+      "id": "mkkv_v2_fwht_mla_wrong_scope",
+      "path": "negative/mkkv_v2_fwht_mla_wrong_scope.mkkv"
+    },
+    {
+      "byte_len": 668,
+      "description": "MKKV v2 k_int8_v_int4_g32_fwht with non-power-of-2 head_dim=96 must fail closed",
+      "expected_error": "invalid_header",
+      "format": "MKKV",
+      "id": "mkkv_v2_fwht_non_pow2_hd",
+      "path": "negative/mkkv_v2_fwht_non_pow2_hd.mkkv",
+      "strict_bolt_geometry": false
+    },
+    {
+      "byte_len": 2372,
+      "description": "MKKV v2 mla_int4_g32_fwht_b512 (id=7) requires head_dim=576 (head_dim=512 fails closed)",
+      "expected_error": "invalid_header",
+      "format": "MKKV",
+      "id": "mkkv_v2_fwht_b512_bad_hd",
+      "path": "negative/mkkv_v2_fwht_b512_bad_hd.mkkv",
+      "strict_bolt_geometry": false
+    },
+    {
+      "byte_len": 2372,
+      "description": "MKKV v2 k_int8_v_int4_g32_fwht (id=4) on K-only generic_mla scope must fail closed",
+      "expected_error": "invalid_quant_id",
+      "format": "MKKV",
+      "id": "mkkv_v2_fwht_kv_on_mla_scope",
+      "path": "negative/mkkv_v2_fwht_kv_on_mla_scope.mkkv",
+      "strict_bolt_geometry": false
     }
   ],
   "negative_security": [
@@ -567,6 +610,154 @@
       "scope": "fa_plus_22",
       "sha256": "ab0def03f571a17c5ac7f38e31fd8fb8efeaaa84c22b985c87e511fce89715b5",
       "version": 1
+    },
+    {
+      "byte_len": 28788,
+      "crc32": 2575427059,
+      "crc32_hex": "9981e5f3",
+      "dequant_f32_first8": [
+        -2.425048828125,
+        -0.1259765625,
+        2.173095703125,
+        -3.495849609375,
+        -1.19677734375,
+        1.1337890625,
+        3.432861328125,
+        -2.236083984375
+      ],
+      "dequant_f32_le_sha256": "68184ca32ae0f0ec81ee15023e416513ae7517bd1d2a2ecdf879d3b68649ced9",
+      "format": "MKKV",
+      "id": "mkkv_v2_fa_k8_v4_fwht",
+      "layer_ids": [
+        5,
+        11,
+        17,
+        23
+      ],
+      "layer_quants": [
+        "k_int8_v_int4_g32_fwht",
+        "k_int8_v_int4_g32_fwht",
+        "k_int8_v_int4_g32_fwht",
+        "int8_g32"
+      ],
+      "n_kv_heads": 2,
+      "n_layers": 4,
+      "n_tokens": 4,
+      "path": "positive/mkkv_v2_fa_k8_v4_fwht.mkkv",
+      "quant": "mixed_v2",
+      "scope": "fa_5_11_17_23",
+      "sha256": "2358ba1f61cb58d02c21c5e7e053726e082c51955c5cb2f805a060f50eaa30fa",
+      "strict_bolt_geometry": true,
+      "version": 2
+    },
+    {
+      "byte_len": 18548,
+      "crc32": 536198212,
+      "crc32_hex": "1ff5bc44",
+      "dequant_f32_first8": [
+        -0.5625,
+        1.6875,
+        -3.9375,
+        -1.6875,
+        0.5625,
+        2.8125,
+        -2.8125,
+        -0.5625
+      ],
+      "dequant_f32_le_sha256": "32666b280ead1da3542272a7c1d0f916600560678116d9acb96e8b0f3afcc201",
+      "format": "MKKV",
+      "id": "mkkv_v2_fa_k4_v4_fwht",
+      "layer_ids": [
+        5,
+        11,
+        17,
+        23
+      ],
+      "layer_quants": [
+        "k_int4_v_int4_g32_fwht",
+        "k_int4_v_int4_g32_fwht",
+        "k_int4_v_int4_g32_fwht",
+        "k_int4_v_int4_g32_fwht"
+      ],
+      "n_kv_heads": 2,
+      "n_layers": 4,
+      "n_tokens": 4,
+      "path": "positive/mkkv_v2_fa_k4_v4_fwht.mkkv",
+      "quant": "mixed_v2",
+      "scope": "fa_5_11_17_23",
+      "sha256": "76266b5c15f2afb171560f5b8869872906d28627ecf88b228d6938f4e68b099f",
+      "strict_bolt_geometry": true,
+      "version": 2
+    },
+    {
+      "byte_len": 2372,
+      "crc32": 1556040694,
+      "crc32_hex": "5cbf4bf6",
+      "dequant_f32_first8": [
+        1.0717734098434448,
+        3.4108710289001465,
+        -2.2865090370178223,
+        -0.017328087240457535,
+        2.5896966457366943,
+        -5.036474227905273,
+        -0.9467436671257019,
+        1.2860115766525269
+      ],
+      "dequant_f32_le_sha256": "7ac75ab4a13f062dc2e53349d3ecd4ce778e5e47af117c4d4ba878395afe7dd6",
+      "format": "MKKV",
+      "id": "mkkv_v2_mla_d512_int4_fwht",
+      "layer_ids": [
+        0,
+        1
+      ],
+      "layer_quants": [
+        "mla_int4_g32_fwht",
+        "mla_int4_g32_fwht"
+      ],
+      "n_kv_heads": 1,
+      "n_layers": 2,
+      "n_tokens": 4,
+      "path": "positive/mkkv_v2_mla_d512_int4_fwht.mkkv",
+      "quant": "mixed_v2",
+      "scope": "generic_mla",
+      "sha256": "5047759d23e4a9b2d703d1ac956080f8f650bb6b130fa5b4b84001c743eeb8e4",
+      "strict_bolt_geometry": false,
+      "version": 2
+    },
+    {
+      "byte_len": 2660,
+      "crc32": 374978424,
+      "crc32_hex": "1659b778",
+      "dequant_f32_first8": [
+        2.795022487640381,
+        -2.7059435844421387,
+        -0.11678655445575714,
+        1.9919315576553345,
+        -3.5090346336364746,
+        -1.2235398292541504,
+        1.0448641777038574,
+        3.1522011756896973
+      ],
+      "dequant_f32_le_sha256": "374612834d0afdf254a34ccc488505c882d8cc393f7b35f1a76d71d377e6c1ea",
+      "format": "MKKV",
+      "id": "mkkv_v2_mla_d576_int4_fwht_b512",
+      "layer_ids": [
+        0,
+        1
+      ],
+      "layer_quants": [
+        "mla_int4_g32_fwht_b512",
+        "mla_int4_g32_fwht_b512"
+      ],
+      "n_kv_heads": 1,
+      "n_layers": 2,
+      "n_tokens": 4,
+      "path": "positive/mkkv_v2_mla_d576_int4_fwht_b512.mkkv",
+      "quant": "mixed_v2",
+      "scope": "generic_mla",
+      "sha256": "4be22341f3b326cef90f5e4e7ec81f3d719d0f4d0013a072d46f88cde7ff2a63",
+      "strict_bolt_geometry": false,
+      "version": 2
     },
     {
       "byte_len": 13460,

@@ -56,3 +56,18 @@ elab "#verify_standard_axioms " ids:ident+ : command => do
   MongrelKV.Layout.nibble_slot_injective
   MongrelKV.Layout.tail_padding_disjoint_from_next_layer
   MongrelKV.Layout.sequential_layers_non_overlapping
+  MongrelKV.WalshHadamard.wht_add
+  MongrelKV.WalshHadamard.wht_sub
+  MongrelKV.WalshHadamard.wht_smul
+  MongrelKV.WalshHadamard.wht_involutive
+  MongrelKV.WalshHadamard.wht_orthogonal_dot
+  MongrelKV.WalshHadamard.wht_energy_preservation
+  MongrelKV.WalshHadamard.wht_symmetric
+  MongrelKV.WalshHadamard.whtIter_eq_wht
+  MongrelKV.WalshHadamard.blockWht576_rope_tail_invariant
+  MongrelKV.WalshHadamard.blockWht576_ckv_involutive
+  MongrelKV.WalshHadamard.blockWht576_full_involutive
+  MongrelKV.WalshHadamard.v2LayerQuant_fail_closed
+  MongrelKV.WalshHadamard.nonMla_k_never_fwht_rotated
+  MongrelKV.WalshHadamard.kInt8VInt4Fwht_wire_bounds_u64
+  MongrelKV.WalshHadamard.mlaFwht_wire_bounds_u64

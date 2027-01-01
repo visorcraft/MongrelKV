@@ -65,6 +65,10 @@ All conformant MongrelKV readers, connectors, and serving adapters **MUST** trea
 3. **Non-Finite Rejection:** Every FP32, FP16, BF16, Q8_0 FP16 scale, and `Int8Group32` FP16 scale MUST be finite (no NaN, +Inf, or -Inf) at decode, encode, and dequantization time.
 4. **Canonical `Int8Group32` (Unified Across MongrelKV, `MHSP`, `CHSP`):** Negative or negative-zero FP16 scales (`(s_bits & 0x8000) != 0`), non-finite scales (`(s_bits & 0x7C00) == 0x7C00`), `q == -128` (`0x80`), and `s_bits == 0x0000 && q != 0` MUST fail closed in all formats.
 5. **Two-Phase Atomic Injection:** Serving adapters MUST validate, decode, and fully stage/evaluate ALL layers/pages (including worker-side TOCTOU re-verification of scheduler-pinned SHA-256 and CRC32) before mutating any live cache or recurrent-state tensor, or build a fresh replacement cache and publish atomically.
+6. **Precision & FWHT Policy Gates:** Reference verifiers (`verify_page_security`, `load_mongrelkv_page`) expose explicit policy flags for 4-bit MLA and Hadamard-rotated (FWHT) layers:
+   - `allow_mla_int4` (default `True`): when `False`, rejects unrotated `int4_g32` (`layer_quant_id = 3`) on `generic_mla` (`scope_id = 9`), and rejects `mla_int4_g32_fwht` (`6`) / `mla_int4_g32_fwht_b512` (`7`) unless `allow_mla_int4_fwht = True` is explicitly granted.
+   - `allow_mla_int4_fwht` (default `None`, inheriting `allow_mla_int4`): allows independent opt-in (`allow_mla_int4=False, allow_mla_int4_fwht=True`) or opt-out (`allow_mla_int4_fwht=False`) for FWHT MLA pages.
+   - `allow_kv_int4_fwht` (default `True`): when `False`, rejects non-MLA V-FWHT layers (`layer_quant_id` `4` and `5`) fail-closed.
 
 ---
 

@@ -11,18 +11,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use mongrelkv::{
-    compute_combined_page_checksum, crc32_ieee, decode_mkkv, dequantize_hybrid_kv_to_f32,
-    dequantize_mkkv_page_to_f32, encode_mkkv_v1, encode_mkkv_v2, quantize_f32_to_f16_bytes,
-    quantize_f32_to_q8_0_bytes, quantize_mkkv_tensor, rebase_rope_keys_f32, sha256_bytes,
-    sha256_hex, try_compute_prefix_cache_isolation_salt, BaseFingerprint, CascadeAttnLayer,
-    CascadeHeader, CascadeKvType, CascadeMambaLayer, CascadeStatePage, HybridEnvelope,
-    HybridFamily, HybridRecurrentQuant, KvQuantKind, MemoryPageManifest, MkkvLayer, MkkvPage,
-    MongrelKvScope, Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow,
-    Qwen4LayerState, Qwen4StatePage, Result, RopeStyle, BASE_FINGERPRINT_SCHEMA_V2,
-    BOLT_GLOBAL_HEAD_DIM, BOLT_GLOBAL_ROPE_BASE, BOLT_GLOBAL_ROPE_DIM, BOLT_KV_HEADS,
-    BOLT_LOCAL_HEAD_DIM, HYBRID_FINGERPRINT_BYTES, MHSP_INDEXER_RING_ENTRIES, MHSP_LAYER_TYPE_GDN,
-    MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER,
-    MHSP_PRESENCE_KV,
+    compute_combined_page_checksum, crc32_ieee, decode_mkkv, decode_mkkv_with_options,
+    dequantize_hybrid_kv_to_f32, dequantize_mkkv_page_to_f32, encode_mkkv_v1, encode_mkkv_v2,
+    encode_mkkv_v2_with_options, quantize_f32_to_f16_bytes, quantize_f32_to_q8_0_bytes,
+    quantize_mkkv_layer_kv, quantize_mkkv_tensor, rebase_rope_keys_f32, sha256_bytes, sha256_hex,
+    try_compute_prefix_cache_isolation_salt, BaseFingerprint, CascadeAttnLayer, CascadeHeader,
+    CascadeKvType, CascadeMambaLayer, CascadeStatePage, HybridEnvelope, HybridFamily,
+    HybridRecurrentQuant, KvQuantKind, MemoryPageManifest, MkkvLayer, MkkvPage, MongrelKvScope,
+    Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState,
+    Qwen4StatePage, Result, RopeStyle, BASE_FINGERPRINT_SCHEMA_V2, BOLT_GLOBAL_HEAD_DIM,
+    BOLT_GLOBAL_ROPE_BASE, BOLT_GLOBAL_ROPE_DIM, BOLT_KV_HEADS, BOLT_LOCAL_HEAD_DIM,
+    HYBRID_FINGERPRINT_BYTES, MHSP_INDEXER_RING_ENTRIES, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA,
+    MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
+    MKKV_HEADER_BYTES, MKKV_MAGIC, MKKV_QUANT_MIXED_V2, MKKV_VERSION_V2, MLA_B512_HEAD_DIM,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -446,6 +447,207 @@ fn generate_all(out_dir: &Path) -> Result<()> {
             "mkkv_v2_mixed_l23q8_restq4" => mkkv_v2_mixed_wire = wire,
             "mkkv_v1_fa_plus_22_int4" => mkkv_v1_fa_plus_22_wire = wire,
             _ => {}
+        }
+    }
+
+    // --- 1b. MKKV v2 Hadamard-Rotated (FWHT) positive fixtures (V-FWHT & MLA-FWHT) ---
+    struct FwhtSpec<'a> {
+        id: &'a str,
+        scope: MongrelKvScope,
+        strict_bolt: bool,
+        n_tokens: u32,
+        n_kv_heads: u16,
+        head_dim: u16,
+        layer_specs: Vec<(u16, KvQuantKind)>,
+        seed: usize,
+    }
+    let fwht_specs = vec![
+        FwhtSpec {
+            id: "mkkv_v2_fa_k8_v4_fwht",
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            strict_bolt: true,
+            n_tokens: 4,
+            n_kv_heads: BOLT_KV_HEADS,
+            head_dim: BOLT_GLOBAL_HEAD_DIM,
+            layer_specs: vec![
+                (5, KvQuantKind::KInt8VInt4Group32Fwht),
+                (11, KvQuantKind::KInt8VInt4Group32Fwht),
+                (17, KvQuantKind::KInt8VInt4Group32Fwht),
+                (23, KvQuantKind::Int8Group32),
+            ],
+            seed: 51,
+        },
+        FwhtSpec {
+            id: "mkkv_v2_fa_k4_v4_fwht",
+            scope: MongrelKvScope::Fa5To23GlobalOnly,
+            strict_bolt: true,
+            n_tokens: 4,
+            n_kv_heads: BOLT_KV_HEADS,
+            head_dim: BOLT_GLOBAL_HEAD_DIM,
+            layer_specs: vec![
+                (5, KvQuantKind::KInt4VInt4Group32Fwht),
+                (11, KvQuantKind::KInt4VInt4Group32Fwht),
+                (17, KvQuantKind::KInt4VInt4Group32Fwht),
+                (23, KvQuantKind::KInt4VInt4Group32Fwht),
+            ],
+            seed: 61,
+        },
+        FwhtSpec {
+            id: "mkkv_v2_mla_d512_int4_fwht",
+            scope: MongrelKvScope::GenericMla,
+            strict_bolt: false,
+            n_tokens: 4,
+            n_kv_heads: 1,
+            head_dim: 512,
+            layer_specs: vec![
+                (0, KvQuantKind::MlaInt4Group32Fwht),
+                (1, KvQuantKind::MlaInt4Group32Fwht),
+            ],
+            seed: 71,
+        },
+        FwhtSpec {
+            id: "mkkv_v2_mla_d576_int4_fwht_b512",
+            scope: MongrelKvScope::GenericMla,
+            strict_bolt: false,
+            n_tokens: 4,
+            n_kv_heads: 1,
+            head_dim: MLA_B512_HEAD_DIM as u16,
+            layer_specs: vec![
+                (0, KvQuantKind::MlaInt4Group32FwhtB512),
+                (1, KvQuantKind::MlaInt4Group32FwhtB512),
+            ],
+            seed: 81,
+        },
+    ];
+
+    let mut mkkv_v2_mla_d512_fwht_wire = Vec::new();
+    for spec in &fwht_specs {
+        let is_mla = spec.scope.is_k_only_mla();
+        let mut layers = Vec::with_capacity(spec.layer_specs.len());
+        for (idx, &(lid, lq)) in spec.layer_specs.iter().enumerate() {
+            let n_el =
+                (spec.n_tokens as usize) * (spec.n_kv_heads as usize) * (spec.head_dim as usize);
+            let k_f32 = dyadic_vec(n_el, spec.seed + idx * 2);
+            let v_f32 = if is_mla {
+                None
+            } else {
+                Some(dyadic_vec(n_el, spec.seed + idx * 2 + 1))
+            };
+            let (k_data, v_data, k_scales_f16, v_scales_f16) = quantize_mkkv_layer_kv(
+                &k_f32,
+                v_f32.as_deref(),
+                spec.scope,
+                lq,
+                spec.n_tokens,
+                spec.n_kv_heads,
+                spec.head_dim,
+            )?;
+            layers.push(MkkvLayer {
+                layer_id: lid,
+                head_dim: spec.head_dim,
+                is_global: true,
+                quant: Some(lq),
+                k_data,
+                v_data,
+                k_scales_f16,
+                v_scales_f16,
+            });
+        }
+        let page = MkkvPage {
+            scope: spec.scope,
+            quant: KvQuantKind::Bf16,
+            group_size: 0,
+            n_tokens: spec.n_tokens,
+            n_kv_heads: spec.n_kv_heads,
+            is_mixed_v2: true,
+            layers,
+        };
+        let wire = encode_mkkv_v2_with_options(&page, spec.strict_bolt)?;
+        let decoded = decode_mkkv_with_options(&wire, spec.strict_bolt)?;
+        assert_eq!(decoded, page);
+
+        // Verify decode -> re-quantize idempotence so Python's strict conformance check holds bit-exact!
+        let (ks, vs) = dequantize_mkkv_page_to_f32(&page)?;
+        let mut re_layers = Vec::with_capacity(page.layers.len());
+        for (idx, l) in page.layers.iter().enumerate() {
+            let lq = l.quant.expect("v2 quant");
+            let v_opt = if is_mla {
+                None
+            } else {
+                Some(vs[idx].as_slice())
+            };
+            let (kd, vd, ks_b, vs_b) = quantize_mkkv_layer_kv(
+                &ks[idx],
+                v_opt,
+                spec.scope,
+                lq,
+                spec.n_tokens,
+                spec.n_kv_heads,
+                l.head_dim,
+            )?;
+            re_layers.push(MkkvLayer {
+                layer_id: l.layer_id,
+                head_dim: l.head_dim,
+                is_global: l.is_global,
+                quant: l.quant,
+                k_data: kd,
+                v_data: vd,
+                k_scales_f16: ks_b,
+                v_scales_f16: vs_b,
+            });
+        }
+        let re_page = MkkvPage {
+            layers: re_layers,
+            ..page.clone()
+        };
+        let re_wire = encode_mkkv_v2_with_options(&re_page, spec.strict_bolt)?;
+        assert_eq!(
+            re_wire, wire,
+            "FWHT positive fixture {} must be bit-exact idempotent on decode->reencode",
+            spec.id
+        );
+
+        let rel = format!("positive/{}.mkkv", spec.id);
+        write_bytes(out_dir, &rel, &wire)?;
+        let mut all_slices: Vec<&[f32]> = Vec::with_capacity(ks.len() * 2);
+        for (k, v) in ks.iter().zip(vs.iter()) {
+            all_slices.push(k.as_slice());
+            if !is_mla {
+                all_slices.push(v.as_slice());
+            }
+        }
+        let deq_sha = f32_slice_le_sha256(&all_slices);
+        let first8: Vec<f32> = ks[0].iter().take(8).copied().collect();
+        let crc = crc32_ieee(&wire);
+        let sha = sha256_hex(&wire);
+        let layer_ids: Vec<u16> = page.layers.iter().map(|l| l.layer_id).collect();
+        let layer_quants: Vec<&str> = page
+            .layers
+            .iter()
+            .map(|l| l.effective_quant(page.quant).as_str())
+            .collect();
+        positive_entries.push(json!({
+            "id": spec.id,
+            "format": "MKKV",
+            "version": 2,
+            "path": rel,
+            "byte_len": wire.len(),
+            "crc32": crc,
+            "crc32_hex": format!("{crc:08x}"),
+            "sha256": sha,
+            "scope": spec.scope.as_str(),
+            "strict_bolt_geometry": spec.strict_bolt,
+            "quant": page.effective_quant_str(),
+            "n_tokens": page.n_tokens,
+            "n_kv_heads": page.n_kv_heads,
+            "n_layers": page.layers.len(),
+            "layer_ids": layer_ids,
+            "layer_quants": layer_quants,
+            "dequant_f32_le_sha256": deq_sha,
+            "dequant_f32_first8": first8,
+        }));
+        if spec.id == "mkkv_v2_mla_d512_int4_fwht" {
+            mkkv_v2_mla_d512_fwht_wire = wire;
         }
     }
 
@@ -1259,6 +1461,116 @@ fn generate_all(out_dir: &Path) -> Result<()> {
         "CHSP position_contract contains embedded NUL byte",
         &b,
     )?;
+
+    // 6.34 MKKV v2 unknown layer_quant_id=8
+    {
+        let mut b = mkkv_v2_mixed_wire.clone();
+        b[20 + 4] = 8u8;
+        add_neg(
+            "mkkv_v2_fwht_unknown_quant_id",
+            "MKKV",
+            "mkkv",
+            "invalid_quant_id",
+            "MKKV v2 unknown layer_quant_id=8 must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.35 MKKV v2 MLA-only FWHT layer_quant_id=6 on non-MLA fa_5_11_17_23 scope
+    {
+        let mut b = mkkv_v2_mixed_wire.clone();
+        b[20 + 4] = KvQuantKind::MlaInt4Group32Fwht.as_v2_u8();
+        add_neg(
+            "mkkv_v2_fwht_mla_wrong_scope",
+            "MKKV",
+            "mkkv",
+            "invalid_quant_id",
+            "MKKV v2 mla_int4_g32_fwht (id=6) on non-MLA scope must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.36 MKKV v2 FWHT non-power-of-2 head_dim (96, divisible by 32 but not power of 2)
+    {
+        let hd: u16 = 96;
+        let n_tok: u32 = 2;
+        let n_kv: u16 = 2;
+        let n_el = (n_tok as usize) * (n_kv as usize) * (hd as usize);
+        let k_len = n_el as u32;
+        let v_len = (n_el / 2) as u32;
+        let s_len = ((n_el / 32) * 2) as u32;
+        let mut b =
+            Vec::with_capacity(MKKV_HEADER_BYTES + 24 + (k_len + v_len + 2 * s_len) as usize);
+        b.extend_from_slice(&MKKV_MAGIC);
+        b.extend_from_slice(&MKKV_VERSION_V2.to_le_bytes());
+        b.push(MongrelKvScope::GenericGlobal.to_wire_id());
+        b.push(MKKV_QUANT_MIXED_V2);
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&n_kv.to_le_bytes());
+        b.extend_from_slice(&n_tok.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        // v2 layer descriptor: layer_id=0, head_dim=96, quant=4 (k_int8_v_int4_g32_fwht), gs=32
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&hd.to_le_bytes());
+        b.push(KvQuantKind::KInt8VInt4Group32Fwht.as_v2_u8());
+        b.push(32u8);
+        b.push(0u8);
+        b.push(0u8);
+        b.extend_from_slice(&k_len.to_le_bytes());
+        b.extend_from_slice(&v_len.to_le_bytes());
+        b.extend_from_slice(&s_len.to_le_bytes());
+        b.extend_from_slice(&s_len.to_le_bytes());
+        b.resize(b.len() + (k_len + v_len) as usize, 0u8);
+        for _ in 0..(2 * (n_el / 32)) {
+            b.extend_from_slice(&0x3C00u16.to_le_bytes());
+        }
+        let rel = "negative/mkkv_v2_fwht_non_pow2_hd.mkkv";
+        write_bytes(out_dir, rel, &b)?;
+        neg_entries.push(json!({
+            "id": "mkkv_v2_fwht_non_pow2_hd",
+            "format": "MKKV",
+            "path": rel,
+            "byte_len": b.len(),
+            "strict_bolt_geometry": false,
+            "expected_error": "invalid_header",
+            "description": "MKKV v2 k_int8_v_int4_g32_fwht with non-power-of-2 head_dim=96 must fail closed",
+        }));
+    }
+
+    // 6.37 MKKV v2 mla_int4_g32_fwht_b512 (id=7) with head_dim=512 instead of 576
+    {
+        let mut b = mkkv_v2_mla_d512_fwht_wire.clone();
+        b[20 + 4] = KvQuantKind::MlaInt4Group32FwhtB512.as_v2_u8();
+        let rel = "negative/mkkv_v2_fwht_b512_bad_hd.mkkv";
+        write_bytes(out_dir, rel, &b)?;
+        neg_entries.push(json!({
+            "id": "mkkv_v2_fwht_b512_bad_hd",
+            "format": "MKKV",
+            "path": rel,
+            "byte_len": b.len(),
+            "strict_bolt_geometry": false,
+            "expected_error": "invalid_header",
+            "description": "MKKV v2 mla_int4_g32_fwht_b512 (id=7) requires head_dim=576 (head_dim=512 fails closed)",
+        }));
+    }
+
+    // 6.38 MKKV v2 K+V FWHT layer_quant_id=4 on K-only generic_mla scope
+    {
+        let mut b = mkkv_v2_mla_d512_fwht_wire.clone();
+        b[20 + 4] = KvQuantKind::KInt8VInt4Group32Fwht.as_v2_u8();
+        let rel = "negative/mkkv_v2_fwht_kv_on_mla_scope.mkkv";
+        write_bytes(out_dir, rel, &b)?;
+        neg_entries.push(json!({
+            "id": "mkkv_v2_fwht_kv_on_mla_scope",
+            "format": "MKKV",
+            "path": rel,
+            "byte_len": b.len(),
+            "strict_bolt_geometry": false,
+            "expected_error": "invalid_quant_id",
+            "description": "MKKV v2 k_int8_v_int4_g32_fwht (id=4) on K-only generic_mla scope must fail closed",
+        }));
+    }
 
     // --- 7. Cross-language Q8_0 direct-division boundary & cache-salt golden vectors ---
     let mut q8_boundary_vals = vec![0.0f32; 32];
