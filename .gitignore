@@ -30,6 +30,9 @@ c/test_mongrelkv_cpp
 c/tests/test_mongrelkv_c
 c/tests/test_mongrelkv_cpp
 
+# Lean 4
+**/.lake/
+
 # Editor & OS
 .DS_Store
 *.swp

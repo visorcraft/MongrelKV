@@ -44,11 +44,12 @@ any error return is always safe.
 ## Supported Formats & Features
 
 - **`MKKV` v1 / v2** (`mk_mkkv_parse`, `mk_mkkv_dequantize_layer`, `mk_mkkv_encode_v1`, `mk_mkkv_encode_v2`):
-  - Uniform v1 (`bf16`, canonical `int8_g32`, `int4_g32` two's-complement signed `[-8, 7]` nibbles) and mixed per-layer v2 (e.g. Bolt E4B `fa_5_11_17_23` with `l23q8_restq4`), enforcing the unified `256 MiB` wire and expanded FP32 ceiling.
+  - Uniform v1 (`bf16`, canonical `int8_g32`, `int4_g32` two's-complement signed `[-8, 7]` nibbles) and mixed per-layer v2 (e.g. Bolt E4B `fa_5_11_17_23` with `l23q8_restq4`), enforcing the `1 GiB` wire / `4 GiB` expanded FP32 default ceilings (configurable up to `4 GiB` / `16 GiB` hard caps via env overrides).
+  - Zero-borrow `w ^ 0x88888888` SWAR + runtime-dispatched x86-64 AVX2 / F16C / AVX-VNNI (`_mm256_dpbusd_epi32`) fast path for `int4_g32` dequantization and `Q · K^T` dot-product helpers (`mk_int4_active_backend`, `mk_int4_unpack_swar_i8`, `mk_int4_g32_dequantize_swar_f32`, `mk_int4_g32_prepare_q_i8`, `mk_int4_g32_dot_i8_groups`, `mk_int4_g32_dot_f32`), with optional CUDA device helpers in [`mongrelkv_cuda.cuh`](mongrelkv_cuda.cuh).
   - Zero-copy parsed views pointing into the caller's byte buffer (`mk_mkkv_page_free` frees only the descriptor table).
 - **`MHSP` v1 / v2** (`mk_mhsp_decode`, `mk_mhsp_encode`, `mk_mhsp_page_free`, `mk_hybrid_kv_quantize_q8_0`):
   - Qwen4 hybrid GDN (`[NV, DV, DK]`) + QSA (`F16`/`Q8_0` KV with exact direct FP32 division + 64-entry indexer ring + pooled keys) + PLE conv + `tok_hist` (verified against `prefix_token_sha256`) + `last_h_nextn` + optional MTP layer.
-  - Restores v2 disk-quantized `gdn.state` (`Int8Group32` / `Bf16`) once to FP32 on decode and accounts for full materialized FP32 KV within the `256 MiB` ceiling.
+  - Restores v2 disk-quantized `gdn.state` (`Int8Group32` / `Bf16`) once to FP32 on decode and accounts for full materialized FP32 KV within the configured page ceiling.
 - **`CHSP` v1 / v2** (`mk_chsp_decode`, `mk_chsp_encode`, `mk_chsp_page_free`):
   - Cascade 3 hybrid Mamba-2 (`conv_state` + `ssm_state`, enforcing `ssm_inner_size == ssm_n_heads * ssm_head_dim`) + attention KV (`F16`/`Q8_0`; rejects `kv_type=2` F32) + pure-NoPE (`rope_dim=0`) + validated printable-ASCII `position_contract` and closed-grammar `layer_pattern` + `last_hidden`.
 - **FP64-Accumulated RoPE Position Rebasing** (`mk_rope_rebase_keys_f32_checked`, `mk_rope_rebase_keys_f32`):

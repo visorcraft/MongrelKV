@@ -294,6 +294,86 @@ void test_cpp_parallel_direct_buffer_parity() {
     mk_free(b4);
 }
 
+void test_cpp_zero_borrow_int4_swar_and_simd_parity() {
+    const char *backend = mk_int4_active_backend();
+    CPP_ASSERT(backend != nullptr);
+    CPP_ASSERT(std::strcmp(backend, "avx-vnni") == 0 ||
+               std::strcmp(backend, "avx2+f16c") == 0 ||
+               std::strcmp(backend, "avx2") == 0 ||
+               std::strcmp(backend, "swar") == 0);
+
+    constexpr size_t n_groups = 16u; /* head_dim = 512 (Bolt E4B / Gemma 4 global) */
+    constexpr size_t n_elems = n_groups * 32u;
+    std::vector<uint8_t> k_data(n_groups * 16u);
+    std::vector<uint8_t> k_scales(n_groups * 2u);
+    std::vector<int8_t> q_i8(n_elems);
+    std::vector<int8_t> q_evod(n_elems);
+    std::vector<int32_t> q_gsum8(n_groups);
+    std::vector<float> q_scales(n_groups);
+    std::vector<int32_t> dots(n_groups);
+
+    for (size_t i = 0; i < k_data.size(); ++i) {
+        k_data[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+    }
+    for (size_t i = 0; i < n_elems; ++i) {
+        q_i8[i] = static_cast<int8_t>(static_cast<int>((i * 29u) % 255u) - 127);
+    }
+    for (size_t g = 0; g < n_groups; ++g) {
+        uint16_t s_bits = 0u;
+        CPP_ASSERT(mk_f32_to_f16_finite(0.125f * static_cast<float>(g + 1u), &s_bits) == MK_OK);
+        k_scales[g * 2u] = static_cast<uint8_t>(s_bits & 0xFFu);
+        k_scales[g * 2u + 1u] = static_cast<uint8_t>(s_bits >> 8u);
+        q_scales[g] = 0.0625f * static_cast<float>((g % 5u) + 1u);
+    }
+
+    /* Odd-tail SWAR dequant parity (n = 65) */
+    std::vector<float> out_odd(65u);
+    CPP_ASSERT(mk_int4_g32_dequantize_swar_f32(
+                   k_data.data(), 3u * 16u, k_scales.data(), 3u * 2u, 65u,
+                   out_odd.data(), out_odd.size()) == MK_OK);
+    for (size_t i = 0; i < 65u; ++i) {
+        uint8_t b = k_data[i / 2u];
+        int q = ((i & 1u) == 0u)
+            ? (static_cast<int>(b & 0x0Fu) - (((b & 0x08u) != 0u) ? 16 : 0))
+            : (static_cast<int>(b >> 4u)   - (((b & 0x80u) != 0u) ? 16 : 0));
+        uint16_t sb = static_cast<uint16_t>(
+            static_cast<uint16_t>(k_scales[(i / 32u) * 2u]) |
+            (static_cast<uint16_t>(k_scales[(i / 32u) * 2u + 1u]) << 8u));
+        float ref = static_cast<float>(q) * mk_f16_to_f32(sb);
+        CPP_ASSERT(std::memcmp(&out_odd[i], &ref, sizeof(float)) == 0);
+    }
+
+    /* Exact integer and FP32 dot parity */
+    float score = 0.0f;
+    CPP_ASSERT(mk_int4_g32_prepare_q_i8(
+                   q_i8.data(), q_i8.size(), q_evod.data(), q_evod.size(),
+                   q_gsum8.data(), q_gsum8.size()) == MK_OK);
+    CPP_ASSERT(mk_int4_g32_dot_i8_groups(
+                   k_data.data(), k_data.size(), q_evod.data(), q_evod.size(),
+                   q_gsum8.data(), q_gsum8.size(), n_groups, dots.data(), dots.size()) == MK_OK);
+    CPP_ASSERT(mk_int4_g32_dot_f32(
+                   k_data.data(), k_data.size(), k_scales.data(), k_scales.size(),
+                   q_evod.data(), q_evod.size(), q_gsum8.data(), q_gsum8.size(),
+                   q_scales.data(), q_scales.size(), n_groups, &score) == MK_OK);
+    float ref_score = 0.0f;
+    for (size_t g = 0; g < n_groups; ++g) {
+        int32_t ref_dot = 0;
+        for (size_t i = 0; i < 16u; ++i) {
+            uint8_t b = k_data[g * 16u + i];
+            int lo = static_cast<int>(b & 0x0Fu) - (((b & 0x08u) != 0u) ? 16 : 0);
+            int hi = static_cast<int>(b >> 4u)   - (((b & 0x80u) != 0u) ? 16 : 0);
+            ref_dot += lo * static_cast<int32_t>(q_i8[g * 32u + i * 2u]);
+            ref_dot += hi * static_cast<int32_t>(q_i8[g * 32u + i * 2u + 1u]);
+        }
+        CPP_ASSERT(dots[g] == ref_dot);
+        uint16_t sb = static_cast<uint16_t>(
+            static_cast<uint16_t>(k_scales[g * 2u]) |
+            (static_cast<uint16_t>(k_scales[g * 2u + 1u]) << 8u));
+        ref_score += static_cast<float>(ref_dot) * (mk_f16_to_f32(sb) * q_scales[g]);
+    }
+    CPP_ASSERT(std::memcmp(&score, &ref_score, sizeof(float)) == 0);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -312,6 +392,7 @@ int main(int argc, char **argv) {
     test_cpp_generic_global_scope8();
     test_cpp_generic_mla_scope9();
     test_cpp_parallel_direct_buffer_parity();
+    test_cpp_zero_borrow_int4_swar_and_simd_parity();
     test_cpp_conformance_fixtures(conf_dir);
     std::printf("C++17 tests: %s (%d failed)\n", (g_failed == 0) ? "PASS" : "FAIL", g_failed);
     return (g_failed == 0) ? 0 : 1;

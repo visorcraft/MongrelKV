@@ -13,14 +13,18 @@ LDFLAGS      = -lm $(SAN_FLAGS)
 BUILD_DIR     = build
 TEST_C        = $(BUILD_DIR)/test_mongrelkv_c
 TEST_C_UCHAR  = $(BUILD_DIR)/test_mongrelkv_c_uchar
+TEST_C_SWAR   = $(BUILD_DIR)/test_mongrelkv_c_swar
 TEST_CPP      = $(BUILD_DIR)/test_mongrelkv_cpp
 TEST_MULTITU  = $(BUILD_DIR)/test_multitu
 TEST_STATIC   = $(BUILD_DIR)/test_static
 TEST_INCORDER = $(BUILD_DIR)/test_incorder
+TEST_CUDA     = $(BUILD_DIR)/test_mongrelkv_cuda
 
-.PHONY: all test clean
+NVCC ?= nvcc
 
-all: $(TEST_C) $(TEST_C_UCHAR) $(TEST_CPP) $(TEST_MULTITU) $(TEST_STATIC) $(TEST_INCORDER)
+.PHONY: all test cuda-test clean
+
+all: $(TEST_C) $(TEST_C_UCHAR) $(TEST_C_SWAR) $(TEST_CPP) $(TEST_MULTITU) $(TEST_STATIC) $(TEST_INCORDER)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -30,6 +34,9 @@ $(TEST_C): mongrelkv.h tests/test_mongrelkv_c.c | $(BUILD_DIR)
 
 $(TEST_C_UCHAR): mongrelkv.h tests/test_mongrelkv_c.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS_C11) -funsigned-char tests/test_mongrelkv_c.c -o $@ $(LDFLAGS)
+
+$(TEST_C_SWAR): mongrelkv.h tests/test_mongrelkv_c.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS_C11) -DMONGRELKV_DISABLE_HW_SIMD tests/test_mongrelkv_c.c -o $@ $(LDFLAGS)
 
 $(TEST_CPP): mongrelkv.h tests/test_mongrelkv_cpp.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS_17) tests/test_mongrelkv_cpp.cpp -o $@ $(LDFLAGS)
@@ -59,10 +66,15 @@ $(TEST_INCORDER): mongrelkv.h | $(BUILD_DIR)
 test: all
 	./$(TEST_C)
 	./$(TEST_C_UCHAR)
+	./$(TEST_C_SWAR)
 	./$(TEST_CPP)
 	./$(TEST_MULTITU)
 	./$(TEST_STATIC)
 	./$(TEST_INCORDER)
+
+cuda-test: mongrelkv_cuda.cuh tests/test_mongrelkv_cuda.cu | $(BUILD_DIR)
+	$(NVCC) -O3 -arch=native -Xcompiler -Wall,-Wextra,-Werror tests/test_mongrelkv_cuda.cu -o $(TEST_CUDA)
+	./$(TEST_CUDA)
 
 clean:
 	rm -rf $(BUILD_DIR)

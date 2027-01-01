@@ -2067,10 +2067,13 @@ fn mkkv_byte_caps_gemma4_31b_and_limits_enforcement() {
     // Zero or above hard ceiling fails closed.
     assert!(decode_mkkv_with_limits(&blob, false, 0, MAX_MKKV_DECODED_BYTES).is_err());
     assert!(decode_mkkv_with_limits(&blob, false, MAX_MKKV_BLOB_BYTES, 0).is_err());
-    assert!(
-        decode_mkkv_with_limits(&blob, false, HARD_MAX_MKKV_BLOB_BYTES + 1, MAX_MKKV_DECODED_BYTES)
-            .is_err()
-    );
+    assert!(decode_mkkv_with_limits(
+        &blob,
+        false,
+        HARD_MAX_MKKV_BLOB_BYTES + 1,
+        MAX_MKKV_DECODED_BYTES
+    )
+    .is_err());
     assert!(decode_mkkv_with_limits(
         &blob,
         false,
@@ -2078,4 +2081,167 @@ fn mkkv_byte_caps_gemma4_31b_and_limits_enforcement() {
         HARD_MAX_MKKV_DECODED_BYTES + 1
     )
     .is_err());
+}
+
+#[test]
+fn zero_borrow_int4_swar_bit_exact_parity_and_edge_cases() {
+    use mongrelkv::{
+        dequantize_int4_g32_swar_to_f32, dot_int4_g32_f32, dot_int4_g32_i8_groups,
+        prepare_int4_g32_query_i8, unpack_int4_swar_to_i8,
+    };
+
+    let scalar_nibble = |packed: &[u8], idx: usize| -> i8 {
+        let b = packed[idx / 2];
+        if (idx & 1) == 0 {
+            ((b as i8) << 4) >> 4
+        } else {
+            (b as i8) >> 4
+        }
+    };
+
+    // 1. Exhaustive 256-byte nibble pair check (all 16x16 pairs in [-8, 7]^2).
+    let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+    let unpacked = unpack_int4_swar_to_i8(&all_bytes, 512).unwrap();
+    for (idx, &val) in unpacked.iter().enumerate() {
+        assert_eq!(val, scalar_nibble(&all_bytes, idx), "idx={idx}");
+    }
+    assert!(unpack_int4_swar_to_i8(&all_bytes[..255], 512).is_err());
+
+    // 2. Edge & odd tail lengths across positive, negative, +/-0.0, subnormal, and max FP16 scales.
+    let edge_scales: [u16; 8] = [
+        0x3C00, // +1.0
+        0xBC00, // -1.0
+        0x0000, // +0.0
+        0x8000, // -0.0
+        0x0001, // +2^-24 subnormal
+        0x8001, // -2^-24 subnormal
+        0x3555, // ~0.33325
+        0x7BFF, // 65504.0 (max finite FP16)
+    ];
+    for &n in &[0usize, 1, 2, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 97] {
+        let n_groups = (n / 32) + usize::from(!n.is_multiple_of(32));
+        let packed: Vec<u8> = (0..n_groups * 16)
+            .map(|i| ((i * 53 + n * 17 + 0xA5) & 0xFF) as u8)
+            .collect();
+        let u = unpack_int4_swar_to_i8(&packed, n).unwrap();
+        assert_eq!(u.len(), n);
+        for (i, &val) in u.iter().enumerate() {
+            assert_eq!(val, scalar_nibble(&packed, i), "n={n} i={i}");
+        }
+
+        for (si, _) in edge_scales.iter().enumerate() {
+            let mut scales = Vec::with_capacity(n_groups * 2);
+            for g in 0..n_groups {
+                scales.extend_from_slice(&edge_scales[(si + g) % edge_scales.len()].to_le_bytes());
+            }
+            let got = dequantize_int4_g32_swar_to_f32(&packed, &scales, n).unwrap();
+            assert_eq!(got.len(), n);
+            for (i, &val) in got.iter().enumerate() {
+                let sb = u16::from_le_bytes([scales[(i / 32) * 2], scales[(i / 32) * 2 + 1]]);
+                let ref_val = (scalar_nibble(&packed, i) as f32) * f16_to_f32(sb);
+                assert_eq!(
+                    val.to_bits(),
+                    ref_val.to_bits(),
+                    "bit mismatch n={n} si={si} i={i}"
+                );
+            }
+        }
+    }
+
+    // 3. Truly exhaustive 65,536 FP16 scale sweep across all 16 signed int4 nibbles [-8, 7]
+    //    for FP32, BF16, and FP16 (including 8188.0 safe threshold vs 8192.0 FP16 overflow).
+    let mut all_nibbles_grp = [0u8; 16];
+    for (i, slot) in all_nibbles_grp.iter_mut().enumerate() {
+        let q0 = ((i * 2) % 16) as i8 - 8;
+        let q1 = ((i * 2 + 1) % 16) as i8 - 8;
+        *slot = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
+    }
+    for s_bits in 0u16..=0xFFFFu16 {
+        let sb = s_bits.to_le_bytes();
+        let r32 =
+            dequantize_mkkv_tensor_to_f32(&all_nibbles_grp, &sb, KvQuantKind::Int4Group32, 32);
+        let rbf =
+            dequantize_mkkv_tensor_to_bf16(&all_nibbles_grp, &sb, KvQuantKind::Int4Group32, 32);
+        let r16 =
+            dequantize_mkkv_tensor_to_f16(&all_nibbles_grp, &sb, KvQuantKind::Int4Group32, 32);
+        if (s_bits & 0x7C00) == 0x7C00 {
+            assert!(r32.is_err());
+            assert!(rbf.is_err());
+            assert!(r16.is_err());
+            continue;
+        }
+        let s = f16_to_f32(s_bits);
+        let v32 = r32.unwrap();
+        let vbf = rbf.unwrap();
+        for i in 0..32 {
+            let ref_f = (scalar_nibble(&all_nibbles_grp, i) as f32) * s;
+            assert_eq!(v32[i].to_bits(), ref_f.to_bits(), "s=0x{s_bits:04x} i={i}");
+            assert_eq!(vbf[i], f32_to_bf16(ref_f), "bf16 s=0x{s_bits:04x} i={i}");
+        }
+        if s.abs() <= 8188.0 {
+            let v16 = r16.unwrap();
+            for (i, &got_h) in v16.iter().enumerate() {
+                let ref_f = (scalar_nibble(&all_nibbles_grp, i) as f32) * s;
+                assert_eq!(got_h, f32_to_f16(ref_f), "f16 s=0x{s_bits:04x} i={i}");
+            }
+        } else {
+            assert!(
+                r16.is_err(),
+                "expected FP16 overflow for scale 0x{s_bits:04x}"
+            );
+        }
+    }
+
+    // 4. Zero-borrow group-32 dot product exact integer & FP32 parity (incl. extremes & production shapes).
+    let n_groups = 64usize;
+    let mut k_data = vec![0u8; n_groups * 16];
+    let mut k_scales = Vec::with_capacity(n_groups * 2);
+    let mut q_i8 = vec![0i8; n_groups * 32];
+    let mut q_scales = Vec::with_capacity(n_groups);
+
+    // Extremes: (-8 * -128), (+7 * -128), (+7 * +127)
+    k_data[0..16].fill(0x88);
+    q_i8[0..32].fill(-128);
+    k_data[16..32].fill(0x77);
+    q_i8[32..64].fill(-128);
+    k_data[32..48].fill(0x77);
+    q_i8[64..96].fill(127);
+
+    let mut rng: u32 = 0x51A7_BEEF;
+    for b in &mut k_data[48..] {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *b = (rng >> 24) as u8;
+    }
+    for q in &mut q_i8[96..] {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *q = (rng >> 24) as i8;
+    }
+    for g in 0..n_groups {
+        k_scales.extend_from_slice(&f32_to_f16(0.05 + 0.01 * (g % 13) as f32).to_le_bytes());
+        q_scales.push(0.02 * ((g % 9) as i32 - 4) as f32);
+    }
+
+    let prepared = prepare_int4_g32_query_i8(&q_i8).unwrap();
+    assert_eq!(prepared.n_groups(), n_groups);
+    let dots = dot_int4_g32_i8_groups(&k_data, &prepared).unwrap();
+    let score = dot_int4_g32_f32(&k_data, &k_scales, &prepared, &q_scales).unwrap();
+
+    let mut ref_score = 0.0f32;
+    for g in 0..n_groups {
+        let mut ref_dot = 0i32;
+        for j in 0..32 {
+            let k_val = scalar_nibble(&k_data[g * 16..(g + 1) * 16], j) as i32;
+            ref_dot += k_val * (q_i8[g * 32 + j] as i32);
+        }
+        assert_eq!(dots[g], ref_dot, "group {g} dot mismatch");
+        let ks = f16_to_f32(u16::from_le_bytes([k_scales[g * 2], k_scales[g * 2 + 1]]));
+        ref_score += (ref_dot as f32) * (ks * q_scales[g]);
+    }
+    assert_eq!(score.to_bits(), ref_score.to_bits());
+
+    // Fail closed on non-finite scales & misaligned query length.
+    assert!(prepare_int4_g32_query_i8(&q_i8[..31]).is_err());
+    let mut bad_qs = q_scales.clone();
+    bad_qs[0] = f32::NAN;
+    assert!(dot_int4_g32_f32(&k_data, &k_scales, &prepared, &bad_qs).is_err());
 }

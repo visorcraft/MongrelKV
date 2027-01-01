@@ -3,7 +3,7 @@
 **Status:** Normative (v1 / v2)
 **Magic:** `0x4D 0x4B 0x4B 0x56` (`"MKKV"`)
 **Endianness:** Little-endian for all multi-byte integers and IEEE-754 floats.
-**Size Ceiling:** `MAX_MKKV_BLOB_BYTES = 268,435,456` bytes (`256 MiB`, enforced on **BOTH** serialized wire bytes AND total expanded FP32 K+V bytes `sum(2 * n_tokens * n_kv_heads * head_dim * 4)` before allocating payload buffers).
+**Size Ceilings:** Default `MAX_MKKV_BLOB_BYTES = 1,073,741,824` bytes (`1 GiB`) wire and `MAX_MKKV_DECODED_BYTES = 4,294,967,296` bytes (`4 GiB` on 64-bit; `1 GiB` on 32-bit) expanded FP32 (configurable fail-closed via `MONGRELKV_MAX_BLOB_BYTES` / `MONGRELKV_MAX_DECODED_BYTES` up to `4 GiB` / `16 GiB` hard caps, or tightened to the `256 MiB` strict baseline profile), enforced BEFORE allocating payload buffers.
 
 ---
 
@@ -111,7 +111,7 @@ Each K and V tensor is stored in row-major `[n_tokens, n_kv_heads, head_dim]` or
 | `int8_g32` | `head_dim % 32 == 0` | `N` | `2 * (N / 32)` |
 | `int4_g32` | `head_dim % 32 == 0` and `N % 2 == 0` | `N / 2` | `2 * (N / 32)` |
 
-No trailing bytes are permitted after the final layer's `v_scales_f16`. Both total wire bytes AND total expanded FP32 K+V bytes (`sum_l 2 * N_l * 4`) MUST be `<= 256 MiB` (`268,435,456` bytes).
+No trailing bytes are permitted after the final layer's `v_scales_f16`. Both total wire bytes AND total expanded FP32 K+V bytes (`sum_l 2 * N_l * 4`, or `sum_l N_l * 4` for K-only `generic_mla`) MUST be `<=` the configured ceilings (default `1 GiB` wire / `4 GiB` expanded FP32 on 64-bit; hard caps `4 GiB` / `16 GiB`; optional `256 MiB` strict baseline profile).
 
 ---
 

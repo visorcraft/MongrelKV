@@ -57,9 +57,9 @@ All conformant MongrelKV readers, connectors, and serving adapters **MUST** trea
 
 ## 3. Binary & Numeric Fail-Closed Invariants
 
-1. **Integer Overflow & Unified `256 MiB` Resource Ceilings:** All element-count and byte-size multiplications/additions MUST use overflow-checked arithmetic. Across ALL formats (MongrelKV, `MHSP`, `CHSP`) and ALL languages (Rust, Python, C11), BOTH serialized wire bytes AND expanded FP32 representation bytes MUST be verified `<= 256 MiB` (`268,435,456` bytes) BEFORE allocating large layer buffers:
-   - MongrelKV: wire `<= 256 MiB` AND total expanded FP32 K+V (`sum(2 * n_tokens * n_kv_heads * head_dim * 4)`) `<= 256 MiB`.
-   - `MHSP` / `CHSP`: wire `<= 256 MiB`, v1-equivalent restored FP32-recurrent size `<= 256 MiB`, AND fully materialized FP32 size (including attention KV expanded to FP32) `<= 256 MiB`.
+1. **Integer Overflow & Configurable Resource Ceilings:** All element-count and byte-size multiplications/additions MUST use overflow-checked arithmetic. Across ALL formats (MongrelKV, `MHSP`, `CHSP`) and ALL languages (Rust, Python, C11), BOTH serialized wire bytes AND expanded FP32 representation bytes MUST be verified against the active decompression-bomb ceilings BEFORE allocating large layer buffers (default `1 GiB` wire / `4 GiB` expanded FP32 on 64-bit, fail-closed configurable up to `4 GiB` / `16 GiB` hard caps via `MONGRELKV_MAX_BLOB_BYTES` / `MONGRELKV_MAX_DECODED_BYTES`, or tightened to `256 MiB` for constrained-memory profiles):
+   - MongrelKV: wire `<= max_blob_bytes` AND total expanded FP32 (`sum(2 * n_tokens * n_kv_heads * head_dim * 4)`, or 1 plane for `generic_mla`) `<= max_decoded_bytes`.
+   - `MHSP` / `CHSP`: wire `<= max_blob_bytes`, v1-equivalent restored FP32-recurrent size `<= max_decoded_bytes`, AND fully materialized FP32 size (including attention KV expanded to FP32) `<= max_decoded_bytes`.
    - Metadata-driven allocation amplification MUST be bounded (`n_layers <= 65536`, `<= 65535` with MTP; `n_mamba <= 65536`; `n_attn <= 65536`; zero-width Mamba layers forbidden when `n_mamba > 0`; `ple_ngram <= 64`).
 2. **Exact Framing:** Truncated headers, truncated payloads, mismatched length fields, non-zero reserved/flags fields, unknown magic/versions/scope IDs/quant IDs, and trailing bytes MUST fail closed.
 3. **Non-Finite Rejection:** Every FP32, FP16, BF16, Q8_0 FP16 scale, and `Int8Group32` FP16 scale MUST be finite (no NaN, +Inf, or -Inf) at decode, encode, and dequantization time.

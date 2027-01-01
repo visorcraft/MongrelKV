@@ -13,14 +13,15 @@ Welcome to the documentation for **MongrelKV™**, the open-standard binary wire
 - [MongrelKV v1 / v2 (`spec/MKKV-v2.md`)](../spec/MKKV-v2.md) — Sparse global-only attention KV-cache binary page format (magic `"MKKV"`).
 - [MHSP v1 / v2 (`spec/MHSP-v2.md`)](../spec/MHSP-v2.md) — Qwen4 hybrid recurrent-state binary page format (`QSA + GDN + PLE`, magic `"MHSP"`).
 - [CHSP v1 / v2 (`spec/CHSP-v2.md`)](../spec/CHSP-v2.md) — Cascade 3 hybrid recurrent-state binary page format (`Mamba-2 + Attention / NoPE`, magic `"CHSP"`).
-- [Security & Isolation (`spec/SECURITY.md`)](../spec/SECURITY.md) — Cryptographic integrity, canonical HMAC-SHA256 manifests, `256 MiB` decompression-bomb ceilings, `O_NOFOLLOW` confinement, and multi-tenant cache isolation.
+- [Security & Isolation (`spec/SECURITY.md`)](../spec/SECURITY.md) — Cryptographic integrity, canonical HMAC-SHA256 manifests, configurable decompression-bomb ceilings (`1 GiB` / `4 GiB` default; `4 GiB` / `16 GiB` hard caps), `O_NOFOLLOW` confinement, and multi-tenant cache isolation.
 
 ## Conformance & Reference SDKs
 
 - [Conformance Suite](../conformance/README.md) — Machine-readable index (`conformance/vectors.json`) of all 59 positive, negative, security, RoPE, and numeric parity test vectors.
 - **Rust crate (`rust/`):** Minimal-dependency `mongrelkv` crate (`rust-version = "1.87"`).
 - **Python package (`python/`):** Lightweight `mongrelkv` package and `mongrelkv-verify` CLI (`Python >= 3.10`).
-- **Single-header C11 / C++17 (`c/mongrelkv.h`):** Zero-dependency header-only codec, verifier, and RoPE rebaser.
+- **Single-header C11 / C++17 (`c/mongrelkv.h`):** Zero-dependency header-only codec, verifier, zero-borrow SWAR/AVX2/AVX-VNNI `int4_g32` fast path, and RoPE rebaser (plus optional CUDA device helpers in `c/mongrelkv_cuda.cuh`).
+- **Lean 4 Formal Proofs ([`proofs/lean4/`](../proofs/lean4/README.md)):** Machine-checked proofs (30/30 theorems, 0 `sorry`, build-enforced standard Lean core axiom gate) certifying `int4_g32` bijection, zero-borrow `w ^ 0x88888888` DP4A/SWAR & AVX2 `Int16` arithmetic, checked `UInt64` wire bounds, and abstract group-32 layout non-overlap.
 
 ## Governance & Policies
 

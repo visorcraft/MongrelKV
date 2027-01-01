@@ -29,7 +29,7 @@ Modern LLM inference engines repeatedly re-prefill identical documents, system p
 - **Hybrid Recurrent-State Pages (`MHSP` v1/v2 & `CHSP` v1/v2):** Serializes full prefill state for hybrid linear-attention and Mamba-2 architectures with **disk-only recurrent quantization** (`Int8Group32` or `Bf16` restored once to FP32 on load so live recurrence executes in full precision):
   - **Qwen4 GDN + QSA + PLE (`MHSP` v2):** `3.22x`–`3.76x` page compression on Qwen4-35B-A3B geometry, canonical `[NV, DV, DK]` GDN layout, per-component TP conv sharding.
   - **Cascade 3 Mamba-2 + Attention (`CHSP` v2):** `3.42x` page compression on Cascade 3 30B-A3B geometry, preserving pure-NoPE (`rope_dim = 0`) attention layers.
-- **Fail-Closed Security & Provenance:** Every format enforces strict framing, overflow checks, decompression-bomb ceilings (`256 MiB`), NaN/Inf rejection, IEEE CRC32, SHA-256, combined `.raw`+page checksums, RFC 2104 HMAC-SHA256 manifests, mandatory manifest provenance for `system_prompt_sha256` and `base_fingerprint` (`vo_basis_sha256` + `is_oscar_rv_folded`), `O_NOFOLLOW` confined file loading, and multi-tenant prefix-cache isolation.
+- **Fail-Closed Security & Provenance:** Every format enforces strict framing, overflow checks, configurable decompression-bomb ceilings (default `1 GiB` wire / `4 GiB` expanded FP32 on 64-bit, up to `4 GiB` / `16 GiB` hard caps), NaN/Inf rejection, IEEE CRC32, SHA-256, combined `.raw`+page checksums, RFC 2104 HMAC-SHA256 manifests, mandatory manifest provenance for `system_prompt_sha256` and `base_fingerprint` (`vo_basis_sha256` + `is_oscar_rv_folded`), `O_NOFOLLOW` confined file loading, and multi-tenant prefix-cache isolation.
 
 ---
 
@@ -123,7 +123,8 @@ In-repository certification covers the Rust (`rust/`), Python (`python/`), and s
 │   └── negative/          # 34 adversarial / malformed / CRC-corrupt test fixtures
 ├── rust/                  # Minimal-dep Rust reference crate (`mongrelkv`)
 ├── python/                # Lightweight Python reference package (`mongrelkv` + `mongrelkv-verify`)
-├── c/                     # Single-header C11 / C++17 reference library (`mongrelkv.h`)
+├── c/                     # Single-header C11 / C++17 reference library (`mongrelkv.h`) + optional CUDA helpers (`mongrelkv_cuda.cuh`)
+├── proofs/lean4/          # Machine-checked Lean 4 wire, layout, and zero-borrow DP4A/SWAR proofs (30/30, 0 sorry)
 ├── adapters/              # Standalone engine adapters (stock `mlx-lm` plugin)
 ├── SECURITY.md            # Vulnerability disclosure policy
 ├── CONTRIBUTING.md        # Contribution & conformance guidelines

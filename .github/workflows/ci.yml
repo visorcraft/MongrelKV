@@ -47,3 +47,15 @@ jobs:
         run: pytest -q python/tests
       - name: Run 59-vector conformance CLI
         run: mongrelkv-verify --conformance conformance/
+
+  lean4:
+    name: Lean 4 (formal proofs & axiom gate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan & build proofs
+        working-directory: proofs/lean4
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          export PATH="$HOME/.elan/bin:$PATH"
+          lake build

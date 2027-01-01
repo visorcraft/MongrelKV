@@ -828,6 +828,280 @@ pub fn quantize_mkkv_tensor(values: &[f32], quant: KvQuantKind) -> Result<(Vec<u
     }
 }
 
+/// Largest IEEE-754 binary16 scale (`0x6FFF = 8188.0`) whose product with the minimum
+/// canonical signed `int4_g32` code (`-8`) stays finite in binary16 (`8 * 8188 = 65504 = FP16_MAX`;
+/// the next representable binary16 `8192.0` yields `-65536.0 -> -Inf`).
+const INT4_FP16_MAX_SAFE_SCALE: f32 = 8188.0;
+
+/// Branchless zero-borrow SWAR (`u32 ^ 0x8888_8888`) dequantization of one 32-element
+/// `int4_g32` group (16 packed bytes = 4 × 32-bit words, 8 nibbles per word).
+///
+/// Formally proved equivalent to canonical signed two's-complement nibble unpacking in
+/// `proofs/lean4/MongrelKV/Int4Bijection.lean` and `ZeroBorrowDP4A.lean`.
+/// Since `scale` is finite binary16 (`|scale| <= 65504.0`) and `q in [-8, 7]`, every product
+/// satisfies `|q * scale| <= 524032.0` and is guaranteed finite in binary32 and BF16.
+#[inline]
+fn dequant_int4_group32_swar_f32(grp: &[u8], scale: f32, dst: &mut [f32]) {
+    let (Some(grp), Some(dst)) = (grp.first_chunk::<16>(), dst.first_chunk_mut::<32>()) else {
+        return;
+    };
+    for k in 0..4 {
+        let base = k * 4;
+        let u = u32::from_le_bytes([grp[base], grp[base + 1], grp[base + 2], grp[base + 3]])
+            ^ 0x8888_8888u32;
+        let o = k * 8;
+        dst[o] = (((u & 0x0F) as i32) - 8) as f32 * scale;
+        dst[o + 1] = ((((u >> 4) & 0x0F) as i32) - 8) as f32 * scale;
+        dst[o + 2] = ((((u >> 8) & 0x0F) as i32) - 8) as f32 * scale;
+        dst[o + 3] = ((((u >> 12) & 0x0F) as i32) - 8) as f32 * scale;
+        dst[o + 4] = ((((u >> 16) & 0x0F) as i32) - 8) as f32 * scale;
+        dst[o + 5] = ((((u >> 20) & 0x0F) as i32) - 8) as f32 * scale;
+        dst[o + 6] = ((((u >> 24) & 0x0F) as i32) - 8) as f32 * scale;
+        dst[o + 7] = (((u >> 28) as i32) - 8) as f32 * scale;
+    }
+}
+
+/// Branchless zero-borrow SWAR (`u32 ^ 0x8888_8888`) unpack of arbitrary-length packed
+/// canonical two's-complement `int4` nibbles into signed `i8` values in `[-8, 7]`.
+///
+/// Supports any `n_elements` (including `0` and odd tail lengths) and accepts either tightly
+/// packed (`(n_elements + 1) / 2` bytes) or group-32-padded input slices.
+pub fn unpack_int4_swar_to_i8(data: &[u8], n_elements: usize) -> Result<Vec<i8>> {
+    let min_bytes = (n_elements / 2) + (n_elements & 1);
+    let data_len = data.len();
+    if data_len < min_bytes {
+        return Err(Error::Validation(format!(
+            "int4 packed buffer too short ({data_len} bytes, need at least {min_bytes} for {n_elements} elements)"
+        )));
+    }
+    let mut out = vec![0i8; n_elements];
+    let n_words = n_elements / 8;
+    for i in 0..n_words {
+        let base = i * 4;
+        let u = u32::from_le_bytes([data[base], data[base + 1], data[base + 2], data[base + 3]])
+            ^ 0x8888_8888u32;
+        let o = i * 8;
+        out[o] = ((u & 0x0F) as i8) - 8;
+        out[o + 1] = (((u >> 4) & 0x0F) as i8) - 8;
+        out[o + 2] = (((u >> 8) & 0x0F) as i8) - 8;
+        out[o + 3] = (((u >> 12) & 0x0F) as i8) - 8;
+        out[o + 4] = (((u >> 16) & 0x0F) as i8) - 8;
+        out[o + 5] = (((u >> 20) & 0x0F) as i8) - 8;
+        out[o + 6] = (((u >> 24) & 0x0F) as i8) - 8;
+        out[o + 7] = ((u >> 28) as i8) - 8;
+    }
+    let full_bytes = n_elements / 2;
+    for i in (n_words * 4)..full_bytes {
+        let u = data[i] ^ 0x88u8;
+        out[i * 2] = ((u & 0x0F) as i8) - 8;
+        out[i * 2 + 1] = ((u >> 4) as i8) - 8;
+    }
+    if (n_elements & 1) != 0 {
+        let u = data[full_bytes] ^ 0x88u8;
+        out[n_elements - 1] = ((u & 0x0F) as i8) - 8;
+    }
+    Ok(out)
+}
+
+/// Branchless zero-borrow SWAR (`u32 ^ 0x8888_8888`) dequantization of an arbitrary-length
+/// group-32 `int4` tensor (`num_groups = (n_elements + 31) / 32`, supporting non-multiples of 32
+/// and odd tail lengths matching `proofs/lean4/MongrelKV/Group32Layout.lean`).
+pub fn dequantize_int4_g32_swar_to_f32(
+    data: &[u8],
+    scales_f16: &[u8],
+    n_elements: usize,
+) -> Result<Vec<f32>> {
+    // full_groups <= usize::MAX / 32, so num_groups * 16 cannot overflow usize.
+    let full_groups = n_elements / 32;
+    let rem = n_elements % 32;
+    let num_groups = full_groups + usize::from(rem != 0);
+    let exp_data = num_groups * 16;
+    let exp_scales = num_groups * 2;
+    let data_len = data.len();
+    let scales_len = scales_f16.len();
+    if data_len != exp_data || scales_len != exp_scales {
+        return Err(Error::Validation(format!(
+            "int4_g32 buffer length mismatch (data={data_len}, scales={scales_len}, expected {exp_data}/{exp_scales})"
+        )));
+    }
+    let mut out = vec![0.0f32; n_elements];
+    for ((grp, sb), dst) in data[..full_groups * 16]
+        .chunks_exact(16)
+        .zip(scales_f16[..full_groups * 2].chunks_exact(2))
+        .zip(out[..full_groups * 32].chunks_exact_mut(32))
+    {
+        let s_bits = u16::from_le_bytes([sb[0], sb[1]]);
+        if f16_is_non_finite(s_bits) {
+            return Err(Error::Validation(format!(
+                "MKKV int4_g32 scale contains non-finite FP16 value (0x{s_bits:04x})"
+            )));
+        }
+        let scale = f16_to_f32(s_bits);
+        dequant_int4_group32_swar_f32(grp, scale, dst);
+    }
+    if rem != 0 {
+        let sb = &scales_f16[full_groups * 2..full_groups * 2 + 2];
+        let s_bits = u16::from_le_bytes([sb[0], sb[1]]);
+        if f16_is_non_finite(s_bits) {
+            return Err(Error::Validation(format!(
+                "MKKV int4_g32 scale contains non-finite FP16 value (0x{s_bits:04x})"
+            )));
+        }
+        let scale = f16_to_f32(s_bits);
+        let mut tail = [0.0f32; 32];
+        dequant_int4_group32_swar_f32(
+            &data[full_groups * 16..full_groups * 16 + 16],
+            scale,
+            &mut tail,
+        );
+        out[full_groups * 32..].copy_from_slice(&tail[..rem]);
+    }
+    Ok(out)
+}
+
+/// Validated even/odd-deinterleaved `i8` query vector and paired `8 * sum(q_g)` correction
+/// offsets for zero-borrow `int4_g32` dot products.
+///
+/// Private fields enforce by construction that `q_gsum8[g] == 8 * sum_{j=0..31} q_i8[g*32 + j]`,
+/// matching the precondition of `MongrelKV.DP4A.bitvec32_group32_dp4a_exact`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedInt4G32Query {
+    q_evod: Vec<i8>,
+    q_gsum8: Vec<i32>,
+}
+
+impl PreparedInt4G32Query {
+    /// Prepare a group-32-aligned `i8` query vector into even/odd layout + `8 * sum(q_g)`.
+    pub fn from_i8(q_i8: &[i8]) -> Result<Self> {
+        let q_len = q_i8.len();
+        if !q_len.is_multiple_of(32) {
+            return Err(Error::Validation(format!(
+                "int4_g32 query length ({q_len}) must be divisible by 32"
+            )));
+        }
+        let n_groups = q_len / 32;
+        let mut q_evod = vec![0i8; q_len];
+        let mut q_gsum8 = Vec::with_capacity(n_groups);
+        for (src, dst) in q_i8.chunks_exact(32).zip(q_evod.chunks_exact_mut(32)) {
+            let mut gsum = 0i32;
+            for i in 0..16 {
+                let qe = src[i * 2];
+                let qo = src[i * 2 + 1];
+                dst[i] = qe;
+                dst[16 + i] = qo;
+                gsum += (qe as i32) + (qo as i32);
+            }
+            q_gsum8.push(gsum * 8);
+        }
+        Ok(Self { q_evod, q_gsum8 })
+    }
+
+    pub fn n_groups(&self) -> usize {
+        self.q_gsum8.len()
+    }
+
+    pub fn q_evod(&self) -> &[i8] {
+        &self.q_evod
+    }
+
+    pub fn q_gsum8(&self) -> &[i32] {
+        &self.q_gsum8
+    }
+}
+
+/// Prepare a group-32-aligned `i8` query vector for zero-borrow `int4_g32` dot products.
+pub fn prepare_int4_g32_query_i8(q_i8: &[i8]) -> Result<PreparedInt4G32Query> {
+    PreparedInt4G32Query::from_i8(q_i8)
+}
+
+#[inline]
+fn dot_int4_group32_swar(grp: &[u8], q_evod: &[i8], q_gsum8: i32) -> i32 {
+    let (Some(grp), Some(q_evod)) = (grp.first_chunk::<16>(), q_evod.first_chunk::<32>()) else {
+        return 0;
+    };
+    let mut acc = 0i32;
+    for j in 0..4 {
+        let base = j * 4;
+        let u = u32::from_le_bytes([grp[base], grp[base + 1], grp[base + 2], grp[base + 3]])
+            ^ 0x8888_8888u32;
+        let ev = j * 4;
+        let od = 16 + j * 4;
+        acc += ((u & 0x0F) as i32) * (q_evod[ev] as i32);
+        acc += (((u >> 4) & 0x0F) as i32) * (q_evod[od] as i32);
+        acc += (((u >> 8) & 0x0F) as i32) * (q_evod[ev + 1] as i32);
+        acc += (((u >> 12) & 0x0F) as i32) * (q_evod[od + 1] as i32);
+        acc += (((u >> 16) & 0x0F) as i32) * (q_evod[ev + 2] as i32);
+        acc += (((u >> 20) & 0x0F) as i32) * (q_evod[od + 2] as i32);
+        acc += (((u >> 24) & 0x0F) as i32) * (q_evod[ev + 3] as i32);
+        acc += ((u >> 28) as i32) * (q_evod[od + 3] as i32);
+    }
+    acc.wrapping_sub(q_gsum8)
+}
+
+/// Zero-borrow SWAR (`u32 ^ 0x8888_8888`) exact signed integer dot products for each 32-element
+/// `int4_g32` group (`sum_{j=0..31} k_q4[g, j] * q_i8[g, j]`).
+pub fn dot_int4_g32_i8_groups(k_data: &[u8], query: &PreparedInt4G32Query) -> Result<Vec<i32>> {
+    let n_groups = query.n_groups();
+    let exp_k = n_groups * 16;
+    let k_len = k_data.len();
+    if k_len != exp_k {
+        return Err(Error::Validation(format!(
+            "int4_g32 dot buffer mismatch (k_data={k_len}, expected {exp_k} for {n_groups} groups)"
+        )));
+    }
+    let mut out = Vec::with_capacity(n_groups);
+    for ((grp, qg), &gsum8) in k_data
+        .chunks_exact(16)
+        .zip(query.q_evod.chunks_exact(32))
+        .zip(query.q_gsum8.iter())
+    {
+        out.push(dot_int4_group32_swar(grp, qg, gsum8));
+    }
+    Ok(out)
+}
+
+/// Zero-borrow SWAR (`u32 ^ 0x8888_8888`) scaled FP32 attention dot product across `int4_g32`
+/// groups, failing closed on non-finite scales or output.
+pub fn dot_int4_g32_f32(
+    k_data: &[u8],
+    k_scales_f16: &[u8],
+    query: &PreparedInt4G32Query,
+    q_scales: &[f32],
+) -> Result<f32> {
+    let n_groups = query.n_groups();
+    let exp_k = n_groups * 16;
+    let exp_ks = n_groups * 2;
+    if k_data.len() != exp_k || k_scales_f16.len() != exp_ks || q_scales.len() != n_groups {
+        return Err(Error::Validation(format!(
+            "int4_g32 dot_f32 buffer mismatch for {n_groups} groups"
+        )));
+    }
+    let mut score = 0.0f32;
+    for ((((grp, sb), qg), &gsum8), &qs) in k_data
+        .chunks_exact(16)
+        .zip(k_scales_f16.chunks_exact(2))
+        .zip(query.q_evod.chunks_exact(32))
+        .zip(query.q_gsum8.iter())
+        .zip(q_scales.iter())
+    {
+        let s_bits = u16::from_le_bytes([sb[0], sb[1]]);
+        if f16_is_non_finite(s_bits) || !qs.is_finite() {
+            return Err(Error::Validation(
+                "int4_g32 dot_f32 contains non-finite scale".into(),
+            ));
+        }
+        let ks = f16_to_f32(s_bits);
+        let dot = dot_int4_group32_swar(grp, qg, gsum8);
+        score += (dot as f32) * (ks * qs);
+    }
+    if !score.is_finite() {
+        return Err(Error::Validation(
+            "int4_g32 dot_f32 accumulated non-finite score".into(),
+        ));
+    }
+    Ok(score)
+}
+
 /// Dequantize one packed `MKKV` tensor into finite FP32 values.
 pub fn dequantize_mkkv_tensor_to_f32(
     data: &[u8],
@@ -931,8 +1205,12 @@ pub fn dequantize_mkkv_tensor_to_f32(
                     n_elements / 2
                 )));
             }
-            let mut out = Vec::with_capacity(n_elements);
-            for (grp, sb) in data.chunks_exact(16).zip(scales_f16.chunks_exact(2)) {
+            let mut out = vec![0.0f32; n_elements];
+            for ((grp, sb), dst) in data
+                .chunks_exact(16)
+                .zip(scales_f16.chunks_exact(2))
+                .zip(out.chunks_exact_mut(32))
+            {
                 let s_bits = u16::from_le_bytes([sb[0], sb[1]]);
                 if f16_is_non_finite(s_bits) {
                     return Err(Error::Validation(format!(
@@ -940,19 +1218,7 @@ pub fn dequantize_mkkv_tensor_to_f32(
                     )));
                 }
                 let scale = f16_to_f32(s_bits);
-                for &packed in grp {
-                    let lo = ((packed as i8) << 4) >> 4;
-                    let hi = (packed as i8) >> 4;
-                    let v0 = (lo as f32) * scale;
-                    let v1 = (hi as f32) * scale;
-                    if !v0.is_finite() || !v1.is_finite() {
-                        return Err(Error::Validation(
-                            "MKKV int4_g32 dequantized non-finite value".into(),
-                        ));
-                    }
-                    out.push(v0);
-                    out.push(v1);
-                }
+                dequant_int4_group32_swar_f32(grp, scale, dst);
             }
             Ok(out)
         }
@@ -1731,8 +1997,13 @@ pub fn dequantize_mkkv_tensor_to_bf16(
                     n_elements / 2
                 )));
             }
-            let mut out = Vec::with_capacity(n_elements);
-            for (grp, sb) in data.chunks_exact(16).zip(scales_f16.chunks_exact(2)) {
+            let mut out = vec![0u16; n_elements];
+            let mut tmp = [0.0f32; 32];
+            for ((grp, sb), dst) in data
+                .chunks_exact(16)
+                .zip(scales_f16.chunks_exact(2))
+                .zip(out.chunks_exact_mut(32))
+            {
                 let s_bits = u16::from_le_bytes([sb[0], sb[1]]);
                 if f16_is_non_finite(s_bits) {
                     return Err(Error::Validation(format!(
@@ -1740,25 +2011,9 @@ pub fn dequantize_mkkv_tensor_to_bf16(
                     )));
                 }
                 let scale = f16_to_f32(s_bits);
-                for &packed in grp {
-                    let lo = ((packed as i8) << 4) >> 4;
-                    let hi = (packed as i8) >> 4;
-                    let v0 = (lo as f32) * scale;
-                    let v1 = (hi as f32) * scale;
-                    if !v0.is_finite() || !v1.is_finite() {
-                        return Err(Error::Validation(
-                            "MKKV int4_g32 dequantized non-finite value".into(),
-                        ));
-                    }
-                    let b0 = f32_to_bf16(v0);
-                    let b1 = f32_to_bf16(v1);
-                    if bf16_is_non_finite(b0) || bf16_is_non_finite(b1) {
-                        return Err(Error::Validation(
-                            "MKKV int4_g32 BF16 conversion overflowed to non-finite".into(),
-                        ));
-                    }
-                    out.push(b0);
-                    out.push(b1);
+                dequant_int4_group32_swar_f32(grp, scale, &mut tmp);
+                for (o, &v) in dst.iter_mut().zip(tmp.iter()) {
+                    *o = f32_to_bf16(v);
                 }
             }
             Ok(out)
@@ -1882,8 +2137,13 @@ pub fn dequantize_mkkv_tensor_to_f16(
                     n_elements / 2
                 )));
             }
-            let mut out = Vec::with_capacity(n_elements);
-            for (grp, sb) in data.chunks_exact(16).zip(scales_f16.chunks_exact(2)) {
+            let mut out = vec![0u16; n_elements];
+            let mut tmp = [0.0f32; 32];
+            for ((grp, sb), dst) in data
+                .chunks_exact(16)
+                .zip(scales_f16.chunks_exact(2))
+                .zip(out.chunks_exact_mut(32))
+            {
                 let s_bits = u16::from_le_bytes([sb[0], sb[1]]);
                 if f16_is_non_finite(s_bits) {
                     return Err(Error::Validation(format!(
@@ -1891,25 +2151,21 @@ pub fn dequantize_mkkv_tensor_to_f16(
                     )));
                 }
                 let scale = f16_to_f32(s_bits);
-                for &packed in grp {
-                    let lo = ((packed as i8) << 4) >> 4;
-                    let hi = (packed as i8) >> 4;
-                    let v0 = (lo as f32) * scale;
-                    let v1 = (hi as f32) * scale;
-                    if !v0.is_finite() || !v1.is_finite() {
-                        return Err(Error::Validation(
-                            "MKKV int4_g32 dequantized non-finite value".into(),
-                        ));
+                dequant_int4_group32_swar_f32(grp, scale, &mut tmp);
+                if scale.abs() <= INT4_FP16_MAX_SAFE_SCALE {
+                    for (o, &v) in dst.iter_mut().zip(tmp.iter()) {
+                        *o = f32_to_f16(v);
                     }
-                    let h0 = f32_to_f16(v0);
-                    let h1 = f32_to_f16(v1);
-                    if f16_is_non_finite(h0) || f16_is_non_finite(h1) {
-                        return Err(Error::Validation(
-                            "MKKV int4_g32 FP16 conversion overflowed to non-finite".into(),
-                        ));
+                } else {
+                    for (o, &v) in dst.iter_mut().zip(tmp.iter()) {
+                        let h = f32_to_f16(v);
+                        if f16_is_non_finite(h) {
+                            return Err(Error::Validation(
+                                "MKKV int4_g32 FP16 conversion overflowed to non-finite".into(),
+                            ));
+                        }
+                        *o = h;
                     }
-                    out.push(h0);
-                    out.push(h1);
                 }
             }
             Ok(out)

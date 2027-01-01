@@ -3099,6 +3099,307 @@ static void test_mkkv_byte_caps_and_env_overrides(void) {
 #endif
 }
 
+static void test_zero_borrow_int4_swar_and_simd_parity(void) {
+    const char *backend = mk_int4_active_backend();
+    MK_ASSERT(backend != NULL);
+    MK_ASSERT(strcmp(backend, "avx-vnni") == 0 ||
+              strcmp(backend, "avx2+f16c") == 0 ||
+              strcmp(backend, "avx2") == 0 ||
+              strcmp(backend, "swar") == 0);
+
+    /* 1. Exhaustive 256-byte nibble pair parity (all 16x16 pairs in [-8, 7]^2). */
+    {
+        uint8_t packed[256];
+        int8_t unpacked[512];
+        size_t i;
+        for (i = 0u; i < 256u; ++i) {
+            packed[i] = (uint8_t)i;
+        }
+        MK_ASSERT_STATUS(mk_int4_unpack_swar_i8(packed, 256u, 512u, unpacked, 512u), MK_OK);
+        for (i = 0u; i < 256u; ++i) {
+            uint8_t b = packed[i];
+            int exp_lo = (int)(b & 0x0Fu) - (((b & 0x08u) != 0u) ? 16 : 0);
+            int exp_hi = (int)(b >> 4u)   - (((b & 0x80u) != 0u) ? 16 : 0);
+            MK_ASSERT((int)unpacked[i * 2u] == exp_lo);
+            MK_ASSERT((int)unpacked[i * 2u + 1u] == exp_hi);
+        }
+        /* Reject short input, short output, or NULL output on n > 0; accept n == 0. */
+        MK_ASSERT_STATUS(mk_int4_unpack_swar_i8(packed, 255u, 512u, unpacked, 512u), MK_ERR_BAD_HEADER);
+        MK_ASSERT_STATUS(mk_int4_unpack_swar_i8(packed, 256u, 512u, unpacked, 511u), MK_ERR_BUFFER_TOO_SMALL);
+        MK_ASSERT_STATUS(mk_int4_unpack_swar_i8(packed, 256u, 512u, NULL, 512u), MK_ERR_INVALID_ARG);
+        MK_ASSERT_STATUS(mk_int4_unpack_swar_i8(NULL, 0u, 0u, NULL, 0u), MK_OK);
+    }
+
+    /* 2. All edge & odd tail lengths (n = 0, 1, 2, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 97). */
+    {
+        static const size_t lens[] = {
+            0u, 1u, 2u, 7u, 8u, 9u, 15u, 16u, 31u, 32u, 33u, 63u, 64u, 65u, 97u
+        };
+        static const uint16_t test_scales[] = {
+            0x3C00u, /* +1.0 */
+            0xBC00u, /* -1.0 */
+            0x0000u, /* +0.0 */
+            0x8000u, /* -0.0 */
+            0x0001u, /* +2^-24 subnormal */
+            0x8001u, /* -2^-24 subnormal */
+            0x3555u, /* ~0.33325 */
+            0x7BFFu  /* max finite FP16 = 65504.0 */
+        };
+        size_t li, si;
+        for (li = 0u; li < sizeof(lens) / sizeof(lens[0]); ++li) {
+            size_t n = lens[li];
+            size_t n_groups = (n / 32u) + (((n % 32u) != 0u) ? 1u : 0u);
+            uint8_t packed[128];
+            uint8_t scales[16];
+            int8_t unpacked[128];
+            float out[128];
+            float ref[128];
+            size_t i;
+
+            for (i = 0u; i < n_groups * 16u; ++i) {
+                packed[i] = (uint8_t)((i * 53u + li * 17u + 0xA5u) & 0xFFu);
+            }
+            MK_ASSERT_STATUS(
+                mk_int4_unpack_swar_i8(packed, n_groups * 16u, n, unpacked, sizeof(unpacked)),
+                MK_OK);
+            for (i = 0u; i < n; ++i) {
+                uint8_t b = packed[i / 2u];
+                int exp_q = ((i & 1u) == 0u)
+                    ? ((int)(b & 0x0Fu) - (((b & 0x08u) != 0u) ? 16 : 0))
+                    : ((int)(b >> 4u)   - (((b & 0x80u) != 0u) ? 16 : 0));
+                MK_ASSERT((int)unpacked[i] == exp_q);
+            }
+
+            for (si = 0u; si < sizeof(test_scales) / sizeof(test_scales[0]); ++si) {
+                size_t g;
+                for (g = 0u; g < n_groups; ++g) {
+                    uint16_t sb = test_scales[(si + g) % (sizeof(test_scales) / sizeof(test_scales[0]))];
+                    mk_write_u16_le(scales + g * 2u, sb);
+                }
+                MK_ASSERT_STATUS(
+                    mk_int4_g32_dequantize_swar_f32(
+                        packed, n_groups * 16u, scales, n_groups * 2u, n, out, 128u),
+                    MK_OK);
+                for (i = 0u; i < n; ++i) {
+                    uint16_t sb = mk_read_u16_le(scales + (i / 32u) * 2u);
+                    float s = mk_f16_to_f32(sb);
+                    ref[i] = (float)unpacked[i] * s;
+                }
+                if (n > 0u) {
+                    /* Exact IEEE-754 bit-for-bit equality (including -0.0 vs +0.0). */
+                    MK_ASSERT(memcmp(out, ref, n * sizeof(float)) == 0);
+                }
+            }
+        }
+        /* Reject non-finite scale on partial tail group. */
+        {
+            uint8_t packed[16];
+            uint8_t bad_scale[2] = {0x00u, 0x7Cu}; /* +Inf */
+            float out[7];
+            memset(packed, 0, sizeof(packed));
+            MK_ASSERT_STATUS(
+                mk_int4_g32_dequantize_swar_f32(packed, 16u, bad_scale, 2u, 7u, out, 7u),
+                MK_ERR_NON_FINITE);
+            MK_ASSERT_STATUS(
+                mk_int4_g32_dequantize_swar_f32(packed, 16u, bad_scale, 2u, 7u, out, 6u),
+                MK_ERR_BUFFER_TOO_SMALL);
+        }
+    }
+
+    /* 3. Exhaustive 65,536 FP16 scale sweep x all 16 signed int4 nibbles [-8, 7]:
+     *    Proves bit-exact parity across FP32, BF16, and FP16 (including overflow rejection). */
+    {
+        uint8_t grp[16];
+        uint32_t s_u32;
+        size_t i;
+        /* Group contains all 16 nibbles twice: -8, -7, ..., +7, -8, -7, ..., +7. */
+        for (i = 0u; i < 16u; ++i) {
+            int q0 = (int)((i * 2u) % 16u) - 8;
+            int q1 = (int)((i * 2u + 1u) % 16u) - 8;
+            grp[i] = (uint8_t)((mk_i8_to_u8(q0) & 0x0Fu) | ((mk_i8_to_u8(q1) & 0x0Fu) << 4u));
+        }
+        for (s_u32 = 0u; s_u32 <= 0xFFFFu; ++s_u32) {
+            uint16_t s_bits = (uint16_t)s_u32;
+            uint8_t sb[2];
+            float out_f32[32], ref_f32[32];
+            uint16_t out_bf16[32], ref_bf16[32];
+            uint16_t out_f16[32], ref_f16[32];
+            mk_status_t st_f32, st_bf16, st_f16;
+
+            mk_write_u16_le(sb, s_bits);
+            st_f32 = mk_mkkv_dequantize_tensor(
+                grp, 16u, sb, 2u, MK_MKKV_QUANT_INT4_G32, 32u, out_f32);
+            st_bf16 = mk_mkkv_dequantize_tensor_to_bf16(
+                grp, 16u, sb, 2u, MK_MKKV_QUANT_INT4_G32, 32u, out_bf16);
+            st_f16 = mk_mkkv_dequantize_tensor_to_f16(
+                grp, 16u, sb, 2u, MK_MKKV_QUANT_INT4_G32, 32u, out_f16);
+
+            if ((s_bits & 0x7C00u) == 0x7C00u) {
+                MK_ASSERT_STATUS(st_f32, MK_ERR_NON_FINITE);
+                MK_ASSERT_STATUS(st_bf16, MK_ERR_NON_FINITE);
+                MK_ASSERT_STATUS(st_f16, MK_ERR_NON_FINITE);
+            } else {
+                float scale = mk_f16_to_f32(s_bits);
+                mk_status_t exp_f16_st = MK_OK;
+                MK_ASSERT_STATUS(st_f32, MK_OK);
+                MK_ASSERT_STATUS(st_bf16, MK_OK);
+                for (i = 0u; i < 32u; ++i) {
+                    int q = (int)(i % 16u) - 8;
+                    float v = (float)q * scale;
+                    ref_f32[i] = v;
+                    MK_ASSERT_STATUS(mk_f32_to_bf16_finite(v, &ref_bf16[i]), MK_OK);
+                    if (exp_f16_st == MK_OK) {
+                        exp_f16_st = mk_f32_to_f16_finite(v, &ref_f16[i]);
+                    }
+                }
+                MK_ASSERT(memcmp(out_f32, ref_f32, sizeof(ref_f32)) == 0);
+                MK_ASSERT(memcmp(out_bf16, ref_bf16, sizeof(ref_bf16)) == 0);
+                MK_ASSERT_STATUS(st_f16, exp_f16_st);
+                if (exp_f16_st == MK_OK) {
+                    MK_ASSERT(memcmp(out_f16, ref_f16, sizeof(ref_f16)) == 0);
+                }
+            }
+        }
+    }
+
+    /* 4. Zero-borrow group-32 integer & FP32 dot product exact parity (incl. extremes & Bolt/Qwen4 shapes). */
+    {
+        const size_t n_groups = 64u; /* 2048 elements: covers Qwen4/Bolt/Gemma4 head dims */
+        uint8_t k_data[64u * 16u];
+        uint8_t k_scales[64u * 2u];
+        int8_t q_i8[64u * 32u];
+        int8_t q_evod[64u * 32u];
+        int32_t q_gsum8[64];
+        float q_scales[64];
+        int32_t dots[64];
+        uint32_t rng = 0x51A7BEEFu;
+        size_t g, i;
+        float score = 0.0f;
+        float ref_score = 0.0f;
+
+        /* Group 0: all k=-8, all q=-128 (max positive signed product +32768; offset product 0) */
+        memset(k_data, 0x88, 16u);
+        memset(q_i8, -128, 32u);
+        /* Group 1: all k=+7, all q=-128 (max negative offset product 15*(-128)*32 = -61440!) */
+        memset(k_data + 16u, 0x77, 16u);
+        memset(q_i8 + 32u, -128, 32u);
+        /* Group 2: all k=+7, all q=+127 (max positive offset product 15*127*32 = +60960!) */
+        memset(k_data + 32u, 0x77, 16u);
+        memset(q_i8 + 64u, 127, 32u);
+        /* Remaining groups: pseudo-random full range [-8, 7] x [-128, 127]. */
+        for (i = 48u; i < sizeof(k_data); ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            k_data[i] = (uint8_t)(rng >> 24u);
+        }
+        for (i = 96u; i < sizeof(q_i8); ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            q_i8[i] = mk_u8_to_i8((uint8_t)(rng >> 24u));
+        }
+        for (g = 0u; g < n_groups; ++g) {
+            uint16_t ks_bits = 0u;
+            MK_ASSERT_STATUS(mk_f32_to_f16_finite(0.05f + 0.01f * (float)(g % 13u), &ks_bits), MK_OK);
+            mk_write_u16_le(k_scales + g * 2u, ks_bits);
+            q_scales[g] = 0.02f * (float)((int)(g % 9u) - 4);
+        }
+
+        MK_ASSERT_STATUS(
+            mk_int4_g32_prepare_q_i8(
+                q_i8, sizeof(q_i8), q_evod, sizeof(q_evod), q_gsum8, n_groups),
+            MK_OK);
+        /* Verify in-place q_i8 == out_q_evod safety. */
+        {
+            int8_t inplace[32];
+            int32_t gsum_in[1];
+            memcpy(inplace, q_i8, 32u);
+            MK_ASSERT_STATUS(mk_int4_g32_prepare_q_i8(inplace, 32u, inplace, 32u, gsum_in, 1u), MK_OK);
+            MK_ASSERT(memcmp(inplace, q_evod, 32u) == 0 && gsum_in[0] == q_gsum8[0]);
+        }
+        MK_ASSERT_STATUS(
+            mk_int4_g32_dot_i8_groups(
+                k_data, sizeof(k_data), q_evod, sizeof(q_evod),
+                q_gsum8, n_groups, n_groups, dots, n_groups),
+            MK_OK);
+        MK_ASSERT_STATUS(
+            mk_int4_g32_dot_f32(
+                k_data, sizeof(k_data), k_scales, sizeof(k_scales),
+                q_evod, sizeof(q_evod), q_gsum8, n_groups,
+                q_scales, n_groups, n_groups, &score),
+            MK_OK);
+
+        for (g = 0u; g < n_groups; ++g) {
+            int32_t ref_dot = 0;
+            float ks = mk_f16_to_f32(mk_read_u16_le(k_scales + g * 2u));
+            for (i = 0u; i < 16u; ++i) {
+                uint8_t b = k_data[g * 16u + i];
+                int lo = (int)(b & 0x0Fu) - (((b & 0x08u) != 0u) ? 16 : 0);
+                int hi = (int)(b >> 4u)   - (((b & 0x80u) != 0u) ? 16 : 0);
+                ref_dot += lo * (int32_t)q_i8[g * 32u + i * 2u];
+                ref_dot += hi * (int32_t)q_i8[g * 32u + i * 2u + 1u];
+            }
+            MK_ASSERT(dots[g] == ref_dot);
+            ref_score += (float)ref_dot * (ks * q_scales[g]);
+        }
+        MK_ASSERT(memcmp(&score, &ref_score, sizeof(float)) == 0);
+
+        /* Error-path contract: zero groups, mismatched lengths, invalid q_gsum8, non-finite scales. */
+        score = 42.0f;
+        MK_ASSERT_STATUS(
+            mk_int4_g32_dot_f32(NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0u, &score),
+            MK_OK);
+        MK_ASSERT(score == 0.0f);
+
+        MK_ASSERT_STATUS(
+            mk_int4_g32_dot_i8_groups(
+                k_data, sizeof(k_data), q_evod, sizeof(q_evod) - 1u,
+                q_gsum8, n_groups, n_groups, dots, n_groups),
+            MK_ERR_BAD_HEADER);
+        MK_ASSERT_STATUS(
+            mk_int4_g32_dot_i8_groups(
+                k_data, sizeof(k_data), q_evod, sizeof(q_evod),
+                q_gsum8, n_groups, n_groups, dots, n_groups - 1u),
+            MK_ERR_BUFFER_TOO_SMALL);
+        {
+            int32_t saved = q_gsum8[0];
+            q_gsum8[0] = 3; /* not multiple of 8 -> rejected fail-closed */
+            MK_ASSERT_STATUS(
+                mk_int4_g32_dot_i8_groups(
+                    k_data, sizeof(k_data), q_evod, sizeof(q_evod),
+                    q_gsum8, n_groups, n_groups, dots, n_groups),
+                MK_ERR_INVALID_ARG);
+            q_gsum8[0] = 40000; /* out of [-32768, 32512] -> rejected fail-closed */
+            MK_ASSERT_STATUS(
+                mk_int4_g32_dot_f32(
+                    k_data, sizeof(k_data), k_scales, sizeof(k_scales),
+                    q_evod, sizeof(q_evod), q_gsum8, n_groups,
+                    q_scales, n_groups, n_groups, &score),
+                MK_ERR_INVALID_ARG);
+            q_gsum8[0] = saved;
+        }
+
+        score = 42.0f;
+        k_scales[0] = 0x00u;
+        k_scales[1] = 0x7Cu; /* +Inf */
+        MK_ASSERT_STATUS(
+            mk_int4_g32_dot_f32(
+                k_data, sizeof(k_data), k_scales, sizeof(k_scales),
+                q_evod, sizeof(q_evod), q_gsum8, n_groups,
+                q_scales, n_groups, n_groups, &score),
+            MK_ERR_NON_FINITE);
+        MK_ASSERT(score == 0.0f);
+
+        mk_write_u16_le(k_scales, 0x3C00u);
+        q_scales[0] = (float)NAN;
+        score = 42.0f;
+        MK_ASSERT_STATUS(
+            mk_int4_g32_dot_f32(
+                k_data, sizeof(k_data), k_scales, sizeof(k_scales),
+                q_evod, sizeof(q_evod), q_gsum8, n_groups,
+                q_scales, n_groups, n_groups, &score),
+            MK_ERR_NON_FINITE);
+        MK_ASSERT(score == 0.0f);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *env_dir = getenv("MONGRELKV_CONFORMANCE_DIR");
     int i;
@@ -3127,6 +3428,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_mkkv_generic_mla_scope9);
     RUN_TEST(test_parallel_direct_buffer_encode_determinism_and_rounding);
     RUN_TEST(test_mkkv_byte_caps_and_env_overrides);
+    RUN_TEST(test_zero_borrow_int4_swar_and_simd_parity);
 
     printf("C11 tests: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;

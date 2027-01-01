@@ -33,8 +33,9 @@
  *
  * Security & correctness invariants:
  *   - Fail closed on bad magic, version, flags, reserved bytes, truncation,
- *     trailing bytes, size/element overflow, >256 MiB wire or expanded FP32
- *     decompression-bomb ceiling, >4 MiB manifest JSON ceiling, unknown or
+ *     trailing bytes, size/element overflow, wire/expanded FP32 decompression-bomb
+ *     ceilings (default 1 GiB wire / 4 GiB decoded on 64-bit, configurable up to
+ *     4 GiB / 16 GiB hard caps), >4 MiB manifest JSON ceiling, unknown or
  *     duplicate JSON keys, and non-finite FP32/FP16/BF16 values.
  *   - Constant-time digest & HMAC-SHA256 verification with key-pad zeroization.
  *   - Descriptor-pinned openat(..., O_NOFOLLOW | O_DIRECTORY) + leaf O_NONBLOCK
@@ -682,6 +683,41 @@ MK_API mk_status_t mk_mkkv_dequantize_layer_to_bf16(
 MK_API mk_status_t mk_mkkv_dequantize_layer_to_f16(
     const mk_mkkv_page_t *page, size_t layer_idx,
     uint16_t *out_k_f16, uint16_t *out_v_f16, size_t out_elems);
+
+/* Zero-borrow SWAR (w ^ 0x88888888) / AVX2 / AVX-VNNI int4_g32 fast-path helpers.
+ * Note: Slice-filling helpers validate every caller buffer length explicitly and
+ * do not zero caller-provided output arrays on error (matching mk_mkkv_dequantize_tensor);
+ * scalar output *out_score in mk_int4_g32_dot_f32 is reset to 0.0f before validation. */
+MK_API const char *mk_int4_active_backend(void);
+/* Accepts data_len >= (n_elements / 2) + (n_elements & 1) (tightly packed or group-32 padded). */
+MK_API mk_status_t mk_int4_unpack_swar_i8(
+    const uint8_t *data, size_t data_len,
+    size_t n_elements, int8_t *out_i8, size_t out_i8_len);
+MK_API mk_status_t mk_int4_g32_dequantize_swar_f32(
+    const uint8_t *data, size_t data_len,
+    const uint8_t *scales_f16, size_t scales_len,
+    size_t n_elements, float *out_f32, size_t out_f32_len);
+/* Prepares q_i8[n_groups * 32] into even/odd-deinterleaved out_q_evod and out_q_gsum8
+ * (safe for in-place q_i8 == out_q_evod). */
+MK_API mk_status_t mk_int4_g32_prepare_q_i8(
+    const int8_t *q_i8, size_t q_len,
+    int8_t *out_q_evod, size_t out_q_evod_len,
+    int32_t *out_q_gsum8, size_t out_q_gsum8_len);
+/* Requires q_evod_i8 and q_gsum8 produced by mk_int4_g32_prepare_q_i8 so that
+ * q_gsum8[g] == 8 * sum_{j=0..31} q_i8[g*32 + j]. */
+MK_API mk_status_t mk_int4_g32_dot_i8_groups(
+    const uint8_t *k_data, size_t k_data_len,
+    const int8_t *q_evod_i8, size_t q_evod_len,
+    const int32_t *q_gsum8, size_t q_gsum8_len,
+    size_t n_groups, int32_t *out_dots, size_t out_dots_len);
+/* Requires q_evod_i8 and q_gsum8 produced by mk_int4_g32_prepare_q_i8. */
+MK_API mk_status_t mk_int4_g32_dot_f32(
+    const uint8_t *k_data, size_t k_data_len,
+    const uint8_t *k_scales_f16, size_t k_scales_len,
+    const int8_t *q_evod_i8, size_t q_evod_len,
+    const int32_t *q_gsum8, size_t q_gsum8_len,
+    const float *q_scales, size_t q_scales_len,
+    size_t n_groups, float *out_score);
 MK_API mk_status_t mk_mkkv_quantize_tensor(
     const float *values, size_t n_elements, mk_mkkv_quant_t quant,
     uint8_t **out_data, size_t *out_data_len,
@@ -849,6 +885,26 @@ MK_API void mk_confined_bundle_free(mk_confined_bundle_t *bundle);
 #define MK_HAS_X86_SHANI_DISPATCH 0
 #endif
 
+#if !defined(MONGRELKV_DISABLE_HW_SIMD) && \
+    defined(__x86_64__) && \
+    ((defined(__clang__) && __clang_major__ >= 7) || \
+     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 6))
+#define MK_HAS_X86_AVX2_DISPATCH 1
+#if !MK_HAS_X86_SHANI_DISPATCH
+#include <immintrin.h>
+#endif
+#else
+#define MK_HAS_X86_AVX2_DISPATCH 0
+#endif
+
+#if MK_HAS_X86_AVX2_DISPATCH && \
+    ((defined(__clang__) && __clang_major__ >= 16) || \
+     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
+#define MK_HAS_X86_AVXVNNI_DISPATCH 1
+#else
+#define MK_HAS_X86_AVXVNNI_DISPATCH 0
+#endif
+
 #if !defined(MONGRELKV_DISABLE_HW_SHA256) && \
     defined(__aarch64__) && \
     (defined(__LITTLE_ENDIAN__) || \
@@ -881,6 +937,12 @@ static int8_t mk_u8_to_i8(uint8_t b) {
 
 static uint8_t mk_i8_to_u8(int q) {
     return (q >= 0) ? (uint8_t)q : (uint8_t)(256 + q);
+}
+
+static inline int32_t mk_u32_to_i32(uint32_t u) {
+    int32_t s = 0;
+    memcpy(&s, &u, sizeof(s));
+    return s;
 }
 
 static int mk_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
@@ -1201,7 +1263,7 @@ MK_API const char *mk_status_str(mk_status_t st) {
         case MK_ERR_BAD_FLAGS:           return "invalid or non-zero reserved flags";
         case MK_ERR_BAD_HEADER:          return "invalid header geometry or field";
         case MK_ERR_OVERFLOW:            return "integer size overflow";
-        case MK_ERR_SIZE_LIMIT:          return "page or expanded size exceeds 256 MiB ceiling";
+        case MK_ERR_SIZE_LIMIT:          return "page or expanded size exceeds configured ceiling";
         case MK_ERR_NON_FINITE:          return "non-finite floating-point value (NaN/Inf)";
         case MK_ERR_BAD_QUANT:           return "invalid quantization code or non-canonical block";
         case MK_ERR_CRC_MISMATCH:        return "CRC32 mismatch";
@@ -5282,6 +5344,757 @@ MK_API mk_status_t mk_mkkv_parse(
     return MK_OK;
 }
 
+/* ----------------------------------------------------------------------------
+ * Zero-borrow SWAR (w ^ 0x88888888u) / AVX2 / F16C / AVX-VNNI int4_g32 kernels
+ *
+ * Canonical MKKV int4_g32 packs two signed two's-complement 4-bit nibbles in
+ * [-8, 7] per byte (low nibble = even index, high nibble = odd index).
+ * XORing a packed 32-bit word with 0x88888888u flips bit 3 of all 8 lanes
+ * simultaneously with zero cross-lane borrow, mapping each nibble directly to
+ * unsigned offset-8 code (q + 8) in [0, 15] (formally proved in
+ * proofs/lean4/MongrelKV/Int4Bijection.lean and ZeroBorrowDP4A.lean).
+ * -------------------------------------------------------------------------- */
+
+#if MK_HAS_X86_AVX2_DISPATCH
+static int mk_cpu_has_avx2(void) {
+#if defined(__AVX2__)
+    return 1;
+#else
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) {
+        return v;
+    }
+    __builtin_cpu_init();
+    v = __builtin_cpu_supports("avx2") ? 1 : 0;
+    __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    return v;
+#endif
+}
+
+static int mk_cpu_has_avx2_f16c(void) {
+#if defined(__AVX2__) && defined(__F16C__)
+    return 1;
+#else
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) {
+        return v;
+    }
+    __builtin_cpu_init();
+    v = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c")) ? 1 : 0;
+    __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    return v;
+#endif
+}
+#endif
+
+#if MK_HAS_X86_AVXVNNI_DISPATCH
+static int mk_cpu_has_avxvnni(void) {
+#if defined(__AVX2__) && defined(__AVXVNNI__)
+    return 1;
+#else
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v >= 0) {
+        return v;
+    }
+    __builtin_cpu_init();
+    v = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("avxvnni")) ? 1 : 0;
+    __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    return v;
+#endif
+}
+#endif
+
+static void mk_int4_dequant_group32_swar_f32(
+    const uint8_t src[16], float scale, float dst[32]) {
+    size_t k;
+    for (k = 0u; k < 4u; ++k) {
+        uint32_t u = mk_read_u32_le(src + k * 4u) ^ 0x88888888u;
+        float *d = dst + k * 8u;
+        d[0] = (float)((int)(u & 0xFu) - 8) * scale;
+        d[1] = (float)((int)((u >> 4u) & 0xFu) - 8) * scale;
+        d[2] = (float)((int)((u >> 8u) & 0xFu) - 8) * scale;
+        d[3] = (float)((int)((u >> 12u) & 0xFu) - 8) * scale;
+        d[4] = (float)((int)((u >> 16u) & 0xFu) - 8) * scale;
+        d[5] = (float)((int)((u >> 20u) & 0xFu) - 8) * scale;
+        d[6] = (float)((int)((u >> 24u) & 0xFu) - 8) * scale;
+        d[7] = (float)((int)(u >> 28u) - 8) * scale;
+    }
+}
+
+static int32_t mk_int4_dot_group32_swar(
+    const uint8_t src[16], const int8_t q_evod[32], int32_t q_gsum8) {
+    int32_t acc = 0;
+    size_t j;
+    for (j = 0u; j < 4u; ++j) {
+        uint32_t u = mk_read_u32_le(src + j * 4u) ^ 0x88888888u;
+        const int8_t *qev = q_evod + j * 4u;
+        const int8_t *qod = q_evod + 16u + j * 4u;
+        acc += (int32_t)(u & 0xFu)         * (int32_t)qev[0];
+        acc += (int32_t)((u >> 4u) & 0xFu) * (int32_t)qod[0];
+        acc += (int32_t)((u >> 8u) & 0xFu) * (int32_t)qev[1];
+        acc += (int32_t)((u >> 12u) & 0xFu) * (int32_t)qod[1];
+        acc += (int32_t)((u >> 16u) & 0xFu) * (int32_t)qev[2];
+        acc += (int32_t)((u >> 20u) & 0xFu) * (int32_t)qod[2];
+        acc += (int32_t)((u >> 24u) & 0xFu) * (int32_t)qev[3];
+        acc += (int32_t)(u >> 28u)          * (int32_t)qod[3];
+    }
+    return mk_u32_to_i32((uint32_t)acc - (uint32_t)q_gsum8);
+}
+
+#if MK_HAS_X86_AVX2_DISPATCH
+#define MK_HSUM_EPI32_AVX2(v, out_i32) do {                                  \
+    __m128i _mk_lo = _mm256_castsi256_si128((v));                            \
+    __m128i _mk_hi = _mm256_extracti128_si256((v), 1);                       \
+    __m128i _mk_s  = _mm_add_epi32(_mk_lo, _mk_hi);                          \
+    _mk_s = _mm_add_epi32(_mk_s, _mm_srli_si128(_mk_s, 8));                  \
+    _mk_s = _mm_add_epi32(_mk_s, _mm_srli_si128(_mk_s, 4));                  \
+    (out_i32) = _mm_cvtsi128_si32(_mk_s);                                    \
+} while (0)
+
+__attribute__((target("avx2")))
+static mk_status_t mk_int4_dequant_groups_avx2_f32(
+    const uint8_t *data, const uint8_t *scales_f16,
+    size_t n_groups, float *out_f32) {
+    static const uint8_t xor88_arr[16] = {
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u,
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u
+    };
+    const __m128i xor88 = _mm_loadu_si128((const __m128i *)xor88_arr);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i bias8 = _mm256_set1_epi32(8);
+    size_t g;
+    for (g = 0u; g < n_groups; ++g) {
+        float scale = 0.0f;
+        mk_status_t st = mk_f16_to_f32_finite(
+            mk_read_u16_le(scales_f16 + g * 2u), &scale);
+        if (st != MK_OK) {
+            return st;
+        }
+        {
+            __m256 s_vec = _mm256_set1_ps(scale);
+            __m128i raw = _mm_loadu_si128((const __m128i *)(data + g * 16u));
+            __m128i u = _mm_xor_si128(raw, xor88);
+            __m128i u_lo = _mm_and_si128(u, mask0f);
+            __m128i u_hi = _mm_and_si128(_mm_srli_epi16(u, 4), mask0f);
+            __m128i ord0 = _mm_unpacklo_epi8(u_lo, u_hi);
+            __m128i ord1 = _mm_unpackhi_epi8(u_lo, u_hi);
+            __m256i i0 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(ord0), bias8);
+            __m256i i1 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(ord0, 8)), bias8);
+            __m256i i2 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(ord1), bias8);
+            __m256i i3 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(ord1, 8)), bias8);
+            float *dst = out_f32 + g * 32u;
+            _mm256_storeu_ps(dst +  0u, _mm256_mul_ps(_mm256_cvtepi32_ps(i0), s_vec));
+            _mm256_storeu_ps(dst +  8u, _mm256_mul_ps(_mm256_cvtepi32_ps(i1), s_vec));
+            _mm256_storeu_ps(dst + 16u, _mm256_mul_ps(_mm256_cvtepi32_ps(i2), s_vec));
+            _mm256_storeu_ps(dst + 24u, _mm256_mul_ps(_mm256_cvtepi32_ps(i3), s_vec));
+        }
+    }
+    return MK_OK;
+}
+
+__attribute__((target("avx2,f16c")))
+static mk_status_t mk_int4_dequant_groups_avx2_f16c_f32(
+    const uint8_t *data, const uint8_t *scales_f16,
+    size_t n_groups, float *out_f32) {
+    static const uint8_t xor88_arr[16] = {
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u,
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u
+    };
+    const __m128i xor88 = _mm_loadu_si128((const __m128i *)xor88_arr);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i bias8 = _mm256_set1_epi32(8);
+    size_t g;
+    for (g = 0u; g < n_groups; ++g) {
+        uint16_t s_bits = mk_read_u16_le(scales_f16 + g * 2u);
+        if ((s_bits & 0x7C00u) == 0x7C00u) {
+            return MK_ERR_NON_FINITE;
+        }
+        {
+            __m256 s_vec = _mm256_set1_ps(_cvtsh_ss(s_bits));
+            __m128i raw = _mm_loadu_si128((const __m128i *)(data + g * 16u));
+            __m128i u = _mm_xor_si128(raw, xor88);
+            __m128i u_lo = _mm_and_si128(u, mask0f);
+            __m128i u_hi = _mm_and_si128(_mm_srli_epi16(u, 4), mask0f);
+            __m128i ord0 = _mm_unpacklo_epi8(u_lo, u_hi);
+            __m128i ord1 = _mm_unpackhi_epi8(u_lo, u_hi);
+            __m256i i0 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(ord0), bias8);
+            __m256i i1 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(ord0, 8)), bias8);
+            __m256i i2 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(ord1), bias8);
+            __m256i i3 = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(ord1, 8)), bias8);
+            float *dst = out_f32 + g * 32u;
+            _mm256_storeu_ps(dst +  0u, _mm256_mul_ps(_mm256_cvtepi32_ps(i0), s_vec));
+            _mm256_storeu_ps(dst +  8u, _mm256_mul_ps(_mm256_cvtepi32_ps(i1), s_vec));
+            _mm256_storeu_ps(dst + 16u, _mm256_mul_ps(_mm256_cvtepi32_ps(i2), s_vec));
+            _mm256_storeu_ps(dst + 24u, _mm256_mul_ps(_mm256_cvtepi32_ps(i3), s_vec));
+        }
+    }
+    return MK_OK;
+}
+
+__attribute__((target("avx2")))
+static mk_status_t mk_int4_dequant_groups_avx2_bf16(
+    const uint8_t *data, const uint8_t *scales_f16,
+    size_t n_groups, uint16_t *out_bf16) {
+    static const uint8_t xor88_arr[16] = {
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u,
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u
+    };
+    const __m128i xor88 = _mm_loadu_si128((const __m128i *)xor88_arr);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i bias8 = _mm256_set1_epi32(8);
+    const __m256i k7fff = _mm256_set1_epi32(0x7FFF);
+    const __m256i k1 = _mm256_set1_epi32(1);
+    size_t g;
+    for (g = 0u; g < n_groups; ++g) {
+        float scale = 0.0f;
+        mk_status_t st = mk_f16_to_f32_finite(
+            mk_read_u16_le(scales_f16 + g * 2u), &scale);
+        if (st != MK_OK) {
+            return st;
+        }
+        {
+            __m256 s_vec = _mm256_set1_ps(scale);
+            __m128i raw = _mm_loadu_si128((const __m128i *)(data + g * 16u));
+            __m128i u = _mm_xor_si128(raw, xor88);
+            __m128i u_lo = _mm_and_si128(u, mask0f);
+            __m128i u_hi = _mm_and_si128(_mm_srli_epi16(u, 4), mask0f);
+            __m128i ord0 = _mm_unpacklo_epi8(u_lo, u_hi);
+            __m128i ord1 = _mm_unpackhi_epi8(u_lo, u_hi);
+            __m256 v0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(ord0), bias8)), s_vec);
+            __m256 v1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(ord0, 8)), bias8)), s_vec);
+            __m256 v2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(ord1), bias8)), s_vec);
+            __m256 v3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(ord1, 8)), bias8)), s_vec);
+            __m256i u0 = _mm256_castps_si256(v0);
+            __m256i u1 = _mm256_castps_si256(v1);
+            __m256i u2 = _mm256_castps_si256(v2);
+            __m256i u3 = _mm256_castps_si256(v3);
+            __m256i b0 = _mm256_srli_epi32(_mm256_add_epi32(u0, _mm256_add_epi32(k7fff, _mm256_and_si256(_mm256_srli_epi32(u0, 16), k1))), 16);
+            __m256i b1 = _mm256_srli_epi32(_mm256_add_epi32(u1, _mm256_add_epi32(k7fff, _mm256_and_si256(_mm256_srli_epi32(u1, 16), k1))), 16);
+            __m256i b2 = _mm256_srli_epi32(_mm256_add_epi32(u2, _mm256_add_epi32(k7fff, _mm256_and_si256(_mm256_srli_epi32(u2, 16), k1))), 16);
+            __m256i b3 = _mm256_srli_epi32(_mm256_add_epi32(u3, _mm256_add_epi32(k7fff, _mm256_and_si256(_mm256_srli_epi32(u3, 16), k1))), 16);
+            __m256i p01 = _mm256_permute4x64_epi64(_mm256_packus_epi32(b0, b1), 0xD8);
+            __m256i p23 = _mm256_permute4x64_epi64(_mm256_packus_epi32(b2, b3), 0xD8);
+            uint16_t *dst = out_bf16 + g * 32u;
+            _mm256_storeu_si256((__m256i *)(dst +  0u), p01);
+            _mm256_storeu_si256((__m256i *)(dst + 16u), p23);
+        }
+    }
+    return MK_OK;
+}
+
+__attribute__((target("avx2,f16c")))
+static mk_status_t mk_int4_dequant_groups_avx2_f16c_f16(
+    const uint8_t *data, const uint8_t *scales_f16,
+    size_t n_groups, uint16_t *out_f16) {
+    static const uint8_t xor88_arr[16] = {
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u,
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u
+    };
+    const __m128i xor88 = _mm_loadu_si128((const __m128i *)xor88_arr);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i bias8 = _mm256_set1_epi32(8);
+    const __m128i f16_exp = _mm_set1_epi16(0x7C00);
+    size_t g;
+    for (g = 0u; g < n_groups; ++g) {
+        uint16_t s_bits = mk_read_u16_le(scales_f16 + g * 2u);
+        if ((s_bits & 0x7C00u) == 0x7C00u) {
+            return MK_ERR_NON_FINITE;
+        }
+        {
+            __m256 s_vec = _mm256_set1_ps(_cvtsh_ss(s_bits));
+            __m128i raw = _mm_loadu_si128((const __m128i *)(data + g * 16u));
+            __m128i u = _mm_xor_si128(raw, xor88);
+            __m128i u_lo = _mm_and_si128(u, mask0f);
+            __m128i u_hi = _mm_and_si128(_mm_srli_epi16(u, 4), mask0f);
+            __m128i ord0 = _mm_unpacklo_epi8(u_lo, u_hi);
+            __m128i ord1 = _mm_unpackhi_epi8(u_lo, u_hi);
+            __m256 v0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(ord0), bias8)), s_vec);
+            __m256 v1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(ord0, 8)), bias8)), s_vec);
+            __m256 v2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(ord1), bias8)), s_vec);
+            __m256 v3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128(ord1, 8)), bias8)), s_vec);
+            __m128i h0 = _mm256_cvtps_ph(v0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            __m128i h1 = _mm256_cvtps_ph(v1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            __m128i h2 = _mm256_cvtps_ph(v2, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            __m128i h3 = _mm256_cvtps_ph(v3, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            __m128i nf = _mm_or_si128(
+                _mm_or_si128(_mm_cmpeq_epi16(_mm_and_si128(h0, f16_exp), f16_exp),
+                             _mm_cmpeq_epi16(_mm_and_si128(h1, f16_exp), f16_exp)),
+                _mm_or_si128(_mm_cmpeq_epi16(_mm_and_si128(h2, f16_exp), f16_exp),
+                             _mm_cmpeq_epi16(_mm_and_si128(h3, f16_exp), f16_exp)));
+            if (_mm_movemask_epi8(nf) != 0) {
+                return MK_ERR_NON_FINITE;
+            }
+            {
+                uint16_t *dst = out_f16 + g * 32u;
+                _mm_storeu_si128((__m128i *)(dst +  0u), h0);
+                _mm_storeu_si128((__m128i *)(dst +  8u), h1);
+                _mm_storeu_si128((__m128i *)(dst + 16u), h2);
+                _mm_storeu_si128((__m128i *)(dst + 24u), h3);
+            }
+        }
+    }
+    return MK_OK;
+}
+
+__attribute__((target("avx2")))
+static void mk_int4_dot_groups_avx2_maddubs(
+    const uint8_t *k_data, const int8_t *q_evod_i8,
+    const int32_t *q_gsum8, size_t n_groups, int32_t *out_dots) {
+    static const uint8_t xor88_arr[16] = {
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u,
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u
+    };
+    const __m128i xor88 = _mm_loadu_si128((const __m128i *)xor88_arr);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    size_t g;
+    for (g = 0u; g < n_groups; ++g) {
+        __m128i raw = _mm_loadu_si128((const __m128i *)(k_data + g * 16u));
+        __m128i u = _mm_xor_si128(raw, xor88);
+        __m128i u_ev = _mm_and_si128(u, mask0f);
+        __m128i u_od = _mm_and_si128(_mm_srli_epi16(u, 4), mask0f);
+        __m256i u32 = _mm256_inserti128_si256(_mm256_castsi128_si256(u_ev), u_od, 1);
+        __m256i q32 = _mm256_loadu_si256((const __m256i *)(q_evod_i8 + g * 32u));
+        __m256i p16 = _mm256_maddubs_epi16(u32, q32);
+        __m256i p32 = _mm256_madd_epi16(p16, ones16);
+        int32_t dot_off = 0;
+        MK_HSUM_EPI32_AVX2(p32, dot_off);
+        out_dots[g] = mk_u32_to_i32((uint32_t)dot_off - (uint32_t)q_gsum8[g]);
+    }
+}
+
+__attribute__((target("avx2")))
+static mk_status_t mk_int4_dot_f32_avx2_maddubs(
+    const uint8_t *k_data, const uint8_t *k_scales_f16,
+    const int8_t *q_evod_i8, const int32_t *q_gsum8,
+    const float *q_scales, size_t n_groups, float *out_score) {
+    static const uint8_t xor88_arr[16] = {
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u,
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u
+    };
+    const __m128i xor88 = _mm_loadu_si128((const __m128i *)xor88_arr);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    float score = 0.0f;
+    size_t g;
+    for (g = 0u; g < n_groups; ++g) {
+        float ks = 0.0f;
+        float qs = q_scales[g];
+        mk_status_t st = mk_f16_to_f32_finite(
+            mk_read_u16_le(k_scales_f16 + g * 2u), &ks);
+        if (st != MK_OK || !mk_f32_is_finite_fast(qs)) {
+            return MK_ERR_NON_FINITE;
+        }
+        {
+            __m128i raw = _mm_loadu_si128((const __m128i *)(k_data + g * 16u));
+            __m128i u = _mm_xor_si128(raw, xor88);
+            __m128i u_ev = _mm_and_si128(u, mask0f);
+            __m128i u_od = _mm_and_si128(_mm_srli_epi16(u, 4), mask0f);
+            __m256i u32 = _mm256_inserti128_si256(_mm256_castsi128_si256(u_ev), u_od, 1);
+            __m256i q32 = _mm256_loadu_si256((const __m256i *)(q_evod_i8 + g * 32u));
+            __m256i p16 = _mm256_maddubs_epi16(u32, q32);
+            __m256i p32 = _mm256_madd_epi16(p16, ones16);
+            int32_t dot_off = 0;
+            int32_t dot;
+            MK_HSUM_EPI32_AVX2(p32, dot_off);
+            dot = mk_u32_to_i32((uint32_t)dot_off - (uint32_t)q_gsum8[g]);
+            score += (float)dot * (ks * qs);
+        }
+    }
+    if (!mk_f32_is_finite_fast(score)) {
+        return MK_ERR_NON_FINITE;
+    }
+    *out_score = score;
+    return MK_OK;
+}
+
+#if MK_HAS_X86_AVXVNNI_DISPATCH
+__attribute__((target("avx2,avxvnni")))
+static void mk_int4_dot_groups_avxvnni_dpbusd(
+    const uint8_t *k_data, const int8_t *q_evod_i8,
+    const int32_t *q_gsum8, size_t n_groups, int32_t *out_dots) {
+    static const uint8_t xor88_arr[16] = {
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u,
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u
+    };
+    const __m128i xor88 = _mm_loadu_si128((const __m128i *)xor88_arr);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i zero = _mm256_setzero_si256();
+    size_t g;
+    for (g = 0u; g < n_groups; ++g) {
+        __m128i raw = _mm_loadu_si128((const __m128i *)(k_data + g * 16u));
+        __m128i u = _mm_xor_si128(raw, xor88);
+        __m128i u_ev = _mm_and_si128(u, mask0f);
+        __m128i u_od = _mm_and_si128(_mm_srli_epi16(u, 4), mask0f);
+        __m256i u32 = _mm256_inserti128_si256(_mm256_castsi128_si256(u_ev), u_od, 1);
+        __m256i q32 = _mm256_loadu_si256((const __m256i *)(q_evod_i8 + g * 32u));
+        __m256i p32 = _mm256_dpbusd_epi32(zero, u32, q32);
+        int32_t dot_off = 0;
+        MK_HSUM_EPI32_AVX2(p32, dot_off);
+        out_dots[g] = mk_u32_to_i32((uint32_t)dot_off - (uint32_t)q_gsum8[g]);
+    }
+}
+
+__attribute__((target("avx2,avxvnni")))
+static mk_status_t mk_int4_dot_f32_avxvnni_dpbusd(
+    const uint8_t *k_data, const uint8_t *k_scales_f16,
+    const int8_t *q_evod_i8, const int32_t *q_gsum8,
+    const float *q_scales, size_t n_groups, float *out_score) {
+    static const uint8_t xor88_arr[16] = {
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u,
+        0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u, 0x88u
+    };
+    const __m128i xor88 = _mm_loadu_si128((const __m128i *)xor88_arr);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m256i zero = _mm256_setzero_si256();
+    float score = 0.0f;
+    size_t g;
+    for (g = 0u; g < n_groups; ++g) {
+        float ks = 0.0f;
+        float qs = q_scales[g];
+        mk_status_t st = mk_f16_to_f32_finite(
+            mk_read_u16_le(k_scales_f16 + g * 2u), &ks);
+        if (st != MK_OK || !mk_f32_is_finite_fast(qs)) {
+            return MK_ERR_NON_FINITE;
+        }
+        {
+            __m128i raw = _mm_loadu_si128((const __m128i *)(k_data + g * 16u));
+            __m128i u = _mm_xor_si128(raw, xor88);
+            __m128i u_ev = _mm_and_si128(u, mask0f);
+            __m128i u_od = _mm_and_si128(_mm_srli_epi16(u, 4), mask0f);
+            __m256i u32 = _mm256_inserti128_si256(_mm256_castsi128_si256(u_ev), u_od, 1);
+            __m256i q32 = _mm256_loadu_si256((const __m256i *)(q_evod_i8 + g * 32u));
+            __m256i p32 = _mm256_dpbusd_epi32(zero, u32, q32);
+            int32_t dot_off = 0;
+            int32_t dot;
+            MK_HSUM_EPI32_AVX2(p32, dot_off);
+            dot = mk_u32_to_i32((uint32_t)dot_off - (uint32_t)q_gsum8[g]);
+            score += (float)dot * (ks * qs);
+        }
+    }
+    if (!mk_f32_is_finite_fast(score)) {
+        return MK_ERR_NON_FINITE;
+    }
+    *out_score = score;
+    return MK_OK;
+}
+#endif /* MK_HAS_X86_AVXVNNI_DISPATCH */
+#undef MK_HSUM_EPI32_AVX2
+#endif /* MK_HAS_X86_AVX2_DISPATCH */
+
+MK_API const char *mk_int4_active_backend(void) {
+#if MK_HAS_X86_AVXVNNI_DISPATCH
+    if (mk_cpu_has_avxvnni()) {
+        return "avx-vnni";
+    }
+#endif
+#if MK_HAS_X86_AVX2_DISPATCH
+    if (mk_cpu_has_avx2_f16c()) {
+        return "avx2+f16c";
+    }
+    if (mk_cpu_has_avx2()) {
+        return "avx2";
+    }
+#endif
+    return "swar";
+}
+
+static inline int mk_int4_gsum8_in_range(int32_t gsum8) {
+    /* Valid 8 * sum_{j=0..31} q_i8[j] for q_i8[j] in [-128, 127] lies in [-32768, 32512]
+     * and is a multiple of 8. */
+    return (gsum8 >= -32768 && gsum8 <= 32512 && ((uint32_t)gsum8 & 7u) == 0u);
+}
+
+MK_API mk_status_t mk_int4_unpack_swar_i8(
+    const uint8_t *data, size_t data_len,
+    size_t n_elements, int8_t *out_i8, size_t out_i8_len) {
+    size_t min_bytes = (n_elements / 2u) + (n_elements & 1u);
+    size_t n_words;
+    size_t full_bytes;
+    size_t i;
+
+    if ((out_i8 == NULL && n_elements > 0u) ||
+        (data == NULL && data_len > 0u)) {
+        return MK_ERR_INVALID_ARG;
+    }
+    if (out_i8_len < n_elements) {
+        return MK_ERR_BUFFER_TOO_SMALL;
+    }
+    if (data_len < min_bytes) {
+        return MK_ERR_BAD_HEADER;
+    }
+    if (n_elements == 0u) {
+        return MK_OK;
+    }
+
+    /* Full 4-byte (8-nibble) SWAR words via zero-borrow w ^ 0x88888888u. */
+    n_words = n_elements / 8u;
+    for (i = 0u; i < n_words; ++i) {
+        uint32_t u = mk_read_u32_le(data + i * 4u) ^ 0x88888888u;
+        int8_t *dst = out_i8 + i * 8u;
+        dst[0] = (int8_t)((int)(u & 0xFu) - 8);
+        dst[1] = (int8_t)((int)((u >> 4u) & 0xFu) - 8);
+        dst[2] = (int8_t)((int)((u >> 8u) & 0xFu) - 8);
+        dst[3] = (int8_t)((int)((u >> 12u) & 0xFu) - 8);
+        dst[4] = (int8_t)((int)((u >> 16u) & 0xFu) - 8);
+        dst[5] = (int8_t)((int)((u >> 20u) & 0xFu) - 8);
+        dst[6] = (int8_t)((int)((u >> 24u) & 0xFu) - 8);
+        dst[7] = (int8_t)((int)(u >> 28u) - 8);
+    }
+
+    /* Remaining complete bytes (2 nibbles each). */
+    full_bytes = n_elements / 2u;
+    for (i = n_words * 4u; i < full_bytes; ++i) {
+        uint8_t u = (uint8_t)(data[i] ^ 0x88u);
+        out_i8[i * 2u]      = (int8_t)((int)(u & 0x0Fu) - 8);
+        out_i8[i * 2u + 1u] = (int8_t)((int)(u >> 4u) - 8);
+    }
+
+    /* Final trailing odd nibble (low nibble of byte full_bytes). */
+    if ((n_elements & 1u) != 0u) {
+        uint8_t u = (uint8_t)(data[full_bytes] ^ 0x88u);
+        out_i8[n_elements - 1u] = (int8_t)((int)(u & 0x0Fu) - 8);
+    }
+    return MK_OK;
+}
+
+MK_API mk_status_t mk_int4_g32_dequantize_swar_f32(
+    const uint8_t *data, size_t data_len,
+    const uint8_t *scales_f16, size_t scales_len,
+    size_t n_elements, float *out_f32, size_t out_f32_len) {
+    /* full_groups <= SIZE_MAX / 32, so num_groups <= SIZE_MAX / 32 + 1 and
+     * num_groups * 16 cannot overflow size_t. */
+    size_t full_groups = n_elements / 32u;
+    size_t rem = n_elements % 32u;
+    size_t num_groups = full_groups + ((rem != 0u) ? 1u : 0u);
+
+    if ((out_f32 == NULL && n_elements > 0u) ||
+        (data == NULL && data_len > 0u) ||
+        (scales_f16 == NULL && scales_len > 0u)) {
+        return MK_ERR_INVALID_ARG;
+    }
+    if (out_f32_len < n_elements) {
+        return MK_ERR_BUFFER_TOO_SMALL;
+    }
+    if (data_len != num_groups * 16u || scales_len != num_groups * 2u) {
+        return MK_ERR_BAD_HEADER;
+    }
+    if (n_elements == 0u) {
+        return MK_OK;
+    }
+
+    if (full_groups > 0u) {
+        mk_status_t st = MK_OK;
+#if MK_HAS_X86_AVX2_DISPATCH
+        if (mk_cpu_has_avx2_f16c()) {
+            st = mk_int4_dequant_groups_avx2_f16c_f32(
+                data, scales_f16, full_groups, out_f32);
+        } else if (mk_cpu_has_avx2()) {
+            st = mk_int4_dequant_groups_avx2_f32(
+                data, scales_f16, full_groups, out_f32);
+        } else
+#endif
+        {
+            size_t g;
+            for (g = 0u; g < full_groups; ++g) {
+                float scale = 0.0f;
+                st = mk_f16_to_f32_finite(
+                    mk_read_u16_le(scales_f16 + g * 2u), &scale);
+                if (st != MK_OK) {
+                    return st;
+                }
+                /* scale is finite binary16 (|scale| <= 65504) and q in [-8, 7],
+                 * so |q * scale| <= 524032 is guaranteed finite in binary32. */
+                mk_int4_dequant_group32_swar_f32(
+                    data + g * 16u, scale, out_f32 + g * 32u);
+            }
+        }
+        if (st != MK_OK) {
+            return st;
+        }
+    }
+
+    if (rem != 0u) {
+        float scale = 0.0f;
+        float tail[32];
+        mk_status_t st = mk_f16_to_f32_finite(
+            mk_read_u16_le(scales_f16 + full_groups * 2u), &scale);
+        if (st != MK_OK) {
+            return st;
+        }
+        mk_int4_dequant_group32_swar_f32(data + full_groups * 16u, scale, tail);
+        memcpy(out_f32 + full_groups * 32u, tail, rem * sizeof(float));
+    }
+    return MK_OK;
+}
+
+MK_API mk_status_t mk_int4_g32_prepare_q_i8(
+    const int8_t *q_i8, size_t q_len,
+    int8_t *out_q_evod, size_t out_q_evod_len,
+    int32_t *out_q_gsum8, size_t out_q_gsum8_len) {
+    size_t n_groups;
+    size_t g;
+
+    if ((q_len % 32u) != 0u) {
+        return MK_ERR_BAD_HEADER;
+    }
+    n_groups = q_len / 32u;
+    if (n_groups > 0u &&
+        (q_i8 == NULL || out_q_evod == NULL || out_q_gsum8 == NULL)) {
+        return MK_ERR_INVALID_ARG;
+    }
+    if (out_q_evod_len < q_len || out_q_gsum8_len < n_groups) {
+        return MK_ERR_BUFFER_TOO_SMALL;
+    }
+    for (g = 0u; g < n_groups; ++g) {
+        int8_t tmp[32];
+        int8_t *dst = out_q_evod + g * 32u;
+        int32_t gsum = 0;
+        size_t i;
+        /* Copy via stack buffer so in-place q_i8 == out_q_evod is well-defined. */
+        memcpy(tmp, q_i8 + g * 32u, sizeof(tmp));
+        for (i = 0u; i < 16u; ++i) {
+            int8_t qe = tmp[i * 2u];
+            int8_t qo = tmp[i * 2u + 1u];
+            dst[i]       = qe;
+            dst[16u + i] = qo;
+            gsum += (int32_t)qe + (int32_t)qo;
+        }
+        out_q_gsum8[g] = gsum * 8;
+    }
+    return MK_OK;
+}
+
+MK_API mk_status_t mk_int4_g32_dot_i8_groups(
+    const uint8_t *k_data, size_t k_data_len,
+    const int8_t *q_evod_i8, size_t q_evod_len,
+    const int32_t *q_gsum8, size_t q_gsum8_len,
+    size_t n_groups, int32_t *out_dots, size_t out_dots_len) {
+    size_t g;
+
+    if (n_groups > SIZE_MAX / 32u) {
+        return MK_ERR_OVERFLOW;
+    }
+    if (n_groups == 0u) {
+        if (k_data_len != 0u || q_evod_len != 0u || q_gsum8_len != 0u) {
+            return MK_ERR_BAD_HEADER;
+        }
+        return MK_OK;
+    }
+    if (k_data == NULL || q_evod_i8 == NULL || q_gsum8 == NULL || out_dots == NULL) {
+        return MK_ERR_INVALID_ARG;
+    }
+    if (out_dots_len < n_groups) {
+        return MK_ERR_BUFFER_TOO_SMALL;
+    }
+    if (k_data_len != n_groups * 16u || q_evod_len != n_groups * 32u ||
+        q_gsum8_len != n_groups) {
+        return MK_ERR_BAD_HEADER;
+    }
+    for (g = 0u; g < n_groups; ++g) {
+        if (!mk_int4_gsum8_in_range(q_gsum8[g])) {
+            return MK_ERR_INVALID_ARG;
+        }
+    }
+
+#if MK_HAS_X86_AVXVNNI_DISPATCH
+    if (mk_cpu_has_avxvnni()) {
+        mk_int4_dot_groups_avxvnni_dpbusd(
+            k_data, q_evod_i8, q_gsum8, n_groups, out_dots);
+        return MK_OK;
+    }
+#endif
+#if MK_HAS_X86_AVX2_DISPATCH
+    if (mk_cpu_has_avx2()) {
+        mk_int4_dot_groups_avx2_maddubs(
+            k_data, q_evod_i8, q_gsum8, n_groups, out_dots);
+        return MK_OK;
+    }
+#endif
+    for (g = 0u; g < n_groups; ++g) {
+        out_dots[g] = mk_int4_dot_group32_swar(
+            k_data + g * 16u, q_evod_i8 + g * 32u, q_gsum8[g]);
+    }
+    return MK_OK;
+}
+
+MK_API mk_status_t mk_int4_g32_dot_f32(
+    const uint8_t *k_data, size_t k_data_len,
+    const uint8_t *k_scales_f16, size_t k_scales_len,
+    const int8_t *q_evod_i8, size_t q_evod_len,
+    const int32_t *q_gsum8, size_t q_gsum8_len,
+    const float *q_scales, size_t q_scales_len,
+    size_t n_groups, float *out_score) {
+    size_t g;
+
+    if (out_score == NULL) {
+        return MK_ERR_INVALID_ARG;
+    }
+    *out_score = 0.0f;
+
+    if (n_groups > SIZE_MAX / 32u) {
+        return MK_ERR_OVERFLOW;
+    }
+    if (n_groups == 0u) {
+        if (k_data_len != 0u || k_scales_len != 0u ||
+            q_evod_len != 0u || q_gsum8_len != 0u || q_scales_len != 0u) {
+            return MK_ERR_BAD_HEADER;
+        }
+        return MK_OK;
+    }
+    if (k_data == NULL || k_scales_f16 == NULL || q_evod_i8 == NULL ||
+        q_gsum8 == NULL || q_scales == NULL) {
+        return MK_ERR_INVALID_ARG;
+    }
+    if (k_data_len != n_groups * 16u || k_scales_len != n_groups * 2u ||
+        q_evod_len != n_groups * 32u || q_gsum8_len != n_groups ||
+        q_scales_len != n_groups) {
+        return MK_ERR_BAD_HEADER;
+    }
+    for (g = 0u; g < n_groups; ++g) {
+        if (!mk_int4_gsum8_in_range(q_gsum8[g])) {
+            return MK_ERR_INVALID_ARG;
+        }
+    }
+
+#if MK_HAS_X86_AVXVNNI_DISPATCH
+    if (mk_cpu_has_avxvnni()) {
+        return mk_int4_dot_f32_avxvnni_dpbusd(
+            k_data, k_scales_f16, q_evod_i8, q_gsum8, q_scales, n_groups, out_score);
+    }
+#endif
+#if MK_HAS_X86_AVX2_DISPATCH
+    if (mk_cpu_has_avx2()) {
+        return mk_int4_dot_f32_avx2_maddubs(
+            k_data, k_scales_f16, q_evod_i8, q_gsum8, q_scales, n_groups, out_score);
+    }
+#endif
+    {
+        float score = 0.0f;
+        for (g = 0u; g < n_groups; ++g) {
+            float ks = 0.0f;
+            float qs = q_scales[g];
+            int32_t dot;
+            mk_status_t st = mk_f16_to_f32_finite(
+                mk_read_u16_le(k_scales_f16 + g * 2u), &ks);
+            if (st != MK_OK || !mk_f32_is_finite_fast(qs)) {
+                return MK_ERR_NON_FINITE;
+            }
+            dot = mk_int4_dot_group32_swar(
+                k_data + g * 16u, q_evod_i8 + g * 32u, q_gsum8[g]);
+            score += (float)dot * (ks * qs);
+        }
+        if (!mk_f32_is_finite_fast(score)) {
+            return MK_ERR_NON_FINITE;
+        }
+        *out_score = score;
+        return MK_OK;
+    }
+}
+
 MK_API mk_status_t mk_mkkv_dequantize_tensor(
     const uint8_t *data, size_t data_len,
     const uint8_t *scales_f16, size_t scales_len,
@@ -5362,27 +6175,25 @@ MK_API mk_status_t mk_mkkv_dequantize_tensor(
             if (data_len != n_elements / 2u || scales_len != exp_scales) {
                 return MK_ERR_BAD_HEADER;
             }
+#if MK_HAS_X86_AVX2_DISPATCH
+            if (mk_cpu_has_avx2_f16c()) {
+                return mk_int4_dequant_groups_avx2_f16c_f32(
+                    data, scales_f16, n_groups, out_f32);
+            }
+            if (mk_cpu_has_avx2()) {
+                return mk_int4_dequant_groups_avx2_f32(
+                    data, scales_f16, n_groups, out_f32);
+            }
+#endif
             for (g = 0u; g < n_groups; ++g) {
                 float scale = 0.0f;
                 mk_status_t st = mk_f16_to_f32_finite(
                     mk_read_u16_le(scales_f16 + g * 2u), &scale);
-                size_t b;
                 if (st != MK_OK) {
                     return st;
                 }
-                for (b = 0u; b < 16u; ++b) {
-                    uint8_t packed = data[g * 16u + b];
-                    /* UB-free two's-complement 4-bit sign extension into [-8, 7]. */
-                    int lo = (int)(packed & 0x0Fu) - (((packed & 0x08u) != 0u) ? 16 : 0);
-                    int hi = (int)(packed >> 4u)   - (((packed & 0x80u) != 0u) ? 16 : 0);
-                    float v0 = (float)lo * scale;
-                    float v1 = (float)hi * scale;
-                    if (!isfinite(v0) || !isfinite(v1)) {
-                        return MK_ERR_NON_FINITE;
-                    }
-                    out_f32[g * 32u + b * 2u]      = v0;
-                    out_f32[g * 32u + b * 2u + 1u] = v1;
-                }
+                mk_int4_dequant_group32_swar_f32(
+                    data + g * 16u, scale, out_f32 + g * 32u);
             }
             return MK_OK;
         }
@@ -5509,23 +6320,24 @@ MK_API mk_status_t mk_mkkv_dequantize_tensor_to_bf16(
             if (data_len != n_elements / 2u || scales_len != exp_scales) {
                 return MK_ERR_BAD_HEADER;
             }
+#if MK_HAS_X86_AVX2_DISPATCH
+            if (mk_cpu_has_avx2()) {
+                return mk_int4_dequant_groups_avx2_bf16(
+                    data, scales_f16, n_groups, out_bf16);
+            }
+#endif
             for (g = 0u; g < n_groups; ++g) {
                 float scale = 0.0f;
+                float tmp[32];
                 mk_status_t st = mk_f16_to_f32_finite(
                     mk_read_u16_le(scales_f16 + g * 2u), &scale);
-                size_t b;
+                size_t j;
                 if (st != MK_OK) {
                     return st;
                 }
-                for (b = 0u; b < 16u; ++b) {
-                    uint8_t packed = data[g * 16u + b];
-                    int lo = (int)(packed & 0x0Fu) - (((packed & 0x08u) != 0u) ? 16 : 0);
-                    int hi = (int)(packed >> 4u)   - (((packed & 0x80u) != 0u) ? 16 : 0);
-                    st = mk_f32_to_bf16_finite((float)lo * scale, &out_bf16[g * 32u + b * 2u]);
-                    if (st != MK_OK) {
-                        return st;
-                    }
-                    st = mk_f32_to_bf16_finite((float)hi * scale, &out_bf16[g * 32u + b * 2u + 1u]);
+                mk_int4_dequant_group32_swar_f32(data + g * 16u, scale, tmp);
+                for (j = 0u; j < 32u; ++j) {
+                    st = mk_f32_to_bf16_finite(tmp[j], &out_bf16[g * 32u + j]);
                     if (st != MK_OK) {
                         return st;
                     }
@@ -5622,23 +6434,24 @@ MK_API mk_status_t mk_mkkv_dequantize_tensor_to_f16(
             if (data_len != n_elements / 2u || scales_len != exp_scales) {
                 return MK_ERR_BAD_HEADER;
             }
+#if MK_HAS_X86_AVX2_DISPATCH
+            if (mk_cpu_has_avx2_f16c()) {
+                return mk_int4_dequant_groups_avx2_f16c_f16(
+                    data, scales_f16, n_groups, out_f16);
+            }
+#endif
             for (g = 0u; g < n_groups; ++g) {
                 float scale = 0.0f;
+                float tmp[32];
                 mk_status_t st = mk_f16_to_f32_finite(
                     mk_read_u16_le(scales_f16 + g * 2u), &scale);
-                size_t b;
+                size_t j;
                 if (st != MK_OK) {
                     return st;
                 }
-                for (b = 0u; b < 16u; ++b) {
-                    uint8_t packed = data[g * 16u + b];
-                    int lo = (int)(packed & 0x0Fu) - (((packed & 0x08u) != 0u) ? 16 : 0);
-                    int hi = (int)(packed >> 4u)   - (((packed & 0x80u) != 0u) ? 16 : 0);
-                    st = mk_f32_to_f16_finite((float)lo * scale, &out_f16[g * 32u + b * 2u]);
-                    if (st != MK_OK) {
-                        return st;
-                    }
-                    st = mk_f32_to_f16_finite((float)hi * scale, &out_f16[g * 32u + b * 2u + 1u]);
+                mk_int4_dequant_group32_swar_f32(data + g * 16u, scale, tmp);
+                for (j = 0u; j < 32u; ++j) {
+                    st = mk_f32_to_f16_finite(tmp[j], &out_f16[g * 32u + j]);
                     if (st != MK_OK) {
                         return st;
                     }
