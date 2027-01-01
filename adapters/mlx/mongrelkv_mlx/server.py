@@ -52,6 +52,7 @@ from .hydrate import (
     DEFAULT_HYDRATED_CACHE_MAX_BYTES,
     DEFAULT_HYDRATED_CACHE_MAX_ENTRIES,
     MongrelKVPageCache,
+    _infer_model_dtype,
     prepare_and_hydrate_prompt_cache,
     warmup_mongrelkv_mlx,
 )
@@ -148,6 +149,9 @@ class MongrelKVResponseGenerator(ResponseGenerator):
                 immutable_page_cache=bool(
                     getattr(cli, "mongrel_kv_immutable_page_cache", False)
                 ),
+                strict_disk_reverify=getattr(
+                    cli, "mongrel_kv_strict_disk_reverify", None
+                ),
                 hydrated_cache_max_bytes=int(
                     getattr(
                         cli,
@@ -167,8 +171,12 @@ class MongrelKVResponseGenerator(ResponseGenerator):
         return cache
 
     def invalidate_mongrel_kv_caches(self) -> None:
-        """Clear all MongrelKV verification, immutable path, and hydrated MLX caches."""
+        """Clear all MongrelKV verification, path-meta, immutable path, and hydrated MLX caches."""
         self._get_mongrel_kv_cache().clear()
+
+    def invalidate_path_meta_cache(self) -> int:
+        """Invalidate the stat-verified path metadata cache generation."""
+        return self._get_mongrel_kv_cache().invalidate_path_meta_cache()
 
     def invalidate_immutable_page_cache(self) -> int:
         """Invalidate the opt-in immutable path cache generation."""
@@ -265,6 +273,17 @@ class MongrelKVResponseGenerator(ResponseGenerator):
                 )
             page_cache = self._get_mongrel_kv_cache()
             effective_allowed_dir = allowed_dir if mongrel_kv.from_request else None
+            model_key = getattr(self.model_provider, "model_key", None)
+            resolved_dtype_str = str(_infer_model_dtype(model))
+            hydrate_target = (
+                model_key if model_key is not None else id(model),
+                resolved_dtype_str,
+                mongrel_kv.pos_offset,
+                None,
+                None,
+                None,
+                None,
+            )
             summary, raw_blob, policy_digest = page_cache.load_verified_summary(
                 mongrel_kv.page,
                 tenant_id=mongrel_kv.tenant_id,
@@ -286,6 +305,7 @@ class MongrelKVResponseGenerator(ResponseGenerator):
                     self.cli_args, "mongrel_kv_prefix_token_sha256", None
                 ),
                 hmac_key=hmac_key,
+                hydrate_target=hydrate_target,
             )
             loaded_page = summary.to_loaded_page()
             if vision is not None and (
@@ -299,7 +319,6 @@ class MongrelKVResponseGenerator(ResponseGenerator):
                 effective_sys_prompt,
                 expected_system_prompt_sha256=mongrel_kv.system_prompt_sha256,
             )
-            model_key = getattr(self.model_provider, "model_key", None)
             model_key_path = (
                 model_key[0] if isinstance(model_key, tuple) and model_key else None
             )
@@ -862,10 +881,19 @@ def setup_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--mongrel-kv-strict-disk-reverify",
+        action="store_true",
+        default=None,
+        help=(
+            "Force full disk re-read and SHA-256/CRC32 re-verification on every request "
+            "(env: MONGRELKV_STRICT_DISK_REVERIFY=1)."
+        ),
+    )
+    parser.add_argument(
         "--mongrel-kv-hydrated-cache-bytes",
         type=int,
         default=DEFAULT_HYDRATED_CACHE_MAX_BYTES,
-        help="Maximum byte budget for tenant-isolated hydrated MLX page cache.",
+        help="Maximum byte budget for tenant-isolated hydrated MLX page cache (default: 2 GiB).",
     )
     parser.add_argument(
         "--mongrel-kv-hydrated-cache-entries",

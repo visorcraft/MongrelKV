@@ -30,6 +30,8 @@ from mongrelkv import (
 from .hydrate import (
     MongrelKVHydrationResult,
     MongrelKVPageCache,
+    _infer_model_dtype,
+    _make_model_prompt_cache,
     hydrate_prompt_cache,
     prepare_and_hydrate_prompt_cache,
 )
@@ -107,6 +109,9 @@ def generate_with_mongrelkv(
     return_hydration: bool = False,
     page_cache: Optional[MongrelKVPageCache] = None,
     tenant_id: str = "",
+    max_blob_bytes: Optional[int] = None,
+    max_decoded_bytes: Optional[int] = None,
+    strict_disk_reverify: Optional[bool] = None,
     **generate_kwargs: Any,
 ) -> Union[str, tuple[str, MongrelKVHydrationResult]]:
     """Hydrate a MongrelKV/MHSP/CHSP page into a stock mlx-lm cache and run `generate()`."""
@@ -119,6 +124,15 @@ def generate_with_mongrelkv(
             f"pos_offset must be an integer >= 0, got {pos_offset!r}"
         )
     active_cache = page_cache if page_cache is not None else MongrelKVPageCache()
+    hydrate_target = (
+        id(model) if model is not None else None,
+        str(_infer_model_dtype(model)),
+        pos_offset,
+        None,
+        None,
+        None,
+        None,
+    )
     summary, raw_blob, policy_digest = active_cache.load_verified_summary(
         page_path,
         tenant_id=tenant_id,
@@ -129,10 +143,21 @@ def generate_with_mongrelkv(
         expected_base_fingerprint=expected_base_fingerprint,
         hmac_key=hmac_key,
         strict_bolt_geometry=strict_bolt_geometry,
+        strict_disk_reverify=strict_disk_reverify,
+        hydrate_target=hydrate_target,
+        max_blob_bytes=max_blob_bytes,
+        max_decoded_bytes=max_decoded_bytes,
     )
     loaded = summary.to_loaded_page()
     raw_blob_loader = (
-        (lambda: active_cache.load_pinned_blob(page_path, summary, allowed_dir=allowed_dir))
+        (
+            lambda: active_cache.load_pinned_blob(
+                page_path,
+                summary,
+                allowed_dir=allowed_dir,
+                max_blob_bytes=max_blob_bytes,
+            )
+        )
         if raw_blob is None
         else None
     )
@@ -167,9 +192,11 @@ def generate_with_mongrelkv(
                 tenant_id=tenant_id,
                 policy_digest=policy_digest,
                 strict_bolt_geometry=strict_bolt_geometry,
+                max_blob_bytes=max_blob_bytes,
+                max_decoded_bytes=max_decoded_bytes,
             )
         else:
-            cache = make_prompt_cache(model, max_kv_size=max_kv_size)
+            cache = _make_model_prompt_cache(model, max_kv_size=max_kv_size)
             hydration = hydrate_prompt_cache(
                 model,
                 cache,
@@ -182,6 +209,8 @@ def generate_with_mongrelkv(
                 tenant_id=tenant_id,
                 policy_digest=policy_digest,
                 strict_bolt_geometry=strict_bolt_geometry,
+                max_blob_bytes=max_blob_bytes,
+                max_decoded_bytes=max_decoded_bytes,
             )
             effective_prompt = prompt
     else:
@@ -198,6 +227,8 @@ def generate_with_mongrelkv(
             tenant_id=tenant_id,
             policy_digest=policy_digest,
             strict_bolt_geometry=strict_bolt_geometry,
+            max_blob_bytes=max_blob_bytes,
+            max_decoded_bytes=max_decoded_bytes,
         )
         effective_prompt = prompt
     output = generate(

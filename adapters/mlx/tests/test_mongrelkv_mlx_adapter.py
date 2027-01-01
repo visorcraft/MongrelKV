@@ -1946,6 +1946,9 @@ class TestMongrelKVMlxAdapter(unittest.TestCase):
                 dtype=mx.bfloat16,
                 page_cache=pc_imm,
                 raw_blob=raw2,
+                raw_blob_loader=lambda: pc_imm.load_pinned_blob(
+                    "doc.mkkv", sum2, allowed_dir=root
+                ),
                 tenant_id="tenant-b",
                 policy_digest=pol2,
             )
@@ -2066,6 +2069,1580 @@ class TestMongrelKVMlxAdapter(unittest.TestCase):
         ac_bad.cache[1] = mx.ones((1, 4), dtype=mx.float32)
         _hydrate_mod._rollback_array_entries([(ac_bad, [None, None])])
         self.assertIsNone(ac_bad.cache[1])
+
+    def test_hydrated_cache_2gib_default_and_lru_telemetry(self):
+        from mongrelkv_mlx import (
+            DEFAULT_HYDRATED_CACHE_MAX_BYTES,
+            DEFAULT_HYDRATED_CACHE_MAX_ENTRIES,
+            DEFAULT_PATH_META_CACHE_MAX_BYTES,
+            DEFAULT_PATH_META_CACHE_MAX_ENTRIES,
+            MAX_DECODED_BYTES,
+            MAX_HYBRID_PAGE_BYTES,
+            MAX_MONGREL_KV_BLOB_BYTES,
+        )
+
+        two_gib = 2 * 1024 * 1024 * 1024
+        one_gib = 1 * 1024 * 1024 * 1024
+        four_gib = 4 * 1024 * 1024 * 1024
+        self.assertEqual(DEFAULT_HYDRATED_CACHE_MAX_BYTES, two_gib)
+        self.assertEqual(DEFAULT_HYDRATED_CACHE_MAX_ENTRIES, 16)
+        self.assertEqual(DEFAULT_PATH_META_CACHE_MAX_ENTRIES, 1024)
+        self.assertEqual(DEFAULT_PATH_META_CACHE_MAX_BYTES, 16 * 1024 * 1024)
+        self.assertEqual(MAX_MONGREL_KV_BLOB_BYTES, one_gib)
+        self.assertEqual(MAX_DECODED_BYTES, four_gib)
+        self.assertEqual(MAX_HYBRID_PAGE_BYTES, one_gib)
+
+        pc = MongrelKVPageCache()
+        self.assertEqual(pc.hydrated_cache.max_bytes, two_gib)
+        self.assertEqual(pc.hydrated_cache.max_entries, 16)
+        all_stats = pc.get_cache_stats()
+        self.assertEqual(all_stats["hydrated_cache"]["max_bytes"], two_gib)
+        self.assertEqual(all_stats["hydrated_cache"]["max_entries"], 16)
+        self.assertIn("path_meta_cache", all_stats)
+        self.assertIn("stat_fast_path", all_stats)
+
+        cache = _hydrate_mod._BoundedLruCache(max_entries=2, max_bytes=100)
+        self.assertIsNone(cache.get("a"))
+        self.assertTrue(cache.put("a", "va", 60))
+        self.assertEqual(cache.get("a"), "va")
+        self.assertTrue(cache.put("b", "vb", 60))
+        self.assertIsNone(cache.get("a"))
+        self.assertEqual(cache.get("b"), "vb")
+        self.assertEqual(
+            cache.stats(),
+            {
+                "entries": 1,
+                "resident_bytes": 60,
+                "max_entries": 2,
+                "max_bytes": 100,
+                "hits": 2,
+                "misses": 2,
+                "evictions": 1,
+            },
+        )
+        srv_args = setup_server_arg_parser().parse_args([])
+        self.assertEqual(srv_args.mongrel_kv_hydrated_cache_bytes, two_gib)
+
+    def test_stat_verified_hydrated_first_fast_path(self):
+        import time
+        from unittest.mock import patch
+
+        rng = np.random.default_rng(73)
+        lmap1 = {
+            0: (
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.4,
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.4,
+            )
+        }
+        lmap2 = {
+            0: (
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.7,
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.7,
+            )
+        }
+        blob1 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv=lmap1,
+            layer_quants={0: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        blob2 = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv=lmap2,
+            layer_quants={0: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        self.assertEqual(len(blob1), len(blob2))
+        sha1 = compute_sha256_hex(blob1)
+        crc1 = compute_crc32(blob1)
+        sha2 = compute_sha256_hex(blob2)
+        self.assertNotEqual(sha1, sha2)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_path = root / "doc1.mkkv"
+            p_path.write_bytes(blob1)
+
+            pc = MongrelKVPageCache()
+            self.assertFalse(pc.immutable_page_cache)
+            self.assertFalse(pc.strict_disk_reverify)
+
+            # Cold load reads disk, populates blob-free path_meta_cache, then hydrates.
+            s1, raw1, pd1 = pc.load_verified_summary(
+                "doc1.mkkv",
+                allowed_dir=root,
+                tenant_id="t1",
+                expected_sha256=sha1,
+                expected_crc32=crc1,
+            )
+            self.assertIsNotNone(raw1)
+            self.assertEqual(pc.stats["stat_fast_path_hits"], 0)
+            self.assertEqual(pc.stats["stat_fast_path_misses"], 1)
+            self.assertEqual(len(pc.path_meta_cache), 1)
+            meta_vals = [v[0] for v in pc.path_meta_cache._entries.values()]
+            self.assertTrue(
+                all(
+                    lv.k is None and lv.k_data is None
+                    for lv in meta_vals[0].summary.page_metadata.layers
+                )
+            )
+
+            c_cold = [KVCache()]
+            hr_cold = hydrate_prompt_cache(
+                None,
+                c_cold,
+                s1.to_loaded_page(),
+                dtype=mx.float32,
+                page_cache=pc,
+                raw_blob=raw1,
+                tenant_id="t1",
+                policy_digest=pd1,
+            )
+            self.assertFalse(hr_cold.extra_metadata["hydrated_cache_hit"])
+
+            # 1. Warm hydrated hit under default immutable_page_cache=False performs
+            #    ZERO blob read and ZERO SHA-256 re-hash, returning exact hydrated state.
+            read_calls = 0
+            hash_calls = 0
+            orig_read = MongrelKVPageCache._read_page_bundle_with_id
+            orig_sha = _hydrate_mod.compute_sha256_hex
+
+            def _counting_read(*a, **kw):
+                nonlocal read_calls
+                read_calls += 1
+                return orig_read(*a, **kw)
+
+            def _counting_sha(data):
+                nonlocal hash_calls
+                hash_calls += 1
+                return orig_sha(data)
+
+            with patch.object(
+                MongrelKVPageCache, "_read_page_bundle_with_id", side_effect=_counting_read
+            ), patch.object(_hydrate_mod, "compute_sha256_hex", side_effect=_counting_sha):
+                s_warm, raw_warm, pd_warm = pc.load_verified_summary(
+                    "doc1.mkkv",
+                    allowed_dir=root,
+                    tenant_id="t1",
+                    expected_sha256=sha1,
+                    expected_crc32=crc1,
+                )
+                self.assertIsNone(raw_warm)
+                self.assertEqual(s_warm.sha256, sha1)
+                self.assertEqual(s_warm.crc32, crc1)
+                self.assertEqual(read_calls, 0)
+                self.assertEqual(hash_calls, 0)
+                self.assertEqual(pc.stats["stat_fast_path_hits"], 1)
+
+                c_warm = [KVCache()]
+                hr_warm = hydrate_prompt_cache(
+                    None,
+                    c_warm,
+                    s_warm.to_loaded_page(),
+                    dtype=mx.float32,
+                    page_cache=pc,
+                    raw_blob=raw_warm,
+                    raw_blob_loader=lambda: pc.load_pinned_blob(
+                        "doc1.mkkv", s_warm, allowed_dir=root
+                    ),
+                    tenant_id="t1",
+                    policy_digest=pd_warm,
+                )
+                self.assertTrue(hr_warm.extra_metadata["hydrated_cache_hit"])
+                self.assertEqual(read_calls, 0)
+                self.assertEqual(hash_calls, 0)
+
+            np.testing.assert_array_equal(
+                np.asarray(c_warm[0].keys, dtype=np.float32),
+                np.asarray(c_cold[0].keys, dtype=np.float32),
+            )
+            np.testing.assert_array_equal(
+                np.asarray(c_warm[0].values, dtype=np.float32),
+                np.asarray(c_cold[0].values, dtype=np.float32),
+            )
+
+            # 2. Fail-closed digest-pin mismatch and byte ceiling rejection on warm stat hit.
+            with self.assertRaises(MongrelKVIntegrityError):
+                pc.load_verified_summary(
+                    "doc1.mkkv",
+                    allowed_dir=root,
+                    tenant_id="t1",
+                    expected_sha256="0" * 64,
+                )
+            with self.assertRaises(MongrelKVIntegrityError):
+                pc.load_verified_summary(
+                    "doc1.mkkv",
+                    allowed_dir=root,
+                    tenant_id="t1",
+                    expected_crc32=(crc1 ^ 0x1),
+                )
+            with self.assertRaises(MongrelKVValidationError) as ctx_blob_cap:
+                pc.load_verified_summary(
+                    "doc1.mkkv",
+                    allowed_dir=root,
+                    tenant_id="t1",
+                    max_blob_bytes=len(blob1) - 1,
+                )
+            self.assertIn(f"at least {len(blob1)}", str(ctx_blob_cap.exception))
+            with self.assertRaises(MongrelKVValidationError) as ctx_dec_cap:
+                pc.load_verified_summary(
+                    "doc1.mkkv",
+                    allowed_dir=root,
+                    tenant_id="t1",
+                    max_decoded_bytes=128,
+                )
+            self.assertIn(f"at least {4 * 2 * 32 * 2 * 4}", str(ctx_dec_cap.exception))
+
+            # 3. strict_disk_reverify=True (kwarg and env var) forces full re-read.
+            read_calls = 0
+            with patch.object(
+                MongrelKVPageCache, "_read_page_bundle_with_id", side_effect=_counting_read
+            ):
+                s_strict, raw_strict, _ = pc.load_verified_summary(
+                    "doc1.mkkv",
+                    allowed_dir=root,
+                    tenant_id="t1",
+                    expected_sha256=sha1,
+                    strict_disk_reverify=True,
+                )
+                self.assertIsNotNone(raw_strict)
+                self.assertEqual(s_strict.sha256, sha1)
+                self.assertEqual(read_calls, 1)
+
+            with patch.dict(os.environ, {"MONGRELKV_STRICT_DISK_REVERIFY": "1"}):
+                pc_env = MongrelKVPageCache()
+                self.assertTrue(pc_env.strict_disk_reverify)
+                read_calls = 0
+                with patch.object(
+                    MongrelKVPageCache,
+                    "_read_page_bundle_with_id",
+                    side_effect=_counting_read,
+                ):
+                    _, raw_env, _ = pc_env.load_verified_summary(
+                        "doc1.mkkv", allowed_dir=root, tenant_id="t1"
+                    )
+                    self.assertIsNotNone(raw_env)
+                    self.assertEqual(read_calls, 1)
+                    self.assertEqual(len(pc_env.path_meta_cache), 0)
+
+            # Tenant isolation + invalidate_tenant leaves other tenants intact.
+            s_t2, raw_t2, pd_t2 = pc.load_verified_summary(
+                "doc1.mkkv", allowed_dir=root, tenant_id="t2"
+            )
+            self.assertIsNotNone(raw_t2)
+            hydrate_prompt_cache(
+                None,
+                [KVCache()],
+                s_t2.to_loaded_page(),
+                dtype=mx.float32,
+                page_cache=pc,
+                raw_blob=raw_t2,
+                tenant_id="t2",
+                policy_digest=pd_t2,
+            )
+            pc.invalidate_tenant("t2")
+            self.assertEqual(len(pc.path_meta_cache), 1)
+            s_t1_still, raw_t1_still, _ = pc.load_verified_summary(
+                "doc1.mkkv", allowed_dir=root, tenant_id="t1"
+            )
+            self.assertIsNone(raw_t1_still)
+            self.assertEqual(s_t1_still.sha256, sha1)
+
+            # 4. Symlink rejection in stat path (confined and local).
+            sym_path = root / "sym_doc.mkkv"
+            os.symlink(p_path, sym_path)
+            with self.assertRaises(MongrelKVSecurityError):
+                pc.load_verified_summary("sym_doc.mkkv", allowed_dir=root, tenant_id="t1")
+            with self.assertRaises(MongrelKVSecurityError):
+                pc.load_verified_summary(sym_path, tenant_id="t1")
+
+            # 5. Same-size in-place overwrite + mtime restore (os.utime) changing ctime
+            #    MUST detect mutated/corrupted bytes fail-closed.
+            st_orig = os.stat(p_path)
+            time.sleep(0.02)
+            corrupt_blob = bytearray(blob2)
+            corrupt_blob[0:4] = b"XXXX"
+            self.assertEqual(len(corrupt_blob), len(blob1))
+            wfd = os.open(str(p_path), os.O_WRONLY)
+            try:
+                os.write(wfd, bytes(corrupt_blob))
+            finally:
+                os.close(wfd)
+            os.utime(p_path, ns=(st_orig.st_atime_ns, st_orig.st_mtime_ns))
+            st_after = os.stat(p_path)
+            self.assertEqual(st_after.st_ino, st_orig.st_ino)
+            self.assertEqual(st_after.st_size, st_orig.st_size)
+            self.assertEqual(st_after.st_mtime_ns, st_orig.st_mtime_ns)
+            self.assertNotEqual(st_after.st_ctime_ns, st_orig.st_ctime_ns)
+
+            evictions_before = pc.stats["stat_stale_evictions"]
+            with self.assertRaises(MongrelKVIntegrityError):
+                pc.load_verified_summary(
+                    "doc1.mkkv",
+                    allowed_dir=root,
+                    tenant_id="t1",
+                    expected_sha256=sha1,
+                )
+            self.assertEqual(pc.stats["stat_stale_evictions"], evictions_before + 1)
+            self.assertEqual(len(pc.path_meta_cache), 0)
+
+            with self.assertRaises(MongrelKVValidationError):
+                pc.load_verified_summary("doc1.mkkv", allowed_dir=root, tenant_id="t1")
+
+            # Valid same-size overwrite + mtime restore serves NEW page (never stale).
+            p_path.write_bytes(blob1)
+            s_re, raw_re, pd_re = pc.load_verified_summary(
+                "doc1.mkkv", allowed_dir=root, tenant_id="t1"
+            )
+            hydrate_prompt_cache(
+                None,
+                [KVCache()],
+                s_re.to_loaded_page(),
+                dtype=mx.float32,
+                page_cache=pc,
+                raw_blob=raw_re,
+                tenant_id="t1",
+                policy_digest=pd_re,
+            )
+            st_re = os.stat(p_path)
+            time.sleep(0.02)
+            wfd2 = os.open(str(p_path), os.O_WRONLY)
+            try:
+                os.write(wfd2, blob2)
+            finally:
+                os.close(wfd2)
+            os.utime(p_path, ns=(st_re.st_atime_ns, st_re.st_mtime_ns))
+            s_new, raw_new, _ = pc.load_verified_summary(
+                "doc1.mkkv", allowed_dir=root, tenant_id="t1"
+            )
+            self.assertIsNotNone(raw_new)
+            self.assertEqual(s_new.sha256, sha2)
+
+            stats_all = pc.get_cache_stats()
+            self.assertGreaterEqual(stats_all["stat_fast_path"]["hits"], 1)
+            self.assertGreaterEqual(stats_all["stat_fast_path"]["stale_evictions"], 2)
+            s_cli = setup_server_arg_parser().parse_args(
+                ["--mongrel-kv-strict-disk-reverify"]
+            )
+            self.assertTrue(s_cli.mongrel_kv_strict_disk_reverify)
+
+    def test_vlm_cache_classes_quantized_bf16_dtype_adapter_forwarding_and_diffusion_guard(
+        self,
+    ):
+        import mlx.nn as nn
+
+        # Build independent VLM cache classes mimicking mlx_vlm.models.cache without
+        # inheriting from mlx_lm.models.cache to verify VLM cache recognition cleanly.
+        class _VlmKVCache:
+            __module__ = "mlx_vlm.models.cache"
+
+            def __init__(self):
+                self.keys = None
+                self.values = None
+                self.offset = 0
+
+            def empty(self):
+                return self.keys is None
+
+            @property
+            def state(self):
+                return [self.keys, self.values]
+
+            def update_and_fetch(self, keys, values):
+                if self.keys is None:
+                    self.keys = keys
+                    self.values = values
+                else:
+                    self.keys = mx.concatenate([self.keys, keys], axis=2)
+                    self.values = mx.concatenate([self.values, values], axis=2)
+                self.offset = int(self.keys.shape[2])
+                return self.keys, self.values
+
+        class _VlmRotatingKVCache(_VlmKVCache):
+            __module__ = "mlx_vlm.models.cache"
+
+            def __init__(self, max_size: int):
+                super().__init__()
+                self.max_size = max_size
+                self._idx = 0
+
+            def update_and_fetch(self, keys, values):
+                k, v = super().update_and_fetch(keys, values)
+                self._idx = self.offset % self.max_size
+                return k, v
+
+        _VlmKVCache.__name__ = "KVCache"
+        _VlmRotatingKVCache.__name__ = "RotatingKVCache"
+
+        self.assertTrue(_hydrate_mod._is_plain_kv_cache(_VlmKVCache()))
+        self.assertFalse(_hydrate_mod._is_rotating_kv_cache(_VlmKVCache()))
+        self.assertTrue(_hydrate_mod._is_rotating_kv_cache(_VlmRotatingKVCache(16)))
+        self.assertFalse(_hydrate_mod._is_plain_kv_cache(_VlmRotatingKVCache(16)))
+
+        # Build a 4-bit quantized bfloat16 Gemma-4 text model wrapped as a VLM adapter.
+        mx.random.seed(101)
+        layer_types = [
+            "full_attention" if i in (2, 5) else "sliding_attention" for i in range(6)
+        ]
+        targs = gemma4_text.ModelArgs(
+            model_type="gemma4_text",
+            hidden_size=64,
+            num_hidden_layers=6,
+            intermediate_size=64,
+            num_attention_heads=4,
+            head_dim=32,
+            global_head_dim=64,
+            num_key_value_heads=2,
+            num_global_key_value_heads=2,
+            sliding_window=16,
+            vocab_size=64,
+            layer_types=layer_types,
+            num_kv_shared_layers=0,
+            attention_k_eq_v=False,
+            rope_parameters={
+                "sliding_attention": {"rope_theta": 10000.0, "type": "default"},
+                "full_attention": {
+                    "rope_theta": 1_000_000.0,
+                    "partial_rotary_factor": 0.25,
+                    "type": "proportional",
+                },
+            },
+        )
+        lm = gemma4_text.Model(targs)
+        nn.quantize(lm, group_size=32, bits=4)
+        lm.set_dtype(mx.bfloat16)
+
+        class _VlmAdapter:
+            def __init__(self, inner_lm):
+                self._language_model = inner_lm
+                self.language_model = inner_lm
+
+            def make_cache(self):
+                return [
+                    _VlmKVCache() if lt == "full_attention" else _VlmRotatingKVCache(16)
+                    for lt in layer_types
+                ]
+
+            def __call__(self, inputs, cache=None):
+                return self._language_model(inputs, cache=cache)
+
+        adapter = _VlmAdapter(lm)
+
+        # QuantizedEmbedding stores weights as uint32; scales carries bfloat16.
+        self.assertEqual(_hydrate_mod._infer_model_dtype(adapter), mx.bfloat16)
+        self.assertEqual(
+            _hydrate_mod._infer_layer_rope_params(adapter, 2, 64),
+            (16, 1_000_000.0, "proportional", 1.0),
+        )
+
+        # Hydrate a 20-token (> sliding_window=16) MKKV page into VLM caches at pos_offset=0 & 2.
+        rng = np.random.default_rng(102)
+        n_doc = 20
+        blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=n_doc,
+            layers_kv={
+                2: (
+                    rng.standard_normal((n_doc, 2, 64)).astype(np.float32) * 0.25,
+                    rng.standard_normal((n_doc, 2, 64)).astype(np.float32) * 0.25,
+                ),
+                5: (
+                    rng.standard_normal((n_doc, 2, 64)).astype(np.float32) * 0.25,
+                    rng.standard_normal((n_doc, 2, 64)).astype(np.float32) * 0.25,
+                ),
+            },
+            layer_quants={2: KvQuantKind.INT4_G32, 5: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        page = parse_mkkv(blob, decode_tensors=False)
+
+        c0, rem0, res0 = prepare_and_hydrate_prompt_cache(
+            adapter, [2, 10, 11, 12], page, pos_offset=0
+        )
+        self.assertEqual(rem0, [2, 10, 11, 12])
+        self.assertEqual(res0.populated_layers, (2, 5))
+        self.assertEqual(res0.untouched_swa_layers, (0, 1, 3, 4))
+        self.assertEqual(c0[2].keys.dtype, mx.bfloat16)
+        self.assertEqual(c0[5].keys.dtype, mx.bfloat16)
+        self.assertEqual(c0[0].offset, 0)
+
+        # Dirty VLM RotatingKVCache fails closed at pos_offset=0.
+        dirty = adapter.make_cache()
+        dirty[0].update_and_fetch(
+            mx.zeros((1, 2, 1, 32), dtype=mx.bfloat16),
+            mx.zeros((1, 2, 1, 32), dtype=mx.bfloat16),
+        )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(adapter, dirty, page, pos_offset=0)
+
+        # pos_offset=2 prefills via VLM adapter and resets expired VLM SWA caches.
+        c2, rem2, res2 = prepare_and_hydrate_prompt_cache(
+            adapter, [2, 10, 11, 12], page, pos_offset=2
+        )
+        self.assertEqual(rem2, [11, 12])
+        self.assertEqual(c2[2].offset, 2 + n_doc)
+        self.assertEqual(c2[0].offset, 0)
+        self.assertIsNone(c2[0].keys)
+        self.assertEqual(res2.extra_metadata["delta_pos"], 2)
+
+        # Diffusion model fails closed in both hydrate and prepare_and_hydrate.
+        diff_model = SimpleNamespace(is_text_diffusion=True)
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(diff_model, [KVCache()], page)
+        with self.assertRaises(MongrelKVCompatibilityError):
+            prepare_and_hydrate_prompt_cache(diff_model, [1, 2, 3], page)
+
+    def test_v120_fwht_and_mla_scope9_hydration_in_adapter(self):
+        import mlx.nn as nn
+        from mongrelkv_mlx import LoadedMongrelKVPage
+
+        rng = np.random.default_rng(120)
+        n_tok, n_kv, hd = 6, 2, 64
+        gqa_layers = [
+            SimpleNamespace(
+                layer_type="full_attention",
+                self_attn=SimpleNamespace(
+                    n_kv_heads=n_kv,
+                    head_dim=hd,
+                    is_sliding=False,
+                    rope=nn.RoPE(32, traditional=False, base=10000.0),
+                ),
+            )
+        ]
+        gqa_model = SimpleNamespace(layers=gqa_layers, args=SimpleNamespace())
+        raw_kv = {
+            0: (
+                rng.standard_normal((n_tok, n_kv, hd)).astype(np.float32) * 0.3,
+                rng.standard_normal((n_tok, n_kv, hd)).astype(np.float32) * 0.3,
+            )
+        }
+        for lq in (
+            KvQuantKind.K_INT8_V_INT4_G32_FWHT,
+            KvQuantKind.K_INT4_V_INT4_G32_FWHT,
+        ):
+            blob = encode_mkkv_v2(
+                scope="generic_global",
+                n_tokens=n_tok,
+                layers_kv=raw_kv,
+                layer_quants={0: lq},
+                n_kv_heads=n_kv,
+            )
+            eager_p = parse_mkkv(blob, decode_tensors=True)
+            lazy_p = parse_mkkv(blob, decode_tensors=False, validate_numeric=True)
+            for pos_off in (0, 3):
+                ce = [KVCache()]
+                cl = [KVCache()]
+                if pos_off > 0:
+                    pref = mx.zeros((1, n_kv, pos_off, hd), dtype=mx.float32)
+                    ce[0].update_and_fetch(pref, pref)
+                    cl[0].update_and_fetch(pref, pref)
+                hydrate_prompt_cache(gqa_model, ce, eager_p, pos_offset=pos_off, dtype=mx.float32)
+                hydrate_prompt_cache(gqa_model, cl, lazy_p, pos_offset=pos_off, dtype=mx.float32)
+                self.assertEqual(ce[0].offset, pos_off + n_tok)
+                self.assertEqual(cl[0].offset, pos_off + n_tok)
+                np.testing.assert_array_equal(
+                    np.asarray(ce[0].keys[:, :, : ce[0].offset, :], dtype=np.float32),
+                    np.asarray(cl[0].keys[:, :, : cl[0].offset, :], dtype=np.float32),
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(ce[0].values[:, :, : ce[0].offset, :], dtype=np.float32),
+                    np.asarray(cl[0].values[:, :, : cl[0].offset, :], dtype=np.float32),
+                )
+
+        # Compressed-latent MLA (scope_id=9) hydration with layer_quant_id=7 (b512: 512+64=576).
+        mla_attn = SimpleNamespace(
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            embed_q=object(),
+            unembed_out=object(),
+            rope=nn.RoPE(64, traditional=True, base=10000.0),
+        )
+        mla_model = SimpleNamespace(
+            layers=[SimpleNamespace(self_attn=mla_attn)],
+            args=SimpleNamespace(),
+            make_cache=lambda: [KVCache()],
+        )
+        k_mla = rng.standard_normal((3, 1, 576)).astype(np.float32) * 0.25
+        mla_blob = encode_mkkv_v2(
+            scope="generic_mla",
+            n_tokens=3,
+            layers_kv={0: (k_mla, None)},
+            layer_quants={0: KvQuantKind.MLA_INT4_G32_FWHT_B512},
+            n_kv_heads=1,
+        )
+        mla_eager = parse_mkkv(mla_blob, decode_tensors=True)
+        mla_lazy = parse_mkkv(mla_blob, decode_tensors=False, validate_numeric=True)
+        cm_e = [KVCache()]
+        cm_l = [KVCache()]
+        hydrate_prompt_cache(mla_model, cm_e, mla_eager, dtype=mx.float32)
+        hydrate_prompt_cache(mla_model, cm_l, mla_lazy, dtype=mx.float32)
+        self.assertEqual(cm_l[0].offset, 3)
+        c_kv_l = cm_l[0].keys[:, :, : cm_l[0].offset, :]
+        k_pe_l = cm_l[0].values[:, :, : cm_l[0].offset, :]
+        self.assertEqual(tuple(c_kv_l.shape), (1, 1, 3, 512))
+        self.assertEqual(tuple(k_pe_l.shape), (1, 1, 3, 64))
+        np.testing.assert_array_equal(
+            np.asarray(cm_e[0].keys[:, :, : cm_e[0].offset, :], dtype=np.float32),
+            np.asarray(c_kv_l, dtype=np.float32),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(cm_e[0].values[:, :, : cm_e[0].offset, :], dtype=np.float32),
+            np.asarray(k_pe_l, dtype=np.float32),
+        )
+        # Non-zero pos_offset rebases ONLY k_pe and leaves c_kv invariant.
+        cm_off = [KVCache()]
+        cm_off[0].update_and_fetch(
+            mx.zeros((1, 1, 4, 512), dtype=mx.float32),
+            mx.zeros((1, 1, 4, 64), dtype=mx.float32),
+        )
+        hydrate_prompt_cache(mla_model, cm_off, mla_lazy, pos_offset=4, dtype=mx.float32)
+        self.assertEqual(cm_off[0].offset, 7)
+        np.testing.assert_array_equal(
+            np.asarray(cm_off[0].keys[:, :, 4 : cm_off[0].offset, :], dtype=np.float32),
+            np.asarray(c_kv_l, dtype=np.float32),
+        )
+        self.assertFalse(
+            np.allclose(
+                np.asarray(cm_off[0].values[:, :, 4 : cm_off[0].offset, :], dtype=np.float32),
+                np.asarray(k_pe_l, dtype=np.float32),
+            )
+        )
+        # Non-b512 MLA (layer_quant_id=6) requires explicit manifest mla_<R>_<P> split.
+        mla_pow2_attn = SimpleNamespace(
+            kv_lora_rank=192,
+            qk_rope_head_dim=64,
+            embed_q=object(),
+            unembed_out=object(),
+            rope=nn.RoPE(64, traditional=True, base=10000.0),
+        )
+        mla_pow2_model = SimpleNamespace(
+            layers=[SimpleNamespace(self_attn=mla_pow2_attn)],
+            args=SimpleNamespace(),
+            make_cache=lambda: [KVCache()],
+        )
+        k_mla_256 = rng.standard_normal((2, 1, 256)).astype(np.float32) * 0.25
+        mla_256_blob = encode_mkkv_v2(
+            scope="generic_mla",
+            n_tokens=2,
+            layers_kv={0: (k_mla_256, None)},
+            layer_quants={0: KvQuantKind.MLA_INT4_G32_FWHT},
+            n_kv_heads=1,
+        )
+        mla_256_page = parse_mkkv(mla_256_blob, decode_tensors=False, validate_numeric=True)
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(mla_pow2_model, [KVCache()], mla_256_page, dtype=mx.float32)
+        mla_256_loaded = LoadedMongrelKVPage(
+            page=mla_256_page,
+            sha256=compute_sha256_hex(mla_256_blob),
+            crc32=compute_crc32(mla_256_blob),
+            nbytes=len(mla_256_blob),
+            manifest={"position_contract": "engine_post_rope:mla_192_64"},
+            source_path=None,
+        )
+        cm_256 = [KVCache()]
+        hydrate_prompt_cache(mla_pow2_model, cm_256, mla_256_loaded, dtype=mx.float32)
+        self.assertEqual(cm_256[0].offset, 2)
+        self.assertEqual(tuple(cm_256[0].keys[:, :, : cm_256[0].offset, :].shape), (1, 1, 2, 192))
+        self.assertEqual(tuple(cm_256[0].values[:, :, : cm_256[0].offset, :].shape), (1, 1, 2, 64))
+
+        # MLA unrotated quant IDs 1..3 (BF16, INT8_G32, INT4_G32) at delta_pos=0 and delta_pos>0.
+        for unrot_q in (KvQuantKind.BF16, KvQuantKind.INT8_G32, KvQuantKind.INT4_G32):
+            u_blob = encode_mkkv_v2(
+                scope="generic_mla",
+                n_tokens=2,
+                layers_kv={0: (k_mla_256, None)},
+                layer_quants={0: unrot_q},
+                n_kv_heads=1,
+            )
+            u_eager = parse_mkkv(u_blob, decode_tensors=True)
+            u_lazy = parse_mkkv(u_blob, decode_tensors=False, validate_numeric=True)
+            u_loaded_e = LoadedMongrelKVPage(
+                page=u_eager,
+                sha256=compute_sha256_hex(u_blob),
+                crc32=compute_crc32(u_blob),
+                nbytes=len(u_blob),
+                manifest={"position_contract": "engine_post_rope:mla_192_64"},
+                source_path=None,
+            )
+            u_loaded_l = LoadedMongrelKVPage(
+                page=u_lazy,
+                sha256=compute_sha256_hex(u_blob),
+                crc32=compute_crc32(u_blob),
+                nbytes=len(u_blob),
+                manifest={"position_contract": "engine_post_rope:mla_192_64"},
+                source_path=None,
+            )
+            for off in (0, 3):
+                cu_e = [KVCache()]
+                cu_l = [KVCache()]
+                if off > 0:
+                    cu_e[0].update_and_fetch(
+                        mx.zeros((1, 1, off, 192), dtype=mx.float32),
+                        mx.zeros((1, 1, off, 64), dtype=mx.float32),
+                    )
+                    cu_l[0].update_and_fetch(
+                        mx.zeros((1, 1, off, 192), dtype=mx.float32),
+                        mx.zeros((1, 1, off, 64), dtype=mx.float32),
+                    )
+                hydrate_prompt_cache(
+                    mla_pow2_model, cu_e, u_loaded_e, pos_offset=off, dtype=mx.float32
+                )
+                hydrate_prompt_cache(
+                    mla_pow2_model, cu_l, u_loaded_l, pos_offset=off, dtype=mx.float32
+                )
+                self.assertEqual(cu_l[0].offset, off + 2)
+                np.testing.assert_allclose(
+                    np.asarray(cu_e[0].keys[:, :, : cu_e[0].offset, :], dtype=np.float32),
+                    np.asarray(cu_l[0].keys[:, :, : cu_l[0].offset, :], dtype=np.float32),
+                    atol=1e-5,
+                )
+                np.testing.assert_allclose(
+                    np.asarray(cu_e[0].values[:, :, : cu_e[0].offset, :], dtype=np.float32),
+                    np.asarray(cu_l[0].values[:, :, : cu_l[0].offset, :], dtype=np.float32),
+                    atol=1e-5,
+                )
+
+        # Reject non-post-RoPE, bare, contradictory, or duplicate MLA position_contract declarations.
+        for bad_pc in (
+            "engine_pre_rope:mla_192_64",
+            "mla_192_64",
+            "engine_post_rope:mla_192_64:mla_192_64",
+            "engine_post_rope:mla_128_128",
+            "cascade_nope_v1",
+        ):
+            bad_loaded = LoadedMongrelKVPage(
+                page=mla_256_page,
+                sha256=compute_sha256_hex(mla_256_blob),
+                crc32=compute_crc32(mla_256_blob),
+                nbytes=len(mla_256_blob),
+                manifest={"position_contract": bad_pc},
+                source_path=None,
+            )
+            with self.assertRaises(MongrelKVCompatibilityError):
+                hydrate_prompt_cache(mla_pow2_model, [KVCache()], bad_loaded, dtype=mx.float32)
+
+        # Even b512 rejects contradictory non-post-RoPE position_contract.
+        bad_b512_loaded = LoadedMongrelKVPage(
+            page=mla_lazy,
+            sha256=compute_sha256_hex(mla_blob),
+            crc32=compute_crc32(mla_blob),
+            nbytes=len(mla_blob),
+            manifest={"position_contract": "engine_pre_rope"},
+            source_path=None,
+        )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(mla_model, [KVCache()], bad_b512_loaded, dtype=mx.float32)
+
+        # MLA layer with generic layer_type="full_attention" or block_type="*" still classifies as MLA.
+        mla_labeled_layer = SimpleNamespace(
+            layer_type="full_attention", block_type="*", self_attn=mla_attn
+        )
+        mla_labeled_model = SimpleNamespace(
+            layers=[mla_labeled_layer],
+            args=SimpleNamespace(),
+            make_cache=lambda: [KVCache()],
+        )
+        cm_labeled = [KVCache()]
+        hydrate_prompt_cache(mla_labeled_model, cm_labeled, mla_lazy, dtype=mx.float32)
+        self.assertEqual(cm_labeled[0].offset, 3)
+        # Non-MLA page into MLA-labeled layer fails closed!
+        non_mla_blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=2,
+            layers_kv={
+                0: (
+                    rng.standard_normal((2, 2, 64)).astype(np.float32) * 0.2,
+                    rng.standard_normal((2, 2, 64)).astype(np.float32) * 0.2,
+                )
+            },
+            layer_quants={0: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(
+                mla_labeled_model, [KVCache()], parse_mkkv(non_mla_blob), dtype=mx.float32
+            )
+
+        # prepare_and_hydrate_prompt_cache MUST NOT mutate caller prompt_cache before rejecting!
+        class _CountingMlaModel:
+            def __init__(self, layers, looped=False):
+                self.layers = layers
+                self.args = SimpleNamespace(is_looped=looped)
+                self.prefill_calls = 0
+
+            def make_cache(self):
+                return [KVCache()]
+
+            def __call__(self, inputs, cache=None):
+                self.prefill_calls += 1
+                if cache is not None:
+                    z1 = mx.zeros((1, 1, int(inputs.shape[1]), 192), dtype=mx.float32)
+                    z2 = mx.zeros((1, 1, int(inputs.shape[1]), 64), dtype=mx.float32)
+                    cache[0].update_and_fetch(z1, z2)
+                return mx.zeros((1, int(inputs.shape[1]), 16), dtype=mx.float32)
+
+        bad_mla_for_prefill = LoadedMongrelKVPage(
+            page=mla_256_page,
+            sha256=compute_sha256_hex(mla_256_blob),
+            crc32=compute_crc32(mla_256_blob),
+            nbytes=len(mla_256_blob),
+            manifest={"position_contract": "engine_pre_rope:mla_192_64"},
+            source_path=None,
+        )
+        m_pre = _CountingMlaModel([SimpleNamespace(self_attn=mla_pow2_attn)])
+        live_pc = [KVCache()]
+        with self.assertRaises(MongrelKVCompatibilityError):
+            prepare_and_hydrate_prompt_cache(
+                m_pre, [1, 2, 3, 4], bad_mla_for_prefill, pos_offset=2, prompt_cache=live_pc
+            )
+        self.assertEqual(m_pre.prefill_calls, 0)
+        self.assertEqual(live_pc[0].offset, 0)
+        self.assertIsNone(live_pc[0].keys)
+
+        m_loop = _CountingMlaModel([SimpleNamespace(self_attn=mla_pow2_attn)], looped=True)
+        live_pc2 = [KVCache()]
+        with self.assertRaises(MongrelKVCompatibilityError):
+            prepare_and_hydrate_prompt_cache(
+                m_loop, [1, 2, 3, 4], mla_256_loaded, pos_offset=2, prompt_cache=live_pc2
+            )
+        self.assertEqual(m_loop.prefill_calls, 0)
+        self.assertEqual(live_pc2[0].offset, 0)
+
+        # Hydrating MLA into non-MLA model or cache=None fails closed.
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(None, [KVCache()], mla_lazy, dtype=mx.float32)
+        with self.assertRaises(MongrelKVCompatibilityError):
+            hydrate_prompt_cache(gqa_model, [KVCache()], mla_lazy, dtype=mx.float32)
+
+    def test_review_r1_stat_specificity_hybrid_caps_and_inflight_tenant_invalidation(self):
+        from mongrelkv import (
+            CHSP_MAGIC,
+            HYBRID_ENVELOPE_BYTES,
+            CascadeAttnLayer,
+            CascadeHeader,
+            CascadeKvType,
+            CascadeMambaLayer,
+            CascadeStatePage,
+            HybridEnvelope,
+            HybridRecurrentQuant,
+            encode_chsp,
+            encode_hybrid_kv_tensor,
+        )
+        from mongrelkv_mlx.hydrate import MongrelKVPageCache, _page_decoded_fp32_bytes
+
+        rng = np.random.default_rng(999)
+        lmap = {
+            0: (
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.3,
+                rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.3,
+            )
+        }
+        blob = encode_mkkv_v2(
+            scope="generic_global",
+            n_tokens=4,
+            layers_kv=lmap,
+            layer_quants={0: KvQuantKind.INT8_G32},
+            n_kv_heads=2,
+        )
+        # Build a minimal CHSP page for warm-hit max_decoded_bytes enforcement check.
+        chsp_k = rng.standard_normal((2, 2, 32)).astype(np.float32) * 0.2
+        chsp_v = rng.standard_normal((2, 2, 32)).astype(np.float32) * 0.2
+        chsp_page = CascadeStatePage(
+            envelope=HybridEnvelope(
+                magic=CHSP_MAGIC,
+                version=1,
+                flags=0,
+                header_bytes=HYBRID_ENVELOPE_BYTES + 58 + 15 + 2,
+                payload_bytes=0,
+                n_pos=2,
+                tmax=16,
+                model_fingerprint=b"\x11" * 32,
+                tokenizer_fingerprint=b"\x22" * 32,
+                adapter_fingerprint=b"\x00" * 32,
+                prefix_token_sha256=b"\x33" * 32,
+            ),
+            header=CascadeHeader(
+                hidden=32,
+                n_mamba=1,
+                n_attn=1,
+                n_heads=2,
+                n_kv_heads=2,
+                head_dim=32,
+                rope_dim=0,
+                ssm_conv_kernel=4,
+                ssm_inner_size=32,
+                ssm_n_groups=1,
+                ssm_state_size=16,
+                ssm_n_heads=2,
+                ssm_head_dim=16,
+                kv_type=CascadeKvType.F16,
+                last_hidden_valid=1,
+                position_contract=b"cascade_nope_v1",
+                layer_pattern=b"M*",
+            ),
+            mamba_layers=(
+                CascadeMambaLayer(
+                    conv_state=np.zeros((3, 64), dtype=np.float32),
+                    ssm_state=np.zeros((2, 16, 16), dtype=np.float32),
+                ),
+            ),
+            attn_layers=(
+                CascadeAttnLayer(
+                    k_bytes=encode_hybrid_kv_tensor(chsp_k, CascadeKvType.F16),
+                    v_bytes=encode_hybrid_kv_tensor(chsp_v, CascadeKvType.F16),
+                ),
+            ),
+            last_hidden=np.zeros((32,), dtype=np.float32),
+        )
+        chsp_blob = encode_chsp(chsp_page, quant=HybridRecurrentQuant.FP32)
+        chsp_dec_bytes = _page_decoded_fp32_bytes(chsp_page)
+        self.assertGreater(chsp_dec_bytes, 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "doc.mkkv").write_bytes(blob)
+            (root / "state.chsp").write_bytes(chsp_blob)
+
+            # 1. Stat fast-path hydrate_target specificity + direct caller recovery without raw_blob_loader.
+            pc = MongrelKVPageCache()
+            s1, r1, pd1 = pc.load_verified_summary(
+                "doc.mkkv",
+                allowed_dir=root,
+                tenant_id="t1",
+                hydrate_target=("model-a", str(mx.float32), 0, None, None, None, None),
+            )
+            self.assertIsNotNone(r1)
+            hydrate_prompt_cache(
+                None,
+                [KVCache()],
+                s1.to_loaded_page(),
+                dtype=mx.float32,
+                page_cache=pc,
+                raw_blob=r1,
+                tenant_id="t1",
+                policy_digest=pd1,
+                model_key="model-a",
+            )
+            # Same model/dtype -> stat fast-path hit (raw_blob=None).
+            s_hit, r_hit, _ = pc.load_verified_summary(
+                "doc.mkkv",
+                allowed_dir=root,
+                tenant_id="t1",
+                hydrate_target=("model-a", str(mx.float32), 0, None, None, None, None),
+            )
+            self.assertIsNone(r_hit)
+            self.assertEqual(pc.stats["stat_fast_path_hits"], 1)
+            # Different model_key -> stat fast-path MISS (returns raw_blob!).
+            _, r_miss_m, _ = pc.load_verified_summary(
+                "doc.mkkv",
+                allowed_dir=root,
+                tenant_id="t1",
+                hydrate_target=("model-b", str(mx.float32), 0, None, None, None, None),
+            )
+            self.assertIsNotNone(r_miss_m)
+            # Direct caller without hydrate_target AND without raw_blob_loader still succeeds on different dtype!
+            s_direct, r_direct, pd_direct = pc.load_verified_summary(
+                "doc.mkkv", allowed_dir=root, tenant_id="t1"
+            )
+            self.assertIsNone(r_direct)
+            c_bf16 = [KVCache()]
+            hr_bf16 = hydrate_prompt_cache(
+                None,
+                c_bf16,
+                s_direct.to_loaded_page(),
+                dtype=mx.bfloat16,
+                page_cache=pc,
+                raw_blob=r_direct,
+                tenant_id="t1",
+                policy_digest=pd_direct,
+                model_key="model-a",
+            )
+            self.assertFalse(hr_bf16.extra_metadata["hydrated_cache_hit"])
+            self.assertEqual(c_bf16[0].offset, 4)
+
+            # 2. Warm-hit max_decoded_bytes enforcement on cached CHSP page (digest/stat/immutable).
+            pc_h = MongrelKVPageCache(immutable_page_cache=True)
+            sh, rh, _ = pc_h.load_verified_summary("state.chsp", allowed_dir=root, tenant_id="th")
+            self.assertIsNotNone(rh)
+            # Tightened ceiling on warm immutable hit MUST reject fail-closed!
+            with self.assertRaises(MongrelKVValidationError) as ctx_chsp:
+                pc_h.load_verified_summary(
+                    "state.chsp",
+                    allowed_dir=root,
+                    tenant_id="th",
+                    max_decoded_bytes=chsp_dec_bytes - 1,
+                )
+            self.assertIn(str(chsp_dec_bytes), str(ctx_chsp.exception))
+            # Exact ceiling succeeds on warm hit!
+            sh2, rh2, _ = pc_h.load_verified_summary(
+                "state.chsp",
+                allowed_dir=root,
+                tenant_id="th",
+                max_decoded_bytes=chsp_dec_bytes,
+            )
+            self.assertIsNone(rh2)
+            self.assertEqual(sh2.sha256, sh.sha256)
+
+            # 3. In-flight invalidate_tenant prevents stale repopulation of immutable and hydrated caches.
+            pc_race = MongrelKVPageCache(immutable_page_cache=True)
+            epoch_imm = pc_race._immutable_epoch("t-race")
+            epoch_hyd = pc_race._hydrated_epoch("t-race")
+            pc_race.invalidate_tenant("t-race")
+            self.assertFalse(
+                pc_race._put_immutable_if_current(
+                    ("t-race", "stale"), s1, 128, tenant_id="t-race", expected_epoch=epoch_imm
+                )
+            )
+            self.assertEqual(len(pc_race.immutable_path_cache), 0)
+            from mongrelkv_mlx.hydrate import _HydratedMlxPage
+
+            dummy_entry = _HydratedMlxPage(format="mkkv_v2", n_tokens=4, memory_bytes=128)
+            self.assertFalse(
+                pc_race.put_hydrated_if_current(
+                    ("t-race", "stale-h"),
+                    dummy_entry,
+                    128,
+                    tenant_id="t-race",
+                    expected_epoch=epoch_hyd,
+                )
+            )
+            self.assertEqual(len(pc_race.hydrated_cache), 0)
+
+            # 4. R2-1: Caller manifest mutation MUST NOT poison cached summaries or other tenants!
+            from mongrelkv import compute_combined_page_checksum
+
+            raw_src = b"manifest-isolation-raw"
+            (root / "iso.mkkv").write_bytes(blob)
+            (root / "iso.raw").write_bytes(raw_src)
+            (root / "iso.manifest.json").write_text(
+                json.dumps(
+                    {
+                        "memory_id": 1,
+                        "revision_id": 1,
+                        "parent_id": None,
+                        "lineage_id": 1,
+                        "principal_scope": [1, 1],
+                        "policy_generation": 0,
+                        "transaction_generation": 1,
+                        "valid_from_ts": 0,
+                        "valid_to_ts": 0,
+                        "content_hash": compute_sha256_hex(raw_src),
+                        "source_byte_ranges": [[0, len(raw_src)]],
+                        "tokenizer_fingerprint": "0" * 64,
+                        "token_ids": [1, 2, 3, 4],
+                        "byte_token_map": [[0, 0]],
+                        "embedder_fingerprint": "0" * 64,
+                        "representation_kind": "mongrel_kv",
+                        "model_fingerprint": "0" * 64,
+                        "adapter_fingerprint": None,
+                        "layer_set": [0],
+                        "shape": [1, 4, 2],
+                        "dtype": "mixed_v2",
+                        "quantization": "mixed_v2",
+                        "position_contract": "engine_post_rope",
+                        "payload_reference": "iso.mkkv",
+                        "checksum": compute_combined_page_checksum(raw_src, blob),
+                        "enable_thinking": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pc_iso = MongrelKVPageCache(immutable_page_cache=False)
+            sa, ra, _ = pc_iso.load_verified_summary("iso.mkkv", allowed_dir=root, tenant_id="ta")
+            self.assertEqual(sa.manifest["policy_generation"], 0)
+            # Tenant A mutates both summary.manifest AND loaded.manifest in place.
+            sa.manifest["policy_generation"] = 99
+            loaded_a = sa.to_loaded_page()
+            loaded_a.manifest["policy_generation"] = 100
+            # Tenant B re-reads (hits shared digest_cache) and MUST still fail min_policy_generation=1!
+            with self.assertRaises(MongrelKVSecurityError):
+                pc_iso.load_verified_summary(
+                    "iso.mkkv", allowed_dir=root, tenant_id="tb", min_policy_generation=1
+                )
+
+            # 5. R2-2: Supplied prompt_cache with uncovered SWA layer MUST NOT be mutated on pos_offset>0!
+            class _CountingSwaModel:
+                def __init__(self):
+                    self.layers = [
+                        SimpleNamespace(
+                            layer_type="full_attention",
+                            self_attn=SimpleNamespace(
+                                n_kv_heads=2, head_dim=32, is_sliding=False
+                            ),
+                        ),
+                        SimpleNamespace(
+                            layer_type="sliding_attention",
+                            self_attn=SimpleNamespace(
+                                n_kv_heads=2, head_dim=32, is_sliding=True
+                            ),
+                        ),
+                    ]
+                    self.args = SimpleNamespace()
+                    self.calls = 0
+
+                def make_cache(self):
+                    return [KVCache(), RotatingKVCache(max_size=8)]
+
+                def __call__(self, inputs, cache=None):
+                    self.calls += 1
+                    if cache is not None:
+                        z = mx.zeros((1, 2, int(inputs.shape[1]), 32), dtype=mx.float32)
+                        for c in cache:
+                            c.update_and_fetch(z, z)
+                    return mx.zeros((1, int(inputs.shape[1]), 16), dtype=mx.float32)
+
+            swa_m = _CountingSwaModel()
+            supplied_swa = [KVCache(), RotatingKVCache(max_size=8)]
+            with self.assertRaises(MongrelKVCompatibilityError):
+                prepare_and_hydrate_prompt_cache(
+                    swa_m,
+                    [1, 2, 3, 4],
+                    parse_mkkv(blob),
+                    pos_offset=2,
+                    rope_dim=0,
+                    prompt_cache=supplied_swa,
+                )
+            self.assertEqual(swa_m.calls, 0)
+            self.assertEqual(supplied_swa[0].offset, 0)
+            self.assertEqual(supplied_swa[1].offset, 0)
+
+            # 5b. R2-2b: Actual prefill failure on a supplied prompt_cache rolls back cache state!
+            class _FailingPrefillModel:
+                def __init__(self):
+                    self.layers = [
+                        SimpleNamespace(
+                            layer_type="full_attention",
+                            self_attn=SimpleNamespace(
+                                n_kv_heads=2, head_dim=32, is_sliding=False
+                            ),
+                        )
+                    ]
+                    self.args = SimpleNamespace()
+                    self.calls = 0
+
+                def make_cache(self):
+                    return [KVCache()]
+
+                def __call__(self, inputs, cache=None):
+                    self.calls += 1
+                    if cache is not None:
+                        z = mx.ones((1, 2, int(inputs.shape[1]), 32), dtype=mx.float32)
+                        cache[0].update_and_fetch(z, z)
+                    if self.calls == 2:
+                        raise RuntimeError("injected prefill chunk failure")
+                    return mx.zeros((1, int(inputs.shape[1]), 16), dtype=mx.float32)
+
+            fail_m = _FailingPrefillModel()
+            supplied_rb = [KVCache()]
+            with self.assertRaisesRegex(RuntimeError, "injected prefill chunk failure"):
+                prepare_and_hydrate_prompt_cache(
+                    fail_m,
+                    [1, 2, 3, 4],
+                    parse_mkkv(blob),
+                    pos_offset=2,
+                    rope_dim=0,
+                    prompt_cache=supplied_rb,
+                    prefill_step_size=1,
+                )
+            self.assertEqual(fail_m.calls, 2)
+            self.assertEqual(supplied_rb[0].offset, 0)
+            self.assertIsNone(supplied_rb[0].keys)
+            self.assertIsNone(supplied_rb[0].values)
+
+            # 6. R2-3 & R3-P2: invalidate_path advances immutable epoch, evicts matching
+            #    entries, AND preserves unrelated pinned sources for the same tenant!
+            blob_b = encode_mkkv_v2(
+                scope="generic_global",
+                n_tokens=4,
+                layers_kv={
+                    0: (
+                        rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.3,
+                        rng.standard_normal((4, 2, 32)).astype(np.float32) * 0.3,
+                    )
+                },
+                layer_quants={0: KvQuantKind.INT8_G32},
+                n_kv_heads=2,
+            )
+            (root / "other.mkkv").write_bytes(blob_b)
+            pc_invp = MongrelKVPageCache(immutable_page_cache=True)
+            # Populate both immutable_path_cache and _pinned_sources for iso.mkkv and other.mkkv.
+            s_iso, _, _ = pc_invp.load_verified_summary(
+                "iso.mkkv", allowed_dir=root, tenant_id="t-p"
+            )
+            s_oth, _, _ = pc_invp.load_verified_summary(
+                "other.mkkv", allowed_dir=root, tenant_id="t-p"
+            )
+            # Second loads hit immutable_path_cache and populate _pinned_sources.
+            _, r_iso_hit, _ = pc_invp.load_verified_summary(
+                "iso.mkkv", allowed_dir=root, tenant_id="t-p"
+            )
+            s_oth_hit, r_oth_hit, pd_oth = pc_invp.load_verified_summary(
+                "other.mkkv", allowed_dir=root, tenant_id="t-p"
+            )
+            self.assertIsNone(r_iso_hit)
+            self.assertIsNone(r_oth_hit)
+            self.assertEqual(len(pc_invp.immutable_path_cache), 2)
+            self.assertEqual(len(pc_invp._pinned_sources), 2)
+
+            imm_ep = pc_invp._immutable_epoch("t-p")
+            pc_invp.invalidate_path("iso.mkkv", tenant_id="t-p", allowed_dir=root)
+            # In-flight old-epoch put is blocked.
+            self.assertFalse(
+                pc_invp._put_immutable_if_current(
+                    ("t-p", "iso.mkkv"),
+                    sa,
+                    128,
+                    tenant_id="t-p",
+                    expected_epoch=imm_ep,
+                )
+            )
+            # Matching iso.mkkv is evicted from immutable_path_cache and _pinned_sources,
+            # while unrelated other.mkkv pinned source is preserved and still hydrates cleanly!
+            self.assertEqual(len(pc_invp._pinned_sources), 1)
+            self.assertEqual(
+                len(
+                    pc_invp._pinned_sources.get_matching_items(
+                        lambda k, _v: k[:3] == ("t-p", s_iso.sha256, s_iso.crc32)
+                    )
+                ),
+                0,
+            )
+            self.assertEqual(
+                len(
+                    pc_invp._pinned_sources.get_matching_items(
+                        lambda k, _v: k[:3] == ("t-p", s_oth.sha256, s_oth.crc32)
+                    )
+                ),
+                1,
+            )
+            c_oth = [KVCache()]
+            hr_oth = hydrate_prompt_cache(
+                None,
+                c_oth,
+                s_oth_hit.to_loaded_page(),
+                dtype=mx.bfloat16,
+                page_cache=pc_invp,
+                raw_blob=None,
+                tenant_id="t-p",
+                policy_digest=pd_oth,
+                model_key="other-model",
+            )
+            self.assertEqual(c_oth[0].offset, 4)
+            self.assertEqual(hr_oth.n_tokens, 4)
+
+            # 6b. R4-P2 path-identity edge cases:
+            # (a) Shared-digest paths A and B do not overwrite each other; invalidating B preserves A.
+            (root / "dup_a.mkkv").write_bytes(blob_b)
+            (root / "dup_b.mkkv").write_bytes(blob_b)
+            pc_dup = MongrelKVPageCache(immutable_page_cache=True)
+            s_da, _, _ = pc_dup.load_verified_summary("dup_a.mkkv", allowed_dir=root, tenant_id="td")
+            pc_dup.load_verified_summary("dup_a.mkkv", allowed_dir=root, tenant_id="td")
+            pc_dup.load_verified_summary("dup_b.mkkv", allowed_dir=root, tenant_id="td")
+            pc_dup.load_verified_summary("dup_b.mkkv", allowed_dir=root, tenant_id="td")
+            self.assertEqual(len(pc_dup._pinned_sources), 2)
+            pc_dup.invalidate_path("dup_b.mkkv", tenant_id="td", allowed_dir=root)
+            self.assertEqual(len(pc_dup._pinned_sources), 1)
+            fb_a = pc_dup._load_pinned_blob_fallback("td", s_da.sha256, s_da.crc32)
+            self.assertEqual(fb_a, blob_b)
+
+            # (b) Relative-name aliases across local vs confined allowed_dir do not cross-evict!
+            sub_dir = root / "sub_rel"
+            sub_dir.mkdir()
+            (sub_dir / "same.mkkv").write_bytes(blob_b)
+            other_dir = root / "other_rel"
+            other_dir.mkdir()
+            (other_dir / "same.mkkv").write_bytes(blob)
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(other_dir)
+                pc_alias = MongrelKVPageCache(immutable_page_cache=True)
+                s_loc, _, _ = pc_alias.load_verified_summary("same.mkkv", tenant_id="ta")
+                pc_alias.load_verified_summary("same.mkkv", tenant_id="ta")
+                s_conf, _, _ = pc_alias.load_verified_summary(
+                    "same.mkkv", allowed_dir=sub_dir, tenant_id="ta"
+                )
+                pc_alias.load_verified_summary(
+                    "same.mkkv", allowed_dir=sub_dir, tenant_id="ta"
+                )
+                self.assertEqual(len(pc_alias._pinned_sources), 2)
+                # Invalidating confined sub_dir/same.mkkv MUST preserve local other_dir/same.mkkv!
+                pc_alias.invalidate_path("same.mkkv", tenant_id="ta", allowed_dir=sub_dir)
+                self.assertEqual(len(pc_alias._pinned_sources), 1)
+                self.assertIsNotNone(
+                    pc_alias._load_pinned_blob_fallback("ta", s_loc.sha256, s_loc.crc32)
+                )
+                # Re-populate confined, then invalidate local same.mkkv -> confined MUST survive!
+                pc_alias.load_verified_summary(
+                    "same.mkkv", allowed_dir=sub_dir, tenant_id="ta"
+                )
+                pc_alias.load_verified_summary(
+                    "same.mkkv", allowed_dir=sub_dir, tenant_id="ta"
+                )
+                self.assertEqual(len(pc_alias._pinned_sources), 2)
+                pc_alias.invalidate_path("same.mkkv", tenant_id="ta")
+                self.assertEqual(len(pc_alias._pinned_sources), 1)
+                self.assertIsNotNone(
+                    pc_alias._load_pinned_blob_fallback("ta", s_conf.sha256, s_conf.crc32)
+                )
+
+                # (c) Local ".." alias canonicalizes consistently with resolved invalidation!
+                alias_dotdot = str(other_dir / ".." / "other_rel" / "same.mkkv")
+                pc_dd = MongrelKVPageCache(immutable_page_cache=False)
+                s_dd, r_dd, pd_dd = pc_dd.load_verified_summary(alias_dotdot, tenant_id="tdd")
+                c_dd = [KVCache()]
+                hydrate_prompt_cache(
+                    None,
+                    c_dd,
+                    s_dd.to_loaded_page(),
+                    dtype=mx.float32,
+                    page_cache=pc_dd,
+                    raw_blob=r_dd,
+                    tenant_id="tdd",
+                    policy_digest=pd_dd,
+                    model_key="dd-m",
+                )
+                # Second load takes stat fast path and records pinned source via stat_canon_key.
+                _, r_dd2, _ = pc_dd.load_verified_summary(alias_dotdot, tenant_id="tdd")
+                self.assertIsNone(r_dd2)
+                self.assertEqual(len(pc_dd._pinned_sources), 1)
+                pc_dd.invalidate_path(str((other_dir / "same.mkkv").resolve()), tenant_id="tdd")
+                self.assertEqual(len(pc_dd._pinned_sources), 0)
+                self.assertEqual(len(pc_dd.path_meta_cache), 0)
+
+                # (d) Relative allowed_dir and relative local fallbacks survive process CWD changes!
+                os.chdir(root)
+                pc_cwd = MongrelKVPageCache(immutable_page_cache=True)
+                s_rc, _, _ = pc_cwd.load_verified_summary(
+                    "same.mkkv", allowed_dir="sub_rel", tenant_id="tcwd"
+                )
+                pc_cwd.load_verified_summary(
+                    "same.mkkv", allowed_dir="sub_rel", tenant_id="tcwd"
+                )
+                s_rl, _, _ = pc_cwd.load_verified_summary(
+                    "other_rel/same.mkkv", tenant_id="tcwd"
+                )
+                pc_cwd.load_verified_summary(
+                    "other_rel/same.mkkv", tenant_id="tcwd"
+                )
+                os.chdir("/")
+                self.assertEqual(
+                    pc_cwd._load_pinned_blob_fallback("tcwd", s_rc.sha256, s_rc.crc32),
+                    blob_b,
+                )
+                self.assertEqual(
+                    pc_cwd._load_pinned_blob_fallback("tcwd", s_rl.sha256, s_rl.crc32),
+                    blob,
+                )
+
+                # (e) R5-P2: Parent-symlink and confined allowed_dir symlink retargeting
+                #     before invalidate_path still removes the old pinned source!
+                real1 = root / "sym_real1"
+                real2 = root / "sym_real2"
+                real1.mkdir()
+                real2.mkdir()
+                (real1 / "page.mkkv").write_bytes(blob_b)
+                (real2 / "page.mkkv").write_bytes(blob_b)
+                alias_dir = root / "sym_alias"
+                os.symlink(real1, alias_dir)
+                # Local parent symlink retarget:
+                pc_sym_loc = MongrelKVPageCache(immutable_page_cache=True)
+                s_sl, _, _ = pc_sym_loc.load_verified_summary(
+                    str(alias_dir / "page.mkkv"), tenant_id="tsym"
+                )
+                pc_sym_loc.load_verified_summary(
+                    str(alias_dir / "page.mkkv"), tenant_id="tsym"
+                )
+                self.assertEqual(len(pc_sym_loc._pinned_sources), 1)
+                os.unlink(alias_dir)
+                os.symlink(real2, alias_dir)
+                pc_sym_loc.invalidate_path(str(alias_dir / "page.mkkv"), tenant_id="tsym")
+                self.assertEqual(len(pc_sym_loc._pinned_sources), 0)
+                self.assertIsNone(
+                    pc_sym_loc._load_pinned_blob_fallback("tsym", s_sl.sha256, s_sl.crc32)
+                )
+                # Confined allowed_dir symlink retarget:
+                os.unlink(alias_dir)
+                os.symlink(real1, alias_dir)
+                pc_sym_conf = MongrelKVPageCache(immutable_page_cache=True)
+                s_sc, _, _ = pc_sym_conf.load_verified_summary(
+                    "page.mkkv", allowed_dir=alias_dir, tenant_id="tsym"
+                )
+                pc_sym_conf.load_verified_summary(
+                    "page.mkkv", allowed_dir=alias_dir, tenant_id="tsym"
+                )
+                self.assertEqual(len(pc_sym_conf._pinned_sources), 1)
+                os.unlink(alias_dir)
+                os.symlink(real2, alias_dir)
+                pc_sym_conf.invalidate_path(
+                    "page.mkkv", allowed_dir=alias_dir, tenant_id="tsym"
+                )
+                self.assertEqual(len(pc_sym_conf._pinned_sources), 0)
+                self.assertIsNone(
+                    pc_sym_conf._load_pinned_blob_fallback("tsym", s_sc.sha256, s_sc.crc32)
+                )
+                # R7-P2: Non-immutable path_meta_cache entries are ALSO removed on retarget!
+                os.unlink(alias_dir)
+                os.symlink(real1, alias_dir)
+                pc_pm_loc = MongrelKVPageCache(immutable_page_cache=False)
+                pc_pm_loc.load_verified_summary(
+                    str(alias_dir / "page.mkkv"), tenant_id="tpm"
+                )
+                self.assertEqual(len(pc_pm_loc.path_meta_cache), 1)
+                os.unlink(alias_dir)
+                os.symlink(real2, alias_dir)
+                pc_pm_loc.invalidate_path(str(alias_dir / "page.mkkv"), tenant_id="tpm")
+                self.assertEqual(len(pc_pm_loc.path_meta_cache), 0)
+
+                os.unlink(alias_dir)
+                os.symlink(real1, alias_dir)
+                pc_pm_conf = MongrelKVPageCache(immutable_page_cache=False)
+                pc_pm_conf.load_verified_summary(
+                    "page.mkkv", allowed_dir=alias_dir, tenant_id="tpm"
+                )
+                self.assertEqual(len(pc_pm_conf.path_meta_cache), 1)
+                os.unlink(alias_dir)
+                os.symlink(real2, alias_dir)
+                pc_pm_conf.invalidate_path(
+                    "page.mkkv", allowed_dir=alias_dir, tenant_id="tpm"
+                )
+                self.assertEqual(len(pc_pm_conf.path_meta_cache), 0)
+
+                # (f) R6-P2: Symlink + ".." invalidation MUST NOT over-evict unrelated lexical path!
+                sym_base = root / "sym_dotdot_base"
+                sym_target = sym_base / "target"
+                sym_sub = sym_target / "sub"
+                sym_sub.mkdir(parents=True)
+                (sym_target / "p.mkkv").write_bytes(blob_b)
+                (sym_base / "p.mkkv").write_bytes(blob)
+                sym_link = sym_base / "alias"
+                os.symlink(sym_sub, sym_link)
+                # Local: alias/../p.mkkv resolves to sym_target/p.mkkv, NOT sym_base/p.mkkv!
+                pc_sdd_loc = MongrelKVPageCache(immutable_page_cache=True)
+                s_tgt, _, _ = pc_sdd_loc.load_verified_summary(
+                    str(sym_target / "p.mkkv"), tenant_id="tsdd"
+                )
+                pc_sdd_loc.load_verified_summary(
+                    str(sym_target / "p.mkkv"), tenant_id="tsdd"
+                )
+                s_unrel, _, _ = pc_sdd_loc.load_verified_summary(
+                    str(sym_base / "p.mkkv"), tenant_id="tsdd"
+                )
+                pc_sdd_loc.load_verified_summary(
+                    str(sym_base / "p.mkkv"), tenant_id="tsdd"
+                )
+                self.assertEqual(len(pc_sdd_loc._pinned_sources), 2)
+                pc_sdd_loc.invalidate_path(
+                    str(sym_link) + "/../p.mkkv", tenant_id="tsdd"
+                )
+                self.assertEqual(len(pc_sdd_loc._pinned_sources), 1)
+                self.assertIsNone(
+                    pc_sdd_loc._load_pinned_blob_fallback("tsdd", s_tgt.sha256, s_tgt.crc32)
+                )
+                self.assertEqual(
+                    pc_sdd_loc._load_pinned_blob_fallback("tsdd", s_unrel.sha256, s_unrel.crc32),
+                    blob,
+                )
+                # Confined: allowed_dir=alias/.. with leaf p.mkkv preserves sym_base/p.mkkv!
+                pc_sdd_conf = MongrelKVPageCache(immutable_page_cache=True)
+                pc_sdd_conf.load_verified_summary(
+                    "p.mkkv", allowed_dir=sym_target, tenant_id="tsdd"
+                )
+                pc_sdd_conf.load_verified_summary(
+                    "p.mkkv", allowed_dir=sym_target, tenant_id="tsdd"
+                )
+                pc_sdd_conf.load_verified_summary(
+                    "p.mkkv", allowed_dir=sym_base, tenant_id="tsdd"
+                )
+                pc_sdd_conf.load_verified_summary(
+                    "p.mkkv", allowed_dir=sym_base, tenant_id="tsdd"
+                )
+                self.assertEqual(len(pc_sdd_conf._pinned_sources), 2)
+                pc_sdd_conf.invalidate_path(
+                    "p.mkkv", allowed_dir=str(sym_link) + "/..", tenant_id="tsdd"
+                )
+                self.assertEqual(len(pc_sdd_conf._pinned_sources), 1)
+                self.assertIsNone(
+                    pc_sdd_conf._load_pinned_blob_fallback("tsdd", s_tgt.sha256, s_tgt.crc32)
+                )
+                self.assertEqual(
+                    pc_sdd_conf._load_pinned_blob_fallback("tsdd", s_unrel.sha256, s_unrel.crc32),
+                    blob,
+                )
+            finally:
+                os.chdir(old_cwd)
+
+            # 7. R2-4: _pinned_sources retains ONLY path strings with exact UTF-8 byte accounting.
+            pc_pin = MongrelKVPageCache(immutable_page_cache=True)
+            sp, _, _ = pc_pin.load_verified_summary("iso.mkkv", allowed_dir=root, tenant_id="tpin")
+            pc_pin.load_verified_summary("iso.mkkv", allowed_dir=root, tenant_id="tpin")
+            self.assertEqual(len(pc_pin._pinned_sources), 1)
+            stored_rec = next(iter(pc_pin._pinned_sources._entries.values()))[0]
+            self.assertTrue(all(v is None or isinstance(v, str) for v in stored_rec))
+            expected_pin_bytes = (
+                128
+                + len("tpin".encode("utf-8"))
+                + len(sp.sha256.encode("utf-8"))
+                + len(stored_rec[0].encode("utf-8"))
+                + len(stored_rec[2].encode("utf-8"))
+                + len(stored_rec[3].encode("utf-8"))
+                + (len(stored_rec[1].encode("utf-8")) if stored_rec[1] is not None else 0)
+            )
+            self.assertEqual(pc_pin._pinned_sources.total_bytes, expected_pin_bytes)
+
+            # 8. Mixed [MLA, GQA] architecture rejects generic_mla fail-closed in both
+            #    direct hydrate_prompt_cache and prepare_and_hydrate_prompt_cache (before prefill)!
+            class _MixedMlaCountingModel:
+                def __init__(self):
+                    self.layers = [
+                        SimpleNamespace(
+                            self_attn=SimpleNamespace(
+                                kv_lora_rank=512,
+                                qk_rope_head_dim=64,
+                                embed_q=object(),
+                                unembed_out=object(),
+                            )
+                        ),
+                        SimpleNamespace(
+                            layer_type="full_attention",
+                            self_attn=SimpleNamespace(
+                                n_kv_heads=2, head_dim=64, is_sliding=False
+                            ),
+                        ),
+                    ]
+                    self.args = SimpleNamespace()
+                    self.calls = 0
+
+                def make_cache(self):
+                    return [KVCache(), KVCache()]
+
+                def __call__(self, inputs, cache=None):
+                    self.calls += 1
+                    return mx.zeros((1, int(inputs.shape[1]), 16), dtype=mx.float32)
+
+            mixed_mla_model = _MixedMlaCountingModel()
+            k_mla_1 = rng.standard_normal((2, 1, 576)).astype(np.float32) * 0.2
+            mla_b1 = encode_mkkv_v2(
+                scope="generic_mla",
+                n_tokens=2,
+                layers_kv={0: (k_mla_1, None)},
+                layer_quants={0: KvQuantKind.MLA_INT4_G32_FWHT_B512},
+                n_kv_heads=1,
+            )
+            with self.assertRaises(MongrelKVCompatibilityError):
+                hydrate_prompt_cache(
+                    mixed_mla_model, [KVCache(), KVCache()], parse_mkkv(mla_b1), dtype=mx.float32
+                )
+            with self.assertRaises(MongrelKVCompatibilityError):
+                prepare_and_hydrate_prompt_cache(
+                    mixed_mla_model,
+                    [1, 2, 3, 4],
+                    parse_mkkv(mla_b1),
+                    pos_offset=2,
+                    dtype=mx.float32,
+                )
+            self.assertEqual(mixed_mla_model.calls, 0)
 
 
 if __name__ == "__main__":
