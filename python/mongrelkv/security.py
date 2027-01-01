@@ -2000,9 +2000,42 @@ def resolve_max_decoded_bytes(max_decoded_bytes: Optional[int] = None) -> int:
     )
 
 
-def _format_ceiling_error(msg: str, override_hint: Optional[str]) -> str:
+def _blob_limit_override_hint(required_bytes: Optional[int] = None) -> str:
+    if required_bytes is not None:
+        if required_bytes > _MAX_CONFIGURABLE_BYTE_LIMIT:
+            return f"exceeds hard maximum {_MAX_CONFIGURABLE_BYTE_LIMIT} bytes"
+        return (
+            f"set MONGRELKV_MAX_BLOB_BYTES to at least {required_bytes} "
+            f"or pass max_blob_bytes={required_bytes} to override"
+        )
+    return _BLOB_LIMIT_OVERRIDE_HINT
+
+
+def _decoded_limit_override_hint(required_bytes: Optional[int] = None) -> str:
+    if required_bytes is not None:
+        if required_bytes > _MAX_CONFIGURABLE_BYTE_LIMIT:
+            return f"exceeds hard maximum {_MAX_CONFIGURABLE_BYTE_LIMIT} bytes"
+        return (
+            f"set MONGRELKV_MAX_DECODED_BYTES to at least {required_bytes} "
+            f"or pass max_decoded_bytes={required_bytes} to override"
+        )
+    return _DECODED_LIMIT_OVERRIDE_HINT
+
+
+def _format_ceiling_error(
+    msg: str,
+    override_hint: Optional[Union[str, Any]],
+    *,
+    required_bytes: Optional[int] = None,
+) -> str:
     if override_hint:
-        return f"{msg} ({override_hint})"
+        hint = (
+            override_hint(required_bytes)
+            if callable(override_hint)
+            else override_hint
+        )
+        if hint:
+            return f"{msg} ({hint})"
     return msg
 
 
@@ -2018,10 +2051,16 @@ def _read_fd_bounded_regular(
         if not stat.S_ISREG(st.st_mode):
             raise MongrelKVSecurityError(f"Path is not a regular file: {label}")
         if st.st_size > max_bytes:
+            hint = (
+                _blob_limit_override_hint(st.st_size)
+                if override_hint == _BLOB_LIMIT_OVERRIDE_HINT
+                else override_hint
+            )
             raise MongrelKVValidationError(
                 _format_ceiling_error(
                     f"File {label} size {st.st_size} exceeds {max_bytes}-byte ceiling",
-                    override_hint,
+                    hint,
+                    required_bytes=st.st_size,
                 )
             )
         with os.fdopen(fd, "rb") as f:
@@ -2189,7 +2228,9 @@ def resolve_mongrelkv_page_path(
             raise MongrelKVValidationError(
                 _format_ceiling_error(
                     f"MongrelKV page file size {st.st_size} outside [1, {eff_max_blob}]",
-                    _BLOB_LIMIT_OVERRIDE_HINT if st.st_size > eff_max_blob else None,
+                    _blob_limit_override_hint(st.st_size)
+                    if st.st_size > eff_max_blob
+                    else None,
                 )
             )
         return display_path

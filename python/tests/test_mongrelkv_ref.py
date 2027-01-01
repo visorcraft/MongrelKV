@@ -2242,9 +2242,26 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
 
         parsed = parse_mkkv(blob, decode_tensors=False, validate_numeric=True)
         self.assertEqual(parsed.n_tokens, 4004)
+        import re
+
+        expected_4k_fp32 = 10 * 4004 * 4 * 512 * 2 * 4
         with self.assertRaises(MongrelKVValidationError) as ctx_dec:
             parse_mkkv(blob, decode_tensors=False, max_decoded_bytes=256 * 1024 * 1024)
-        self.assertIn("MONGRELKV_MAX_DECODED_BYTES", str(ctx_dec.exception))
+        msg_dec = str(ctx_dec.exception)
+        self.assertNotIn("328007680", msg_dec)
+        m_dec = re.search(
+            r"set MONGRELKV_MAX_DECODED_BYTES to at least (\d+) or pass max_decoded_bytes=(\d+)",
+            msg_dec,
+        )
+        self.assertIsNotNone(m_dec, msg_dec)
+        assert m_dec is not None
+        self.assertEqual(int(m_dec.group(1)), expected_4k_fp32)
+        self.assertEqual(int(m_dec.group(2)), expected_4k_fp32)
+        with patch.dict(
+            os.environ, {"MONGRELKV_MAX_DECODED_BYTES": m_dec.group(1)}
+        ):
+            retried = parse_mkkv(blob, decode_tensors=False, validate_numeric=False)
+            self.assertEqual(retried.n_tokens, 4004)
         with patch.dict(
             os.environ, {"MONGRELKV_MAX_DECODED_BYTES": str(256 * 1024 * 1024)}
         ):
@@ -2252,7 +2269,19 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
                 parse_mkkv(blob, decode_tensors=False)
         with self.assertRaises(MongrelKVValidationError) as ctx_blob:
             parse_mkkv(blob, decode_tensors=False, max_blob_bytes=len(blob) - 1)
-        self.assertIn("MONGRELKV_MAX_BLOB_BYTES", str(ctx_blob.exception))
+        m_blob = re.search(
+            r"set MONGRELKV_MAX_BLOB_BYTES to at least (\d+) or pass max_blob_bytes=(\d+)",
+            str(ctx_blob.exception),
+        )
+        self.assertIsNotNone(m_blob, str(ctx_blob.exception))
+        assert m_blob is not None
+        self.assertEqual(int(m_blob.group(1)), len(blob))
+        self.assertEqual(int(m_blob.group(2)), len(blob))
+        with patch.dict(os.environ, {"MONGRELKV_MAX_BLOB_BYTES": m_blob.group(1)}):
+            self.assertEqual(
+                parse_mkkv(blob, decode_tensors=False, validate_numeric=False).n_tokens,
+                4004,
+            )
         for bad in ("", "0", "-1", "+1024", " 1024 ", "100MB", "abc", str((1 << 40) + 1)):
             with patch.dict(os.environ, {"MONGRELKV_MAX_BLOB_BYTES": bad}):
                 with self.assertRaises(MongrelKVValidationError):

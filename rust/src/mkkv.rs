@@ -85,6 +85,26 @@ fn resolve_positive_env_byte_limit(
     }
 }
 
+fn format_blob_ceiling_hint(required_bytes: usize) -> String {
+    if required_bytes > HARD_MAX_MKKV_BLOB_BYTES {
+        format!("exceeds hard maximum {HARD_MAX_MKKV_BLOB_BYTES} bytes")
+    } else {
+        format!(
+            "set MONGRELKV_MAX_BLOB_BYTES to at least {required_bytes} or pass max_blob_bytes={required_bytes} via *_with_limits to override"
+        )
+    }
+}
+
+fn format_decoded_ceiling_hint(required_bytes: usize) -> String {
+    if required_bytes > HARD_MAX_MKKV_DECODED_BYTES {
+        format!("exceeds hard maximum {HARD_MAX_MKKV_DECODED_BYTES} bytes")
+    } else {
+        format!(
+            "set MONGRELKV_MAX_DECODED_BYTES to at least {required_bytes} or pass max_decoded_bytes={required_bytes} via *_with_limits to override"
+        )
+    }
+}
+
 /// Resolve the effective `MKKV` blob ceiling (`MONGRELKV_MAX_BLOB_BYTES` > `MAX_MKKV_BLOB_BYTES`, fail closed).
 pub fn resolve_max_mkkv_blob_bytes() -> Result<usize> {
     resolve_positive_env_byte_limit(
@@ -603,7 +623,8 @@ fn validate_mkkv_page_with_max_decoded(
     let decoded_bytes = page.decoded_f32_bytes()?;
     if decoded_bytes > max_decoded_bytes {
         return Err(Error::Validation(format!(
-            "MKKV expanded FP32 size {decoded_bytes} bytes exceeds limit {max_decoded_bytes} (set MONGRELKV_MAX_DECODED_BYTES or use *_with_limits to override)"
+            "MKKV expanded FP32 size {decoded_bytes} bytes exceeds limit {max_decoded_bytes} ({})",
+            format_decoded_ceiling_hint(decoded_bytes)
         )));
     }
 
@@ -985,7 +1006,8 @@ pub fn encode_mkkv_v1_with_limits(
     }
     if total > max_blob_bytes {
         return Err(Error::Validation(format!(
-            "MKKV v1 blob size {total} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES or use encode_mkkv_v1_with_limits to override)"
+            "MKKV v1 blob size {total} exceeds limit {max_blob_bytes} ({})",
+            format_blob_ceiling_hint(total)
         )));
     }
     let mut out = Vec::with_capacity(total);
@@ -1071,7 +1093,8 @@ pub fn encode_mkkv_v2_with_limits(
     }
     if total > max_blob_bytes {
         return Err(Error::Validation(format!(
-            "MKKV v2 blob size {total} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES or use encode_mkkv_v2_with_limits to override)"
+            "MKKV v2 blob size {total} exceeds limit {max_blob_bytes} ({})",
+            format_blob_ceiling_hint(total)
         )));
     }
     let mut out = Vec::with_capacity(total);
@@ -1146,8 +1169,9 @@ pub fn decode_mkkv_with_limits(
     }
     if bytes.len() > max_blob_bytes {
         return Err(Error::Validation(format!(
-            "MKKV blob length {} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES or use decode_mkkv_with_limits to override)",
-            bytes.len()
+            "MKKV blob length {} exceeds limit {max_blob_bytes} ({})",
+            bytes.len(),
+            format_blob_ceiling_hint(bytes.len())
         )));
     }
     if bytes.len() < MKKV_HEADER_BYTES {
@@ -1225,7 +1249,7 @@ pub fn decode_mkkv_with_limits(
     };
 
     let plane_bytes = if is_mla { 4usize } else { 8usize };
-    let check_expanded_budget = |expanded_fp32_bytes: &mut usize, head_dim: u16| -> Result<()> {
+    let add_expanded_budget = |expanded_fp32_bytes: &mut usize, head_dim: u16| -> Result<()> {
         let n_el = (n_tokens as usize)
             .checked_mul(n_kv_heads as usize)
             .and_then(|v| v.checked_mul(head_dim as usize))
@@ -1236,10 +1260,13 @@ pub fn decode_mkkv_with_limits(
         *expanded_fp32_bytes = expanded_fp32_bytes
             .checked_add(layer_fp32)
             .ok_or_else(|| Error::Validation("MKKV total expanded FP32 overflow".into()))?;
-        if *expanded_fp32_bytes > max_decoded_bytes {
+        Ok(())
+    };
+    let enforce_expanded_budget = |expanded_fp32_bytes: usize| -> Result<()> {
+        if expanded_fp32_bytes > max_decoded_bytes {
             return Err(Error::Validation(format!(
-                "MKKV expanded FP32 size {} exceeds limit {max_decoded_bytes} (set MONGRELKV_MAX_DECODED_BYTES or use decode_mkkv_with_limits to override)",
-                *expanded_fp32_bytes
+                "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} ({})",
+                format_decoded_ceiling_hint(expanded_fp32_bytes)
             )));
         }
         Ok(())
@@ -1360,7 +1387,7 @@ pub fn decode_mkkv_with_limits(
                         "MKKV layer {layer_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_v_dlen}/{exp_slen}/{exp_v_slen})"
                     )));
                 }
-                check_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
+                add_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
                 pos = desc_end;
 
                 let k_span = advance_slice(&mut pos, k_len, "k_data")?;
@@ -1384,6 +1411,7 @@ pub fn decode_mkkv_with_limits(
                     bytes.len() - pos
                 )));
             }
+            enforce_expanded_budget(expanded_fp32_bytes)?;
             // Pass 2: allocate/copy layer payload slices ONLY AFTER aggregate expanded budget passes.
             let mut layers = Vec::with_capacity(n_layers);
             for sp in specs {
@@ -1515,7 +1543,7 @@ pub fn decode_mkkv_with_limits(
                         "MKKV v2 layer {layer_id} descriptor lengths ({k_len}/{v_len}/{ks_len}/{vs_len}) != expected ({exp_dlen}/{exp_v_dlen}/{exp_slen}/{exp_v_slen})"
                     )));
                 }
-                check_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
+                add_expanded_budget(&mut expanded_fp32_bytes, head_dim)?;
                 pos = desc_end;
 
                 let k_span = advance_slice(&mut pos, k_len, "k_data")?;
@@ -1539,6 +1567,7 @@ pub fn decode_mkkv_with_limits(
                     bytes.len() - pos
                 )));
             }
+            enforce_expanded_budget(expanded_fp32_bytes)?;
             // Pass 2: allocate/copy layer payload slices ONLY AFTER aggregate expanded budget passes.
             let mut layers = Vec::with_capacity(n_layers);
             for sp in specs {
