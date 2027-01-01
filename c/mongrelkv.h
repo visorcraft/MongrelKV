@@ -793,6 +793,7 @@ MK_API void mk_confined_bundle_free(mk_confined_bundle_t *bundle);
     ((defined(__clang__) && __clang_major__ >= 7) || \
      (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 6))
 #define MK_HAS_X86_SHANI_DISPATCH 1
+#include <cpuid.h>
 #include <immintrin.h>
 #else
 #define MK_HAS_X86_SHANI_DISPATCH 0
@@ -1483,7 +1484,18 @@ static int mk_cpu_has_shani(void) {
     if (v >= 0) {
         return v;
     }
-    v = (__builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1")) ? 1 : 0;
+    unsigned int eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    v = 0;
+    if (__get_cpuid(0u, &eax, &ebx, &ecx, &edx) != 0 && eax >= 7u) {
+        unsigned int e1a = 0u, e1b = 0u, e1c = 0u, e1d = 0u;
+        unsigned int e7a = 0u, e7b = 0u, e7c = 0u, e7d = 0u;
+        if (__get_cpuid(1u, &e1a, &e1b, &e1c, &e1d) != 0 &&
+            (e1c & (1u << 19)) != 0u && /* SSE4.1 */
+            __get_cpuid_count(7u, 0u, &e7a, &e7b, &e7c, &e7d) != 0 &&
+            (e7b & (1u << 29)) != 0u) { /* SHA-NI */
+            v = 1;
+        }
+    }
     __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     return v;
 #endif
