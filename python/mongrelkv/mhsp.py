@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Qwen4 hybrid recurrent-state (MHSP v1/v2) binary codec."""
+"""Qwen4 hybrid recurrent-state (MHSP v1/v2/v3) binary codec."""
 
 from __future__ import annotations
 
@@ -15,13 +15,18 @@ import numpy as np
 
 from .security import (
     HYBRID_ENVELOPE_BYTES,
+    HYBRID_FINGERPRINT_BYTES,
+    HYBRID_STATE_PAGE_VERSION_V3,
+    MAX_HYBRID_DECODED_BYTES,
     MAX_HYBRID_PAGE_BYTES,
     MHSP_MAGIC,
     HybridEnvelope,
     HybridRecurrentQuant,
+    MongrelKVSecurityError,
     MongrelKVValidationError,
     _BinaryReader,
     _checked_hybrid_byte_len,
+    _normalize_hex_digest,
     _pack_finite_f32,
     dequantize_recurrent_state,
     quantize_recurrent_state,
@@ -99,12 +104,23 @@ except ImportError:  # pragma: no cover - compare_codec.py loads mhsp.py against
 
 MHSP_FIXED_HEADER_FMT = "<18IBBBB"
 MHSP_FIXED_HEADER_BYTES = struct.calcsize(MHSP_FIXED_HEADER_FMT)  # 76
+MHSP_MM_EXT_FMT = "<i3HBB32s"
+MHSP_MM_EXT_BYTES = struct.calcsize(MHSP_MM_EXT_FMT)  # 44
+MHSP_V1_V2_HEADER_BYTES = HYBRID_ENVELOPE_BYTES + MHSP_FIXED_HEADER_BYTES  # 228
+MHSP_V3_HEADER_BYTES = (
+    HYBRID_ENVELOPE_BYTES + MHSP_FIXED_HEADER_BYTES + MHSP_MM_EXT_BYTES
+)  # 272
 MHSP_LAYER_ROW_FMT = "<HBBIII"
 MHSP_LAYER_ROW_BYTES = struct.calcsize(MHSP_LAYER_ROW_FMT)  # 16
 MHSP_INDEXER_RING_ENTRIES = 64
 MHSP_MAX_PLE_NGRAM = 64
 MHSP_MAX_LAYERS_NO_MTP = 65536
 MHSP_MAX_LAYERS_WITH_MTP = 65535
+
+MHSP_MM_FLAG_HAS_MEDIA = 0x01
+MHSP_MM_FLAG_HAS_CANVAS_MROPE = 0x02
+MHSP_MM_FLAGS_KNOWN_MASK = MHSP_MM_FLAG_HAS_MEDIA | MHSP_MM_FLAG_HAS_CANVAS_MROPE
+MHSP_MAX_IMAGES = 16
 
 MHSP_PRESENCE_KV = 0b0001
 MHSP_PRESENCE_INDEXER = 0b0010
@@ -181,7 +197,9 @@ class Qwen4Header:
 
     def gdn_state_elements(self) -> int:
         return _checked_hybrid_byte_len(
-            (self.gdn_nv, self.gdn_dk, self.gdn_dv), "MHSP GDN state elements"
+            (self.gdn_nv, self.gdn_dk, self.gdn_dv),
+            "MHSP GDN state elements",
+            limit=MAX_HYBRID_DECODED_BYTES // 4,
         )
 
     def ple_conv_elements(self) -> int:
@@ -205,6 +223,7 @@ class Qwen4Header:
         return _checked_hybrid_byte_len(
             (n_pos, self.n_kv_heads, self.head_dim, 4),
             "MHSP materialized FP32 KV tensor bytes",
+            limit=MAX_HYBRID_DECODED_BYTES,
         )
 
     def indexer_ring_elements(self) -> int:
@@ -329,6 +348,159 @@ class Qwen4Header:
 
 
 @dataclass(frozen=True)
+class MhspMultimodalExt:
+    """Additive 44-byte MHSP v3 multimodal extension block ([228..272))."""
+
+    mrope_delta: int = 0
+    mrope_sec: Tuple[int, int, int] = (0, 0, 0)
+    mm_flags: int = 0
+    next_image_idx: int = 0
+    media_digest: bytes = b"\x00" * HYBRID_FINGERPRINT_BYTES
+
+    @property
+    def has_media(self) -> bool:
+        return bool(self.mm_flags & MHSP_MM_FLAG_HAS_MEDIA)
+
+    @property
+    def has_canvas_mrope(self) -> bool:
+        return bool(self.mm_flags & MHSP_MM_FLAG_HAS_CANVAS_MROPE)
+
+    def validate(self, n_pos: int, tmax: int, head_dim: int) -> None:
+        for name, val in (
+            ("mrope_delta", self.mrope_delta),
+            ("mm_flags", self.mm_flags),
+            ("next_image_idx", self.next_image_idx),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int):
+                raise MongrelKVValidationError(
+                    f"MHSP v3 header {name} must be an integer, got {val!r}"
+                )
+        if self.mrope_delta < -(1 << 31) or self.mrope_delta > (1 << 31) - 1:
+            raise MongrelKVValidationError(
+                f"MHSP v3 header mrope_delta {self.mrope_delta} out of int32 range"
+            )
+        if self.mm_flags < 0 or self.mm_flags > 0xFF:
+            raise MongrelKVValidationError(
+                f"MHSP v3 mm_flags {self.mm_flags} out of uint8 range"
+            )
+        if self.mm_flags & ~MHSP_MM_FLAGS_KNOWN_MASK:
+            raise MongrelKVValidationError(
+                f"MHSP v3 mm_flags has reserved flag bits set (mm_flags=0x{self.mm_flags:02x})"
+            )
+        if not isinstance(self.mrope_sec, tuple) or len(self.mrope_sec) != 3:
+            raise MongrelKVValidationError(
+                f"MHSP v3 header mrope_sec must be a 3-tuple of uint16, got {self.mrope_sec!r}"
+            )
+        for idx, s in enumerate(self.mrope_sec):
+            if isinstance(s, bool) or not isinstance(s, int) or s < 0 or s > 0xFFFF:
+                raise MongrelKVValidationError(
+                    f"MHSP v3 header mrope_sec[{idx}]={s!r} out of uint16 range"
+                )
+        if self.next_image_idx < 0 or self.next_image_idx > MHSP_MAX_IMAGES:
+            raise MongrelKVValidationError(
+                f"MHSP v3 header next_image_idx ({self.next_image_idx}) exceeds maximum {MHSP_MAX_IMAGES}"
+            )
+        if (
+            not isinstance(self.media_digest, bytes)
+            or len(self.media_digest) != HYBRID_FINGERPRINT_BYTES
+        ):
+            raise MongrelKVValidationError(
+                f"MHSP v3 header media_digest must be {HYBRID_FINGERPRINT_BYTES} raw bytes"
+            )
+
+        digest_nonzero = any(b != 0 for b in self.media_digest)
+        if self.has_media:
+            if self.next_image_idx == 0:
+                raise MongrelKVValidationError(
+                    "MHSP v3 header HAS_MEDIA requires next_image_idx in 1..=16"
+                )
+            if not digest_nonzero:
+                raise MongrelKVValidationError(
+                    "MHSP v3 header HAS_MEDIA requires non-zero media_digest"
+                )
+        else:
+            if self.next_image_idx != 0:
+                raise MongrelKVValidationError(
+                    f"MHSP v3 header next_image_idx ({self.next_image_idx}) must be 0 when HAS_MEDIA is clear"
+                )
+            if digest_nonzero:
+                raise MongrelKVValidationError(
+                    "MHSP v3 header media_digest must be all-zero when HAS_MEDIA is clear"
+                )
+
+        if self.has_canvas_mrope:
+            if self.mrope_delta < -n_pos or self.mrope_delta > tmax:
+                raise MongrelKVValidationError(
+                    f"MHSP v3 header mrope_delta ({self.mrope_delta}) outside [{-n_pos}, {tmax}]"
+                )
+            if any(s <= 0 for s in self.mrope_sec):
+                raise MongrelKVValidationError(
+                    f"MHSP v3 header HAS_CANVAS_MROPE requires non-zero mrope_sec sections (got {self.mrope_sec!r})"
+                )
+            if 2 * sum(self.mrope_sec) > head_dim:
+                raise MongrelKVValidationError(
+                    f"MHSP v3 header 2 * sum(mrope_sec) ({2 * sum(self.mrope_sec)}) exceeds head_dim ({head_dim})"
+                )
+        else:
+            if self.mrope_delta != 0:
+                raise MongrelKVValidationError(
+                    f"MHSP v3 header mrope_delta ({self.mrope_delta}) must be 0 when HAS_CANVAS_MROPE is clear"
+                )
+            if self.mrope_sec != (0, 0, 0):
+                raise MongrelKVValidationError(
+                    f"MHSP v3 header mrope_sec ({self.mrope_sec!r}) must be (0, 0, 0) when HAS_CANVAS_MROPE is clear"
+                )
+
+    def encode(self, n_pos: int, tmax: int, head_dim: int) -> bytes:
+        self.validate(n_pos, tmax, head_dim)
+        return struct.pack(
+            MHSP_MM_EXT_FMT,
+            self.mrope_delta,
+            self.mrope_sec[0],
+            self.mrope_sec[1],
+            self.mrope_sec[2],
+            self.mm_flags,
+            self.next_image_idx,
+            self.media_digest,
+        )
+
+    @classmethod
+    def decode(
+        cls,
+        data: Union[bytes, bytearray, memoryview],
+        n_pos: int,
+        tmax: int,
+        head_dim: int,
+    ) -> "MhspMultimodalExt":
+        if len(data) != MHSP_MM_EXT_BYTES:
+            raise MongrelKVValidationError(
+                f"MHSP v3 multimodal extension must be {MHSP_MM_EXT_BYTES} bytes, got {len(data)}"
+            )
+        delta, s0, s1, s2, mm_flags, next_img, digest = struct.unpack(
+            MHSP_MM_EXT_FMT, data
+        )
+        ext = cls(
+            mrope_delta=delta,
+            mrope_sec=(s0, s1, s2),
+            mm_flags=mm_flags,
+            next_image_idx=next_img,
+            media_digest=digest,
+        )
+        ext.validate(n_pos, tmax, head_dim)
+        return ext
+
+    def verify_media_digest(self, expected_media_digest: Union[str, bytes]) -> None:
+        """Constant-time verification of media_digest; fails closed if HAS_MEDIA is clear."""
+        if not self.has_media:
+            raise MongrelKVSecurityError(
+                "MHSP v3 page does not carry HAS_MEDIA media_digest"
+            )
+        want = _normalize_hex_digest(expected_media_digest, "expected_media_digest")
+        if not hmac.compare_digest(self.media_digest.hex(), want):
+            raise MongrelKVSecurityError("MHSP v3 media_digest mismatch")
+
+
+@dataclass(frozen=True)
 class Qwen4LayerRow:
     layer_id: int
     layer_type: int
@@ -418,7 +590,7 @@ class Qwen4LayerState:
 
 @dataclass(frozen=True)
 class Qwen4StatePage:
-    """Validated MHSP v1/v2 page with GDN recurrent state restored to FP32 or raw wire bytes."""
+    """Validated MHSP v1/v2/v3 page with GDN recurrent state restored to FP32 or raw wire bytes."""
 
     envelope: HybridEnvelope
     header: Qwen4Header
@@ -427,6 +599,7 @@ class Qwen4StatePage:
     tok_hist: np.ndarray  # [n_pos] int32
     last_h_nextn: np.ndarray  # [hc, hidden] FP32 (empty if tensors_decoded=False)
     tensors_decoded: bool = True
+    multimodal: Optional[MhspMultimodalExt] = None
 
     @property
     def magic(self) -> bytes:
@@ -461,6 +634,17 @@ class Qwen4StatePage:
             if self.envelope.magic != MHSP_MAGIC:
                 raise MongrelKVValidationError("MHSP envelope magic mismatch")
             self.header.validate()
+            if (
+                self.envelope.version == HYBRID_STATE_PAGE_VERSION_V3
+                and self.multimodal is None
+            ):
+                raise MongrelKVValidationError(
+                    "MHSP v3 header requires multimodal extension block"
+                )
+            if self.multimodal is not None:
+                self.multimodal.validate(
+                    self.envelope.n_pos, self.envelope.tmax, self.header.head_dim
+                )
         expected_rows = self.header.n_layers + self.header.has_mtp
         if len(self.layers) != expected_rows:
             raise MongrelKVValidationError(
@@ -696,14 +880,21 @@ def encode_mhsp(
     page: Qwen4StatePage,
     quant: HybridRecurrentQuant = HybridRecurrentQuant.FP32,
 ) -> bytes:
-    """Serialize a validated `Qwen4StatePage` to MHSP v1 (`FP32`) or v2 (`INT8_G32`/`BF16`)."""
+    """Serialize a validated `Qwen4StatePage` to MHSP v1/v2 (`multimodal=None`) or v3 (`multimodal!=None`)."""
     if not page.tensors_decoded:
         raise MongrelKVValidationError(
             "Cannot encode metadata-only MHSP page parsed with decode_tensors=False"
         )
     page.validate()
     family_header = page.header.encode()
-    header_bytes = HYBRID_ENVELOPE_BYTES + len(family_header)
+    if page.multimodal is not None:
+        mm_ext_bytes = page.multimodal.encode(
+            page.envelope.n_pos, page.envelope.tmax, page.header.head_dim
+        )
+        header_bytes = MHSP_V3_HEADER_BYTES
+    else:
+        mm_ext_bytes = b""
+        header_bytes = MHSP_V1_V2_HEADER_BYTES
 
     # Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating payload buffers.
     n_pos = page.envelope.n_pos
@@ -711,7 +902,9 @@ def encode_mhsp(
         (2, page.header.kv_tensor_bytes(n_pos)), "MHSP KV wire pair"
     )
     kv_fp32_pair = _checked_hybrid_byte_len(
-        (2, page.header.kv_f32_bytes(n_pos)), "MHSP KV FP32 pair"
+        (2, page.header.kv_f32_bytes(n_pos)),
+        "MHSP KV FP32 pair",
+        limit=MAX_HYBRID_DECODED_BYTES,
     )
     ring_b = _checked_hybrid_byte_len(
         (page.header.indexer_ring_elements(), 4), "MHSP indexer ring bytes"
@@ -722,7 +915,9 @@ def encode_mhsp(
     state_el = page.header.gdn_state_elements()
     wire_state_b = quant.encoded_byte_len(state_el, "MHSP GDN state")
     fp32_state_b = _checked_hybrid_byte_len(
-        (state_el, 4), "MHSP expanded FP32 GDN state"
+        (state_el, 4),
+        "MHSP expanded FP32 GDN state",
+        limit=MAX_HYBRID_DECODED_BYTES,
     )
     ple_b = _checked_hybrid_byte_len(
         (page.header.ple_conv_elements(), 4), "MHSP PLE conv bytes"
@@ -760,9 +955,9 @@ def encode_mhsp(
             f"MHSP page {total} bytes exceeds {MAX_HYBRID_PAGE_BYTES}"
         )
     expanded_total = header_bytes + row_table_b + expanded_body + tail_b
-    if expanded_total > MAX_HYBRID_PAGE_BYTES:
+    if expanded_total > MAX_HYBRID_DECODED_BYTES:
         raise MongrelKVValidationError(
-            f"MHSP materialized FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
+            f"MHSP materialized FP32 size {expanded_total} exceeds {MAX_HYBRID_DECODED_BYTES}"
         )
 
     # Keep exact immutable `bytes` (and 1D C-contiguous byte views over exact `bytes`)
@@ -820,7 +1015,11 @@ def encode_mhsp(
 
     env = HybridEnvelope(
         magic=MHSP_MAGIC,
-        version=quant.wire_version,
+        version=(
+            HYBRID_STATE_PAGE_VERSION_V3
+            if page.multimodal is not None
+            else quant.wire_version
+        ),
         flags=quant.wire_flags,
         header_bytes=header_bytes,
         payload_bytes=payload_bytes,
@@ -831,6 +1030,8 @@ def encode_mhsp(
         adapter_fingerprint=page.envelope.adapter_fingerprint,
         prefix_token_sha256=page.envelope.prefix_token_sha256,
     )
+    if mm_ext_bytes:
+        return b"".join((env.encode(), family_header, mm_ext_bytes, *chunks))
     return b"".join((env.encode(), family_header, *chunks))
 
 
@@ -841,16 +1042,16 @@ def parse_mhsp(
     decode_recurrent_states: bool = True,
     validate_numeric: bool = True,
 ) -> Qwen4StatePage:
-    """Strictly parse an MHSP v1 or v2 page.
+    """Strictly parse an MHSP v1, v2, or v3 page.
 
     - Default (`decode_tensors=True, decode_recurrent_states=True`): restores GDN
       recurrent states once to FP32 and parses all tensors.
-    - `decode_tensors=False`: validates envelope, header, layer table, exact payload
-      framing, 256 MiB expanded FP32 decompression-bomb ceiling, `tok_hist` range +
-      SHA-256, and (when `validate_numeric=True`) in-place zero-alloc wire finiteness
-      across all KV/indexer/GDN/PLE/`last_h_nextn` bytes with ZERO FP32 recurrent/KV
-      tensor allocation. Pass `validate_numeric=False` for O(1) framing+`tok_hist`
-      metadata admission.
+    - `decode_tensors=False`: validates envelope, header, optional v3 multimodal
+      extension, layer table, exact payload framing, expanded FP32 decompression-bomb
+      ceiling, `tok_hist` range + SHA-256, and (when `validate_numeric=True`) in-place
+      zero-alloc wire finiteness across all KV/indexer/GDN/PLE/`last_h_nextn` bytes
+      with ZERO FP32 recurrent/KV tensor allocation. Pass `validate_numeric=False` for
+      O(1) framing+`tok_hist` metadata admission.
     - `decode_recurrent_states=False` (with `decode_tensors=True`): exposes zero-copy
       `raw_state_bytes` on each `Qwen4GdnState` (validated in-place when
       `validate_numeric=True`) so GPU engines can upload INT8-G32/BF16 recurrent
@@ -872,7 +1073,21 @@ def parse_mhsp(
     rquant = envelope.recurrent_quant
     family_header_bytes = mv[HYBRID_ENVELOPE_BYTES : envelope.header_bytes]
     payload_bytes = mv[envelope.header_bytes :]
-    header = Qwen4Header.decode(family_header_bytes)
+    if envelope.version == HYBRID_STATE_PAGE_VERSION_V3:
+        if len(family_header_bytes) != MHSP_FIXED_HEADER_BYTES + MHSP_MM_EXT_BYTES:
+            raise MongrelKVValidationError(
+                f"MHSP v3 header block must be {MHSP_FIXED_HEADER_BYTES + MHSP_MM_EXT_BYTES} bytes, got {len(family_header_bytes)}"
+            )
+        header = Qwen4Header.decode(family_header_bytes[:MHSP_FIXED_HEADER_BYTES])
+        multimodal: Optional[MhspMultimodalExt] = MhspMultimodalExt.decode(
+            family_header_bytes[MHSP_FIXED_HEADER_BYTES:],
+            envelope.n_pos,
+            envelope.tmax,
+            header.head_dim,
+        )
+    else:
+        header = Qwen4Header.decode(family_header_bytes)
+        multimodal = None
 
     n_pos = envelope.n_pos
     kv_bytes = header.kv_tensor_bytes(n_pos)
@@ -915,7 +1130,9 @@ def parse_mhsp(
         if row.presence & MHSP_PRESENCE_KV:
             pair = _checked_hybrid_byte_len((2, kv_bytes), "MHSP KV pair bytes")
             pair_f32 = _checked_hybrid_byte_len(
-                (2, kv_f32_bytes), "MHSP materialized FP32 KV pair bytes"
+                (2, kv_f32_bytes),
+                "MHSP materialized FP32 KV pair bytes",
+                limit=MAX_HYBRID_DECODED_BYTES,
             )
             expected_body += pair
             expanded_body += pair_f32
@@ -932,7 +1149,9 @@ def parse_mhsp(
             expanded_body += conv_b
         if row.presence & MHSP_PRESENCE_GDN:
             fp32_b = _checked_hybrid_byte_len(
-                (state_el, 4), "MHSP expanded FP32 GDN state bytes"
+                (state_el, 4),
+                "MHSP expanded FP32 GDN state bytes",
+                limit=MAX_HYBRID_DECODED_BYTES,
             )
             expected_body += state_wire_bytes
             expanded_body += fp32_b
@@ -949,9 +1168,9 @@ def parse_mhsp(
         + tok_hist_bytes
         + nextn_bytes
     )
-    if expanded_total > MAX_HYBRID_PAGE_BYTES:
+    if expanded_total > MAX_HYBRID_DECODED_BYTES:
         raise MongrelKVValidationError(
-            f"MHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
+            f"MHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_DECODED_BYTES}"
         )
 
     kv_shape = (n_pos, header.n_kv_heads, header.head_dim)
@@ -1001,6 +1220,7 @@ def parse_mhsp(
             tok_hist=tok_hist,
             last_h_nextn=np.empty(0, dtype=np.float32),
             tensors_decoded=False,
+            multimodal=multimodal,
         )
         page._validate_inner(check_header_and_rows=False, check_kv_bytes=False)
         return page
@@ -1081,6 +1301,7 @@ def parse_mhsp(
         tok_hist=tok_hist,
         last_h_nextn=last_h_nextn,
         tensors_decoded=True,
+        multimodal=multimodal,
     )
     page._validate_inner(check_header_and_rows=False, check_kv_bytes=False)
     return page

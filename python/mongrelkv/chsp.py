@@ -14,6 +14,7 @@ import numpy as np
 from .security import (
     CHSP_MAGIC,
     HYBRID_ENVELOPE_BYTES,
+    MAX_HYBRID_DECODED_BYTES,
     MAX_HYBRID_PAGE_BYTES,
     HybridEnvelope,
     HybridRecurrentQuant,
@@ -166,6 +167,7 @@ class CascadeHeader:
         return _checked_hybrid_byte_len(
             (self.ssm_n_heads, self.ssm_head_dim, self.ssm_state_size),
             "CHSP SSM elements",
+            limit=MAX_HYBRID_DECODED_BYTES // 4,
         )
 
     def attn_tensor_bytes(self, n_pos: int) -> int:
@@ -178,6 +180,7 @@ class CascadeHeader:
         return _checked_hybrid_byte_len(
             (n_pos, self.n_kv_heads, self.head_dim, 4),
             "CHSP materialized FP32 attention tensor bytes",
+            limit=MAX_HYBRID_DECODED_BYTES,
         )
 
     def validate(self) -> None:
@@ -468,12 +471,16 @@ def encode_chsp(
             f"CHSP page {total} bytes exceeds {MAX_HYBRID_PAGE_BYTES}"
         )
     expanded_mamba_layer = _checked_hybrid_byte_len(
-        (conv_el + ssm_el, 4), "CHSP expanded FP32 mamba layer"
+        (conv_el + ssm_el, 4),
+        "CHSP expanded FP32 mamba layer",
+        limit=MAX_HYBRID_DECODED_BYTES,
     )
     expanded_total = (
         header_bytes
         + _checked_hybrid_byte_len(
-            (page.header.n_mamba, expanded_mamba_layer), "CHSP expanded FP32 mamba"
+            (page.header.n_mamba, expanded_mamba_layer),
+            "CHSP expanded FP32 mamba",
+            limit=MAX_HYBRID_DECODED_BYTES,
         )
         + _checked_hybrid_byte_len(
             (
@@ -482,12 +489,13 @@ def encode_chsp(
                 page.header.attn_f32_tensor_bytes(page.envelope.n_pos),
             ),
             "CHSP materialized FP32 attn",
+            limit=MAX_HYBRID_DECODED_BYTES,
         )
         + last_hidden_bytes
     )
-    if expanded_total > MAX_HYBRID_PAGE_BYTES:
+    if expanded_total > MAX_HYBRID_DECODED_BYTES:
         raise MongrelKVValidationError(
-            f"CHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
+            f"CHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_DECODED_BYTES}"
         )
 
     # Keep exact immutable `bytes` (and 1D C-contiguous byte views over exact `bytes`)
@@ -604,23 +612,28 @@ def parse_chsp(
             f"CHSP payload length {len(payload_bytes)} does not match header geometry ({expected_payload} expected)"
         )
     expanded_mamba_layer = _checked_hybrid_byte_len(
-        (conv_el + ssm_el, 4), "CHSP expanded FP32 mamba layer"
+        (conv_el + ssm_el, 4),
+        "CHSP expanded FP32 mamba layer",
+        limit=MAX_HYBRID_DECODED_BYTES,
     )
     expanded_attn_bytes = _checked_hybrid_byte_len(
         (header.n_attn, 2, header.attn_f32_tensor_bytes(envelope.n_pos)),
         "CHSP materialized FP32 attn bytes",
+        limit=MAX_HYBRID_DECODED_BYTES,
     )
     expanded_total = (
         envelope.header_bytes
         + _checked_hybrid_byte_len(
-            (header.n_mamba, expanded_mamba_layer), "CHSP expanded FP32 mamba"
+            (header.n_mamba, expanded_mamba_layer),
+            "CHSP expanded FP32 mamba",
+            limit=MAX_HYBRID_DECODED_BYTES,
         )
         + expanded_attn_bytes
         + last_hidden_bytes
     )
-    if expanded_total > MAX_HYBRID_PAGE_BYTES:
+    if expanded_total > MAX_HYBRID_DECODED_BYTES:
         raise MongrelKVValidationError(
-            f"CHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_PAGE_BYTES}"
+            f"CHSP expanded FP32 size {expanded_total} exceeds {MAX_HYBRID_DECODED_BYTES}"
         )
 
     r = _BinaryReader(payload_bytes)

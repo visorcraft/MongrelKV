@@ -10,10 +10,11 @@ use std::mem::MaybeUninit;
 
 use crate::{
     hybrid::{
-        checked_byte_len, copy_bytes_to_uninit, detect_hybrid_family, run_tasks_parallel,
-        split_header_payload, validate_hybrid_kv_bytes, write_f32_slice_uninit,
+        checked_byte_len, checked_byte_len_with_limit, copy_bytes_to_uninit, detect_hybrid_family,
+        run_tasks_parallel, split_header_payload, validate_hybrid_kv_bytes, write_f32_slice_uninit,
         write_recurrent_state_uninit, HybridEnvelope, HybridFamily, HybridReader,
-        HybridRecurrentQuant, CHSP_MAGIC, HYBRID_ENVELOPE_BYTES, MAX_HYBRID_PAGE_BYTES,
+        HybridRecurrentQuant, CHSP_MAGIC, HYBRID_ENVELOPE_BYTES, MAX_HYBRID_DECODED_BYTES,
+        MAX_HYBRID_PAGE_BYTES,
     },
     Error, Result,
 };
@@ -130,12 +131,13 @@ impl CascadeHeader {
     }
 
     pub fn ssm_elements(&self) -> Result<usize> {
-        checked_byte_len(
+        checked_byte_len_with_limit(
             &[
                 self.ssm_n_heads as u64,
                 self.ssm_head_dim as u64,
                 self.ssm_state_size as u64,
             ],
+            MAX_HYBRID_DECODED_BYTES / 4,
             "CHSP SSM elements",
         )
     }
@@ -152,13 +154,14 @@ impl CascadeHeader {
     }
 
     pub fn attn_f32_tensor_bytes(&self, n_pos: u32) -> Result<usize> {
-        checked_byte_len(
+        checked_byte_len_with_limit(
             &[
                 n_pos as u64,
                 self.n_kv_heads as u64,
                 self.head_dim as u64,
                 4,
             ],
+            MAX_HYBRID_DECODED_BYTES,
             "CHSP materialized FP32 attention tensor bytes",
         )
     }
@@ -499,25 +502,28 @@ impl CascadeStatePage {
             )));
         }
 
-        let expanded_mamba_layer = checked_byte_len(
+        let expanded_mamba_layer = checked_byte_len_with_limit(
             &[
                 (conv_el as u64)
                     .checked_add(ssm_el as u64)
                     .ok_or_else(|| Error::Validation("CHSP expanded mamba overflow".into()))?,
                 4,
             ],
+            MAX_HYBRID_DECODED_BYTES,
             "CHSP expanded FP32 mamba layer",
         )?;
-        let expanded_mamba = checked_byte_len(
+        let expanded_mamba = checked_byte_len_with_limit(
             &[self.header.n_mamba as u64, expanded_mamba_layer as u64],
+            MAX_HYBRID_DECODED_BYTES,
             "CHSP expanded FP32 mamba bytes",
         )?;
-        let expanded_attn = checked_byte_len(
+        let expanded_attn = checked_byte_len_with_limit(
             &[
                 self.header.n_attn as u64,
                 2,
                 self.header.attn_f32_tensor_bytes(self.envelope.n_pos)? as u64,
             ],
+            MAX_HYBRID_DECODED_BYTES,
             "CHSP materialized FP32 attn bytes",
         )?;
         let expanded_total = header_bytes
@@ -525,9 +531,9 @@ impl CascadeStatePage {
             .and_then(|v| v.checked_add(expanded_attn))
             .and_then(|v| v.checked_add(expanded_last))
             .ok_or_else(|| Error::Validation("CHSP expanded FP32 size overflow".into()))?;
-        if expanded_total > MAX_HYBRID_PAGE_BYTES {
+        if expanded_total > MAX_HYBRID_DECODED_BYTES {
             return Err(Error::Validation(format!(
-                "CHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+                "CHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_DECODED_BYTES} byte ceiling"
             )));
         }
 
@@ -668,34 +674,37 @@ impl CascadeStatePage {
             )));
         }
 
-        let expanded_mamba_layer = checked_byte_len(
+        let expanded_mamba_layer = checked_byte_len_with_limit(
             &[
                 (conv_el as u64)
                     .checked_add(ssm_el as u64)
                     .ok_or_else(|| Error::Validation("CHSP expanded mamba overflow".into()))?,
                 4,
             ],
+            MAX_HYBRID_DECODED_BYTES,
             "CHSP expanded FP32 mamba layer",
         )?;
-        let expanded_attn_bytes = checked_byte_len(
+        let expanded_attn_bytes = checked_byte_len_with_limit(
             &[
                 header.n_attn as u64,
                 2,
                 header.attn_f32_tensor_bytes(envelope.n_pos)? as u64,
             ],
+            MAX_HYBRID_DECODED_BYTES,
             "CHSP materialized FP32 attention payload",
         )?;
         let expanded_total = (envelope.header_bytes as usize)
-            .checked_add(checked_byte_len(
+            .checked_add(checked_byte_len_with_limit(
                 &[header.n_mamba as u64, expanded_mamba_layer as u64],
+                MAX_HYBRID_DECODED_BYTES,
                 "CHSP expanded FP32 mamba payload",
             )?)
             .and_then(|v| v.checked_add(expanded_attn_bytes))
             .and_then(|v| v.checked_add(last_hidden_bytes))
             .ok_or_else(|| Error::Validation("CHSP expanded FP32 size overflow".into()))?;
-        if expanded_total > MAX_HYBRID_PAGE_BYTES {
+        if expanded_total > MAX_HYBRID_DECODED_BYTES {
             return Err(Error::Validation(format!(
-                "CHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+                "CHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_DECODED_BYTES} byte ceiling"
             )));
         }
 

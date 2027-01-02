@@ -13,12 +13,14 @@ use mongrelkv::{
     rebase_rope_keys_f32, rebase_rope_keys_f32_in_place, resolve_confined_path, sha256_bytes,
     sha256_hex, try_compute_prefix_cache_isolation_salt, verify_page_security, CascadeAttnLayer,
     CascadeHeader, CascadeKvType, CascadeMambaLayer, CascadeStatePage, HybridEnvelope,
-    HybridFamily, HybridRecurrentQuant, KvQuantKind, MemoryPageManifest, MkkvLayer, MkkvPage,
-    MongrelKvScope, PageFormat, PageSecurityPolicy, PartialRopeDeltaTable, Qwen4GdnState,
-    Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState, Qwen4StatePage,
-    RopeStyle, BOLT_GLOBAL_HEAD_DIM, BOLT_KV_HEADS, MAX_ROPE_DELTA_POS, MHSP_INDEXER_RING_ENTRIES,
-    MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN,
-    MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV, MKKV_HEADER_BYTES, MKKV_MAX_GENERIC_LAYERS,
+    HybridFamily, HybridRecurrentQuant, KvQuantKind, MemoryPageManifest, MhspMultimodalExt,
+    MkkvLayer, MkkvPage, MongrelKvScope, PageFormat, PageSecurityPolicy, PartialRopeDeltaTable,
+    Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState,
+    Qwen4StatePage, RopeStyle, BOLT_GLOBAL_HEAD_DIM, BOLT_KV_HEADS, HYBRID_STATE_PAGE_VERSION_V3,
+    MAX_HYBRID_DECODED_BYTES, MAX_HYBRID_PAGE_BYTES, MAX_ROPE_DELTA_POS, MHSP_INDEXER_RING_ENTRIES,
+    MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA, MHSP_MAX_IMAGES, MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+    MHSP_MM_FLAG_HAS_MEDIA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER,
+    MHSP_PRESENCE_KV, MHSP_V3_HEADER_BYTES, MKKV_HEADER_BYTES, MKKV_MAX_GENERIC_LAYERS,
     MKKV_V1_LAYER_DESC_BYTES, MKKV_V2_LAYER_DESC_BYTES,
 };
 use serde_json::Value;
@@ -55,7 +57,7 @@ fn conformance_all_positive_vectors_roundtrip_and_match_digests() {
     assert_eq!(vectors["schema_version"], 1);
 
     let pos = vectors["positive"].as_array().expect("positive array");
-    assert_eq!(pos.len(), 15, "expected 15 positive vectors");
+    assert_eq!(pos.len(), 18, "expected 18 positive vectors");
 
     for entry in pos {
         let id = entry["id"].as_str().unwrap();
@@ -196,8 +198,45 @@ fn conformance_all_positive_vectors_roundtrip_and_match_digests() {
                     entry["ple_conv_f32_le_sha256"].as_str().unwrap(),
                     "{id} ple digest"
                 );
-                if rquant == HybridRecurrentQuant::Fp32 {
-                    assert_eq!(page.encode().unwrap(), bytes, "{id} v1 bit-exact roundtrip");
+                if page.envelope.version == HYBRID_STATE_PAGE_VERSION_V3 {
+                    assert_eq!(
+                        page.envelope.header_bytes as usize, MHSP_V3_HEADER_BYTES,
+                        "{id} v3 header_bytes"
+                    );
+                    let ext = page.multimodal.expect("v3 multimodal ext");
+                    assert_eq!(ext.mm_flags, entry["mm_flags"].as_u64().unwrap() as u8);
+                    assert_eq!(
+                        ext.mrope_delta,
+                        entry["mrope_delta"].as_i64().unwrap() as i32
+                    );
+                    let exp_sec: Vec<u16> = entry["mrope_sec"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_u64().unwrap() as u16)
+                        .collect();
+                    assert_eq!(ext.mrope_sec.as_slice(), exp_sec.as_slice());
+                    assert_eq!(
+                        ext.next_image_idx,
+                        entry["next_image_idx"].as_u64().unwrap() as u8
+                    );
+                    assert_eq!(
+                        mongrelkv::security::bytes_to_hex(&ext.media_digest),
+                        entry["media_digest"].as_str().unwrap()
+                    );
+                    assert_eq!(
+                        page.encode_with_quant(rquant).unwrap(),
+                        bytes,
+                        "{id} v3 bit-exact roundtrip"
+                    );
+                } else {
+                    assert!(
+                        page.multimodal.is_none(),
+                        "{id} v1/v2 has no multimodal ext"
+                    );
+                    if rquant == HybridRecurrentQuant::Fp32 {
+                        assert_eq!(page.encode().unwrap(), bytes, "{id} v1 bit-exact roundtrip");
+                    }
                 }
             }
             "CHSP" => {
@@ -325,7 +364,7 @@ fn conformance_all_negative_vectors_fail_closed() {
         serde_json::from_slice(&fs::read(cdir.join("vectors.json")).expect("read vectors.json"))
             .expect("parse vectors.json");
     let negs = vectors["negative"].as_array().expect("negative array");
-    assert_eq!(negs.len(), 38);
+    assert_eq!(negs.len(), 56);
 
     for entry in negs {
         let id = entry["id"].as_str().unwrap();
@@ -771,6 +810,7 @@ fn signed_int4_twos_complement_full_range_and_hybrid_compression_ratios() {
         tok_hist,
         last_h_nextn: vec![0.0; q_hdr.nextn_elements().unwrap()],
         header: q_hdr,
+        multimodal: None,
         layers: q_layers,
     };
     let q_v1 = q_page.encode().unwrap();
@@ -1909,6 +1949,7 @@ fn parallel_direct_buffer_mhsp_chsp_encode_determinism_and_errors() {
     let page = Qwen4StatePage {
         envelope,
         header,
+        multimodal: None,
         layers,
         ple_conv: vec![0.0f32; 3 * 64],
         tok_hist,
@@ -2784,4 +2825,199 @@ fn mkkv_v2_hadamard_fwht_v_mla_roundtrip_negatives_and_heavy_tail_snr() {
         mse_fwht < mse_std * 0.50,
         "MLA576 FWHT MSE ({mse_fwht:.6}) did not beat std int4_g32 ({mse_std:.6}) by >50%"
     );
+}
+
+#[test]
+fn mhsp_v3_multimodal_roundtrip_boundaries_and_caps() {
+    assert_eq!(MAX_HYBRID_PAGE_BYTES, 1024 * 1024 * 1024);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(MAX_HYBRID_DECODED_BYTES, 4 * 1024 * 1024 * 1024);
+    #[cfg(not(target_pointer_width = "64"))]
+    assert_eq!(MAX_HYBRID_DECODED_BYTES, 1024 * 1024 * 1024);
+
+    // Realistic MiniCPM-V-4.7-1B 384x384 prefix boundary: n_pos=73, mrope_delta=-58, mrope_sec=[11,11,10].
+    let n_pos = 73u32;
+    let tmax = 512u32;
+    let header = Qwen4Header {
+        hidden: 32,
+        n_layers: 2,
+        n_qsa: 1,
+        n_gdn: 1,
+        n_kv_heads: 2,
+        head_dim: 64,
+        idx_hd: 16,
+        idx_kpool: 2,
+        ple_index: 1,
+        hc: 1,
+        gdn_nk: 2,
+        gdn_nv: 4,
+        gdn_dk: 16,
+        gdn_dv: 16,
+        gdn_dconv: 4,
+        ple_conv_k: 2,
+        ple_ngram: 1,
+        vocab: 248_320,
+        kv_type: Qwen4KvType::Q8_0,
+        has_mtp: 0,
+        enable_thinking: 0,
+        reserved: 0,
+    };
+    let kv_bytes = header.kv_tensor_bytes(n_pos).unwrap();
+    let tok_hist: Vec<i32> = (0..n_pos).map(|i| 1000 + i as i32).collect();
+    let tok_le: Vec<u8> = tok_hist
+        .iter()
+        .flat_map(|&t| (t as u32).to_le_bytes())
+        .collect();
+    let prefix_sha = sha256_bytes(&tok_le);
+    let media_digest = sha256_bytes(b"TRIPI-MM-MHSP-V3|shapes_384");
+    let ext = MhspMultimodalExt {
+        mrope_delta: -58,
+        mrope_sec: [11, 11, 10],
+        mm_flags: MHSP_MM_FLAG_HAS_MEDIA | MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+        next_image_idx: 1,
+        media_digest,
+    };
+    let base_page = Qwen4StatePage {
+        envelope: HybridEnvelope::new_v3_with_quant(
+            n_pos,
+            tmax,
+            [0x11; 32],
+            [0x22; 32],
+            [0x00; 32],
+            prefix_sha,
+            HybridRecurrentQuant::Fp32,
+        ),
+        header: header.clone(),
+        multimodal: Some(ext),
+        layers: vec![
+            Qwen4LayerState {
+                row: Qwen4LayerRow {
+                    layer_id: 0,
+                    layer_type: MHSP_LAYER_TYPE_QSA,
+                    presence: MHSP_PRESENCE_KV | MHSP_PRESENCE_INDEXER,
+                    pool_stride: 2,
+                    n_pool: n_pos / 2,
+                    reserved: 0,
+                },
+                k_bytes: Some(vec![0u8; kv_bytes]),
+                v_bytes: Some(vec![0u8; kv_bytes]),
+                indexer: Some(Qwen4IndexerState {
+                    ring: vec![0.125f32; MHSP_INDEXER_RING_ENTRIES * 16],
+                    pooled_keys: vec![0.25f32; (n_pos as usize / 2) * 16],
+                }),
+                gdn: None,
+            },
+            Qwen4LayerState {
+                row: Qwen4LayerRow {
+                    layer_id: 1,
+                    layer_type: MHSP_LAYER_TYPE_GDN,
+                    presence: MHSP_PRESENCE_CONV | MHSP_PRESENCE_GDN,
+                    pool_stride: 1,
+                    n_pool: n_pos,
+                    reserved: 0,
+                },
+                k_bytes: None,
+                v_bytes: None,
+                indexer: None,
+                gdn: Some(Qwen4GdnState {
+                    conv_state: Some(vec![0.5f32; header.gdn_conv_elements().unwrap()]),
+                    state: Some(vec![-0.25f32; header.gdn_state_elements().unwrap()]),
+                }),
+            },
+        ],
+        ple_conv: vec![0.0f32; header.ple_conv_elements().unwrap()],
+        tok_hist,
+        last_h_nextn: vec![0.0f32; header.nextn_elements().unwrap()],
+    };
+
+    for (quant, exp_flags) in [
+        (HybridRecurrentQuant::Fp32, 0x0000u16),
+        (HybridRecurrentQuant::Int8Group32, 0x0002u16),
+        (HybridRecurrentQuant::Bf16, 0x0004u16),
+    ] {
+        let w1 = base_page.encode_with_quant_threads(quant, 1).unwrap();
+        let w4 = base_page.encode_with_quant_threads(quant, 4).unwrap();
+        assert_eq!(w1, w4);
+        let dec = Qwen4StatePage::decode(&w1).unwrap();
+        assert_eq!(dec.envelope.version, HYBRID_STATE_PAGE_VERSION_V3);
+        assert_eq!(dec.envelope.flags, exp_flags);
+        assert_eq!(dec.envelope.header_bytes as usize, MHSP_V3_HEADER_BYTES);
+        assert_eq!(dec.recurrent_quant().unwrap(), quant);
+        assert_eq!(dec.multimodal, Some(ext));
+        dec.multimodal
+            .unwrap()
+            .verify_media_digest(&media_digest)
+            .unwrap();
+        let mut wrong_digest = media_digest;
+        wrong_digest[31] ^= 1;
+        assert!(dec
+            .multimodal
+            .unwrap()
+            .verify_media_digest(&wrong_digest)
+            .is_err());
+        // Exact v3 re-encode idempotence
+        assert_eq!(dec.encode_with_quant(quant).unwrap(), w1);
+    }
+
+    // All 4 valid mm_flags combinations (0x00, 0x01, 0x02, 0x03) + exact inclusive bounds
+    let valid_exts = [
+        MhspMultimodalExt::default(),
+        MhspMultimodalExt {
+            mrope_delta: 0,
+            mrope_sec: [0, 0, 0],
+            mm_flags: MHSP_MM_FLAG_HAS_MEDIA,
+            next_image_idx: MHSP_MAX_IMAGES,
+            media_digest,
+        },
+        MhspMultimodalExt {
+            mrope_delta: -(n_pos as i32),
+            mrope_sec: [1, 1, 1],
+            mm_flags: MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+            next_image_idx: 0,
+            media_digest: [0u8; 32],
+        },
+        MhspMultimodalExt {
+            mrope_delta: tmax as i32,
+            mrope_sec: [11, 11, 10],
+            mm_flags: MHSP_MM_FLAG_HAS_MEDIA | MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+            next_image_idx: 2,
+            media_digest,
+        },
+    ];
+    for candidate in valid_exts {
+        let mut p = base_page.clone();
+        p.multimodal = Some(candidate);
+        let wire = p.encode_with_quant(HybridRecurrentQuant::Fp32).unwrap();
+        let dec = Qwen4StatePage::decode(&wire).unwrap();
+        assert_eq!(dec.multimodal, Some(candidate));
+    }
+
+    // Verify v3 envelope without multimodal extension fails closed on validate/encode
+    let mut missing_mm = base_page.clone();
+    missing_mm.multimodal = None;
+    assert!(missing_mm.validate().is_err());
+    assert!(missing_mm.encode().is_err());
+
+    // Verify verify_media_digest fails closed when HAS_MEDIA is clear
+    assert!(MhspMultimodalExt::default()
+        .verify_media_digest(&[0u8; 32])
+        .is_err());
+
+    // Verify extreme i32::MIN / u32::MAX bounds do not panic or wrap
+    let ext_min = MhspMultimodalExt {
+        mrope_delta: i32::MIN,
+        mrope_sec: [11, 11, 10],
+        mm_flags: MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+        next_image_idx: 0,
+        media_digest: [0u8; 32],
+    };
+    assert!(ext_min.validate(n_pos, tmax, 64).is_err());
+    let ext_large_tmax = MhspMultimodalExt {
+        mrope_delta: i32::MAX,
+        mrope_sec: [11, 11, 10],
+        mm_flags: MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+        next_image_idx: 0,
+        media_digest: [0u8; 32],
+    };
+    assert!(ext_large_tmax.validate(n_pos, u32::MAX, 64).is_ok());
 }

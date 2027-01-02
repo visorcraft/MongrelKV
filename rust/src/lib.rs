@@ -4,8 +4,9 @@
 //! - [`mkkv`]: Sparse global-only and multi-scope attention KV pages (`MKKV` v1/v2,
 //!   supporting `bf16`, `int8_g32`, `int4_g32` two's-complement `[-8, 7]`, and
 //!   per-layer mixed v2 precision such as `l23q8_restq4`).
-//! - [`mhsp`]: Qwen4 hybrid GDN + QSA + PLE recurrent-state pages (`MHSP` v1 FP32
-//!   and v2 disk-quantized `Int8Group32` / `Bf16` restored once to FP32).
+//! - [`mhsp`]: Qwen4 hybrid GDN + QSA + PLE recurrent-state pages (`MHSP` v1 FP32,
+//!   v2 disk-quantized `Int8Group32` / `Bf16` restored once to FP32, and v3 additive
+//!   272-byte multimodal Canvas M-RoPE + `media_digest` extension).
 //! - [`chsp`]: Cascade 3 hybrid Mamba-2 + attention/NoPE recurrent-state pages
 //!   (`CHSP` v1 FP32 and v2 disk-quantized `Int8Group32` / `Bf16` restored once to FP32).
 //! - [`rope`]: FP64-accumulated RoPE position rebasing (`Gemma4Proportional`,
@@ -191,19 +192,22 @@ pub use chsp::{
     CHSP_MAX_LAYERS,
 };
 pub use hybrid::{
-    checked_byte_len, dequantize_hybrid_kv_to_f32, detect_hybrid_family, quantize_f32_to_f16_bytes,
-    quantize_f32_to_q8_0_bytes, validate_hybrid_kv_bytes, HybridEnvelope, HybridFamily,
-    HybridRecurrentQuant, CHSP_MAGIC, HYBRID_ENVELOPE_BYTES, HYBRID_FINGERPRINT_BYTES,
-    HYBRID_FLAG_RECURRENT_QUANT_BF16, HYBRID_FLAG_RECURRENT_QUANT_INT8_G32,
-    HYBRID_FLAG_RECURRENT_QUANT_MASK, HYBRID_RECURRENT_GROUP_SIZE, HYBRID_STATE_PAGE_VERSION_V1,
-    HYBRID_STATE_PAGE_VERSION_V2, MAX_HYBRID_PAGE_BYTES, MHSP_MAGIC,
+    checked_byte_len, checked_byte_len_with_limit, dequantize_hybrid_kv_to_f32,
+    detect_hybrid_family, quantize_f32_to_f16_bytes, quantize_f32_to_q8_0_bytes,
+    validate_hybrid_kv_bytes, HybridEnvelope, HybridFamily, HybridRecurrentQuant, CHSP_MAGIC,
+    HYBRID_ENVELOPE_BYTES, HYBRID_FINGERPRINT_BYTES, HYBRID_FLAG_RECURRENT_QUANT_BF16,
+    HYBRID_FLAG_RECURRENT_QUANT_INT8_G32, HYBRID_FLAG_RECURRENT_QUANT_MASK,
+    HYBRID_RECURRENT_GROUP_SIZE, HYBRID_STATE_PAGE_VERSION_V1, HYBRID_STATE_PAGE_VERSION_V2,
+    HYBRID_STATE_PAGE_VERSION_V3, MAX_HYBRID_DECODED_BYTES, MAX_HYBRID_PAGE_BYTES, MHSP_MAGIC,
 };
 pub use mhsp::{
-    Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState,
-    Qwen4StatePage, MHSP_FIXED_HEADER_BYTES, MHSP_INDEXER_RING_ENTRIES, MHSP_KV_TYPE_F16,
-    MHSP_KV_TYPE_Q8_0, MHSP_LAYER_ROW_BYTES, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_MTP,
-    MHSP_LAYER_TYPE_QSA, MHSP_MAX_LAYERS_NO_MTP, MHSP_MAX_LAYERS_WITH_MTP, MHSP_MAX_PLE_NGRAM,
-    MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
+    MhspMultimodalExt, Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow,
+    Qwen4LayerState, Qwen4StatePage, MHSP_FIXED_HEADER_BYTES, MHSP_INDEXER_RING_ENTRIES,
+    MHSP_KV_TYPE_F16, MHSP_KV_TYPE_Q8_0, MHSP_LAYER_ROW_BYTES, MHSP_LAYER_TYPE_GDN,
+    MHSP_LAYER_TYPE_MTP, MHSP_LAYER_TYPE_QSA, MHSP_MAX_IMAGES, MHSP_MAX_LAYERS_NO_MTP,
+    MHSP_MAX_LAYERS_WITH_MTP, MHSP_MAX_PLE_NGRAM, MHSP_MM_EXT_BYTES, MHSP_MM_FLAGS_KNOWN_MASK,
+    MHSP_MM_FLAG_HAS_CANVAS_MROPE, MHSP_MM_FLAG_HAS_MEDIA, MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN,
+    MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV, MHSP_V1_V2_HEADER_BYTES, MHSP_V3_HEADER_BYTES,
 };
 pub use mkkv::{
     block_fwht_512_f32_rows, block_fwht_512_f32_rows_in_place, decode_mkkv,

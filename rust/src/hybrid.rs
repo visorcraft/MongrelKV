@@ -1,4 +1,4 @@
-//! Shared hybrid recurrent-state page substrate (`MHSP` v1/v2 and `CHSP` v1/v2):
+//! Shared hybrid recurrent-state page substrate (`MHSP` v1/v2/v3 and `CHSP` v1/v2):
 //! common 152-byte envelope, magic dispatch, bounds-checked cursor, disk-only
 //! recurrent-state quantization (`Int8Group32` / `Bf16` restored once to FP32),
 //! and FP16 / Q8_0 attention KV validation and dequantization.
@@ -19,10 +19,20 @@ pub const MHSP_MAGIC: [u8; 4] = *b"MHSP";
 pub const HYBRID_STATE_PAGE_VERSION_V1: u16 = 1;
 /// Wire version 2 (disk-only quantized recurrent state, restored to FP32 once on load).
 pub const HYBRID_STATE_PAGE_VERSION_V2: u16 = 2;
-/// Default ceiling on one hybrid-state page (1 GiB, both wire and expanded FP32).
+/// Wire version 3 (MHSP-only additive multimodal extension header, 272 bytes).
+pub const HYBRID_STATE_PAGE_VERSION_V3: u16 = 3;
+/// Default ceiling on one serialized hybrid-state page (1 GiB wire bytes).
 pub const MAX_HYBRID_PAGE_BYTES: usize = 1024 * 1024 * 1024;
+/// Default ceiling on materialized FP32 hybrid-state page size (4 GiB on 64-bit, 1 GiB on 32-bit).
+#[cfg(target_pointer_width = "64")]
+pub const MAX_HYBRID_DECODED_BYTES: usize = 4 * 1024 * 1024 * 1024;
+/// Default ceiling on materialized FP32 hybrid-state page size on 32-bit targets (1 GiB).
+#[cfg(not(target_pointer_width = "64"))]
+pub const MAX_HYBRID_DECODED_BYTES: usize = 1024 * 1024 * 1024;
 /// Fixed common-envelope size in bytes.
 pub const HYBRID_ENVELOPE_BYTES: usize = 152;
+/// Complete MHSP v3 header byte length (`152 + 76 + 44 = 272`).
+const MHSP_V3_ENVELOPE_HEADER_BYTES: u32 = 272;
 /// Raw SHA-256 fingerprint width in bytes.
 pub const HYBRID_FINGERPRINT_BYTES: usize = 32;
 /// Group size for `HybridRecurrentQuant::Int8Group32` blocks.
@@ -141,7 +151,7 @@ impl HybridFamily {
     }
 }
 
-/// Common 152-byte envelope shared by `CHSP` and `MHSP` v1/v2.
+/// Common 152-byte envelope shared by `CHSP` (v1/v2) and `MHSP` (v1/v2/v3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HybridEnvelope {
     pub magic: [u8; 4],
@@ -205,6 +215,31 @@ impl HybridEnvelope {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_v3_with_quant(
+        n_pos: u32,
+        tmax: u32,
+        model_fingerprint: [u8; HYBRID_FINGERPRINT_BYTES],
+        tokenizer_fingerprint: [u8; HYBRID_FINGERPRINT_BYTES],
+        adapter_fingerprint: [u8; HYBRID_FINGERPRINT_BYTES],
+        prefix_token_sha256: [u8; HYBRID_FINGERPRINT_BYTES],
+        recurrent_quant: HybridRecurrentQuant,
+    ) -> Self {
+        Self {
+            magic: MHSP_MAGIC,
+            version: HYBRID_STATE_PAGE_VERSION_V3,
+            flags: recurrent_quant.wire_flags(),
+            header_bytes: MHSP_V3_ENVELOPE_HEADER_BYTES,
+            payload_bytes: 0,
+            n_pos,
+            tmax,
+            model_fingerprint,
+            tokenizer_fingerprint,
+            adapter_fingerprint,
+            prefix_token_sha256,
+        }
+    }
+
     pub fn family(&self) -> Result<HybridFamily> {
         HybridFamily::from_magic(&self.magic).ok_or_else(|| {
             Error::Validation(format!(
@@ -249,6 +284,28 @@ impl HybridEnvelope {
                     ))),
                 }
             }
+            HYBRID_STATE_PAGE_VERSION_V3 => {
+                if self.magic != MHSP_MAGIC {
+                    return Err(Error::Validation(format!(
+                        "unsupported hybrid-state page version {} for magic {:02x?}",
+                        self.version, self.magic
+                    )));
+                }
+                if self.flags & !(FLAG_ENABLE_THINKING | HYBRID_FLAG_RECURRENT_QUANT_MASK) != 0 {
+                    return Err(Error::Validation(format!(
+                        "hybrid-state v3 page reserved flag bits must be zero (flags=0x{:04x})",
+                        self.flags
+                    )));
+                }
+                match self.flags & HYBRID_FLAG_RECURRENT_QUANT_MASK {
+                    0 => Ok(HybridRecurrentQuant::Fp32),
+                    HYBRID_FLAG_RECURRENT_QUANT_INT8_G32 => Ok(HybridRecurrentQuant::Int8Group32),
+                    HYBRID_FLAG_RECURRENT_QUANT_BF16 => Ok(HybridRecurrentQuant::Bf16),
+                    other => Err(Error::Validation(format!(
+                        "hybrid-state v3 page has invalid recurrent quantization flag (got 0x{other:04x})"
+                    ))),
+                }
+            }
             other => Err(Error::Validation(format!(
                 "unsupported hybrid-state page version {other}"
             ))),
@@ -269,6 +326,14 @@ impl HybridEnvelope {
             return Err(Error::Validation(format!(
                 "hybrid-state header_bytes {} is smaller than the {} byte envelope",
                 self.header_bytes, HYBRID_ENVELOPE_BYTES
+            )));
+        }
+        if self.version == HYBRID_STATE_PAGE_VERSION_V3
+            && self.header_bytes != MHSP_V3_ENVELOPE_HEADER_BYTES
+        {
+            return Err(Error::Validation(format!(
+                "MHSP v3 header_bytes {} != expected {MHSP_V3_ENVELOPE_HEADER_BYTES}",
+                self.header_bytes
             )));
         }
         if self.n_pos == 0 {
@@ -474,20 +539,25 @@ pub fn detect_hybrid_family(bytes: &[u8]) -> Result<HybridFamily> {
         .ok_or_else(|| Error::Validation(format!("unknown hybrid-state page magic {:02x?}", buf)))
 }
 
-/// Checked multiplication over `u64` factors bounded by `MAX_HYBRID_PAGE_BYTES`.
-pub fn checked_byte_len(factors: &[u64], what: &str) -> Result<usize> {
+/// Checked multiplication over `u64` factors bounded by `limit`.
+pub fn checked_byte_len_with_limit(factors: &[u64], limit: usize, what: &str) -> Result<usize> {
     let mut total: u64 = 1;
     for &f in factors {
         total = total
             .checked_mul(f)
             .ok_or_else(|| Error::Validation(format!("{what} byte size overflow")))?;
     }
-    if total > MAX_HYBRID_PAGE_BYTES as u64 {
+    if total > limit as u64 {
         return Err(Error::Validation(format!(
-            "{what} byte size {total} exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+            "{what} byte size {total} exceeds the {limit} byte ceiling"
         )));
     }
     usize::try_from(total).map_err(|_| Error::Validation(format!("{what} size overflow")))
+}
+
+/// Checked multiplication over `u64` factors bounded by `MAX_HYBRID_PAGE_BYTES`.
+pub fn checked_byte_len(factors: &[u64], what: &str) -> Result<usize> {
+    checked_byte_len_with_limit(factors, MAX_HYBRID_PAGE_BYTES, what)
 }
 
 /// Bounds-checked cursor over untrusted hybrid-state bytes.

@@ -1,6 +1,6 @@
 /*
  * mongrelkv.h — Single-header C11 / C++17 reference library for MongrelKV
- * (Mindfall Approach 2 binary memory pages: MKKV v1/v2, MHSP v1/v2, CHSP v1/v2).
+ * (Mindfall Approach 2 binary memory pages: MKKV v1/v2, MHSP v1/v2/v3, CHSP v1/v2).
  *
  * Repository: https://github.com/VisorCraft/MongrelKV
  * SPDX-License-Identifier: MIT OR Apache-2.0
@@ -127,9 +127,10 @@ extern "C" {
 #define MK_MLA_B512_ROT_DIM         ((uint16_t)512u)
 #define MK_MLA_B512_HEAD_DIM        ((uint16_t)576u)
 
-/* Shared Hybrid Envelope (MHSP / CHSP) */
+/* Shared Hybrid Envelope (MHSP v1/v2/v3 / CHSP v1/v2) */
 #define MK_HYBRID_VERSION_V1        ((uint16_t)1u)
 #define MK_HYBRID_VERSION_V2        ((uint16_t)2u)
+#define MK_HYBRID_VERSION_V3        ((uint16_t)3u)
 #define MK_HYBRID_ENVELOPE_BYTES    ((size_t)152u)
 #define MK_HYBRID_GROUP_SIZE        ((size_t)32u)
 
@@ -143,9 +144,17 @@ extern "C" {
 #define MK_CHSP_KV_F32_REJECTED     ((uint8_t)2u)
 
 /* MHSP (Qwen4 hybrid GDN + QSA + PLE state page) */
-#define MK_MHSP_FIXED_HEADER_BYTES  ((size_t)76u)
-#define MK_MHSP_LAYER_ROW_BYTES     ((size_t)16u)
+#define MK_MHSP_FIXED_HEADER_BYTES   ((size_t)76u)
+#define MK_MHSP_MM_EXT_BYTES         ((size_t)44u)
+#define MK_MHSP_V1_V2_HEADER_BYTES   ((size_t)(MK_HYBRID_ENVELOPE_BYTES + MK_MHSP_FIXED_HEADER_BYTES))
+#define MK_MHSP_V3_HEADER_BYTES      ((size_t)(MK_HYBRID_ENVELOPE_BYTES + MK_MHSP_FIXED_HEADER_BYTES + MK_MHSP_MM_EXT_BYTES))
+#define MK_MHSP_LAYER_ROW_BYTES      ((size_t)16u)
 #define MK_MHSP_INDEXER_RING_ENTRIES ((size_t)64u)
+
+#define MK_MHSP_MM_FLAG_HAS_MEDIA        ((uint8_t)0x01u)
+#define MK_MHSP_MM_FLAG_HAS_CANVAS_MROPE ((uint8_t)0x02u)
+#define MK_MHSP_MM_FLAGS_KNOWN_MASK      ((uint8_t)(MK_MHSP_MM_FLAG_HAS_MEDIA | MK_MHSP_MM_FLAG_HAS_CANVAS_MROPE))
+#define MK_MHSP_MAX_IMAGES               ((uint8_t)16u)
 
 #define MK_MHSP_PRESENCE_KV         ((uint8_t)0x01u)
 #define MK_MHSP_PRESENCE_INDEXER    ((uint8_t)0x02u)
@@ -344,6 +353,15 @@ typedef struct mk_mhsp_layer {
     size_t              gdn_state_len;
 } mk_mhsp_layer_t;
 
+/* Additive MHSP v3 multimodal extension block (44 bytes at offset [228..272)). */
+typedef struct mk_mhsp_mm_ext {
+    int32_t  mrope_delta;
+    uint16_t mrope_sec[3];
+    uint8_t  mm_flags;
+    uint8_t  next_image_idx;
+    uint8_t  media_digest[MK_FINGERPRINT_BYTES];
+} mk_mhsp_mm_ext_t;
+
 typedef struct mk_mhsp_page {
     mk_hybrid_envelope_t envelope;
     mk_mhsp_header_t     header;
@@ -355,6 +373,8 @@ typedef struct mk_mhsp_page {
     size_t               tok_hist_len;
     float               *last_h_nextn; /* [hc * hidden] */
     size_t               last_h_nextn_len;
+    int                  has_multimodal; /* 0 for MHSP v1/v2, 1 for MHSP v3 */
+    mk_mhsp_mm_ext_t     multimodal;     /* valid iff has_multimodal != 0 */
 } mk_mhsp_page_t;
 
 /* CHSP (Cascade 3) family header (58 fixed + variable position_contract & layer_pattern). */
@@ -799,7 +819,11 @@ MK_API mk_status_t mk_hybrid_kv_quantize_q8_0(
     const float *values, size_t n_elements,
     uint8_t **out_bytes, size_t *out_len);
 
-/* MHSP v1 / v2 (Qwen4) codec */
+/* MHSP v1 / v2 / v3 (Qwen4) codec */
+MK_API mk_status_t mk_mhsp_mm_ext_validate(
+    const mk_mhsp_mm_ext_t *ext, uint32_t n_pos, uint32_t tmax, uint32_t head_dim);
+MK_API mk_status_t mk_mhsp_verify_media_digest(
+    const mk_mhsp_page_t *page, const uint8_t expected_media_digest[MK_FINGERPRINT_BYTES]);
 MK_API mk_status_t mk_mhsp_decode(
     const uint8_t *data, size_t len, mk_mhsp_page_t *out);
 MK_API mk_status_t mk_mhsp_encode(
@@ -7705,7 +7729,7 @@ static uint16_t mk_hybrid_quant_flags(mk_hybrid_recurrent_quant_t q) {
 }
 
 static mk_status_t mk_hybrid_resolve_quant(
-    uint16_t version, uint16_t flags, mk_hybrid_recurrent_quant_t *out) {
+    const uint8_t magic[4], uint16_t version, uint16_t flags, mk_hybrid_recurrent_quant_t *out) {
     if ((flags & MK_HYBRID_FLAG_ENABLE_THINKING) != 0u) {
         return MK_ERR_BAD_FLAGS;
     }
@@ -7723,6 +7747,30 @@ static mk_status_t mk_hybrid_resolve_quant(
             return MK_ERR_BAD_FLAGS;
         }
         qbits = (uint16_t)(flags & MK_HYBRID_FLAG_RECURRENT_MASK);
+        if (qbits == MK_HYBRID_FLAG_RECURRENT_INT8_G32) {
+            *out = MK_RECURRENT_INT8_G32;
+            return MK_OK;
+        }
+        if (qbits == MK_HYBRID_FLAG_RECURRENT_BF16) {
+            *out = MK_RECURRENT_BF16;
+            return MK_OK;
+        }
+        return MK_ERR_BAD_QUANT;
+    }
+    if (version == MK_HYBRID_VERSION_V3) {
+        uint16_t known = (uint16_t)(MK_HYBRID_FLAG_ENABLE_THINKING | MK_HYBRID_FLAG_RECURRENT_MASK);
+        uint16_t qbits;
+        if (memcmp(magic, "MHSP", 4u) != 0) {
+            return MK_ERR_UNSUPPORTED_VERSION;
+        }
+        if ((flags & (uint16_t)(~known)) != 0u) {
+            return MK_ERR_BAD_FLAGS;
+        }
+        qbits = (uint16_t)(flags & MK_HYBRID_FLAG_RECURRENT_MASK);
+        if (qbits == 0u) {
+            *out = MK_RECURRENT_FP32;
+            return MK_OK;
+        }
         if (qbits == MK_HYBRID_FLAG_RECURRENT_INT8_G32) {
             *out = MK_RECURRENT_INT8_G32;
             return MK_OK;
@@ -7768,11 +7816,15 @@ MK_API mk_status_t mk_hybrid_envelope_decode(
     memcpy(out->adapter_fingerprint,   data + 88u,  MK_FINGERPRINT_BYTES);
     memcpy(out->prefix_token_sha256,   data + 120u, MK_FINGERPRINT_BYTES);
 
-    st = mk_hybrid_resolve_quant(out->version, out->flags, &out->recurrent_quant);
+    st = mk_hybrid_resolve_quant(out->magic, out->version, out->flags, &out->recurrent_quant);
     if (st != MK_OK) {
         return st;
     }
     if ((size_t)out->header_bytes < MK_HYBRID_ENVELOPE_BYTES) {
+        return MK_ERR_BAD_HEADER;
+    }
+    if (out->version == MK_HYBRID_VERSION_V3 &&
+        (size_t)out->header_bytes != MK_MHSP_V3_HEADER_BYTES) {
         return MK_ERR_BAD_HEADER;
     }
     if (out->n_pos == 0u || out->tmax == 0u || out->n_pos > out->tmax) {
@@ -8296,8 +8348,88 @@ MK_API mk_status_t mk_hybrid_kv_quantize_q8_0(
 }
 
 /* ----------------------------------------------------------------------------
- * MHSP v1 / v2 (Qwen4) Codec
+ * MHSP v1 / v2 / v3 (Qwen4) Codec
  * -------------------------------------------------------------------------- */
+
+MK_API mk_status_t mk_mhsp_mm_ext_validate(
+    const mk_mhsp_mm_ext_t *ext, uint32_t n_pos, uint32_t tmax, uint32_t head_dim) {
+    int digest_nonzero = 0;
+    size_t i;
+
+    if (ext == NULL) {
+        return MK_ERR_INVALID_ARG;
+    }
+    if ((ext->mm_flags & (uint8_t)(~MK_MHSP_MM_FLAGS_KNOWN_MASK)) != 0u) {
+        return MK_ERR_BAD_FLAGS;
+    }
+    if (ext->next_image_idx > MK_MHSP_MAX_IMAGES) {
+        return MK_ERR_BAD_HEADER;
+    }
+    for (i = 0u; i < MK_FINGERPRINT_BYTES; ++i) {
+        if (ext->media_digest[i] != 0u) {
+            digest_nonzero = 1;
+            break;
+        }
+    }
+    if ((ext->mm_flags & MK_MHSP_MM_FLAG_HAS_MEDIA) != 0u) {
+        if (ext->next_image_idx == 0u || !digest_nonzero) {
+            return MK_ERR_BAD_HEADER;
+        }
+    } else {
+        if (ext->next_image_idx != 0u || digest_nonzero) {
+            return MK_ERR_BAD_HEADER;
+        }
+    }
+    if ((ext->mm_flags & MK_MHSP_MM_FLAG_HAS_CANVAS_MROPE) != 0u) {
+        int64_t delta64 = (int64_t)ext->mrope_delta;
+        int64_t min_delta = -(int64_t)n_pos;
+        int64_t max_delta = (int64_t)tmax;
+        uint64_t sum_pairs;
+        if (delta64 < min_delta || delta64 > max_delta) {
+            return MK_ERR_BAD_HEADER;
+        }
+        if (ext->mrope_sec[0] == 0u || ext->mrope_sec[1] == 0u || ext->mrope_sec[2] == 0u) {
+            return MK_ERR_BAD_HEADER;
+        }
+        sum_pairs = (uint64_t)ext->mrope_sec[0] +
+                    (uint64_t)ext->mrope_sec[1] +
+                    (uint64_t)ext->mrope_sec[2];
+        if (sum_pairs * 2u > (uint64_t)head_dim) {
+            return MK_ERR_BAD_HEADER;
+        }
+    } else {
+        if (ext->mrope_delta != 0 ||
+            ext->mrope_sec[0] != 0u || ext->mrope_sec[1] != 0u || ext->mrope_sec[2] != 0u) {
+            return MK_ERR_BAD_HEADER;
+        }
+    }
+    return MK_OK;
+}
+
+MK_API mk_status_t mk_mhsp_verify_media_digest(
+    const mk_mhsp_page_t *page, const uint8_t expected_media_digest[MK_FINGERPRINT_BYTES]) {
+    if (page == NULL || expected_media_digest == NULL) {
+        return MK_ERR_SECURITY;
+    }
+    if (!page->has_multimodal ||
+        (page->multimodal.mm_flags & MK_MHSP_MM_FLAG_HAS_MEDIA) == 0u) {
+        return MK_ERR_SECURITY;
+    }
+    if (!mk_ct_eq(page->multimodal.media_digest, expected_media_digest, MK_FINGERPRINT_BYTES)) {
+        return MK_ERR_DIGEST_MISMATCH;
+    }
+    return MK_OK;
+}
+
+static void mk_mhsp_mm_ext_write_direct(uint8_t *dst, const mk_mhsp_mm_ext_t *ext) {
+    mk_write_i32_le(dst + 0u, ext->mrope_delta);
+    mk_write_u16_le(dst + 4u, ext->mrope_sec[0]);
+    mk_write_u16_le(dst + 6u, ext->mrope_sec[1]);
+    mk_write_u16_le(dst + 8u, ext->mrope_sec[2]);
+    dst[10u] = ext->mm_flags;
+    dst[11u] = ext->next_image_idx;
+    memcpy(dst + 12u, ext->media_digest, MK_FINGERPRINT_BYTES);
+}
 
 static mk_status_t mk_mhsp_geometry(
     const mk_mhsp_header_t *h, uint32_t n_pos,
@@ -8338,7 +8470,7 @@ static mk_status_t mk_mhsp_geometry(
     f4[3] = (uint64_t)h->head_dim;
     {
         size_t kv_el_pair = 0u;
-        st = mk_checked_byte_len(f4, 4u, MK_MAX_PAGE_BYTES / 4u, &kv_el_pair);
+        st = mk_checked_byte_len(f4, 4u, MK_MAX_DECODED_BYTES / 4u, &kv_el_pair);
         if (st != MK_OK) {
             return st;
         }
@@ -8359,7 +8491,7 @@ static mk_status_t mk_mhsp_geometry(
     f4[0] = (uint64_t)h->gdn_nv;
     f4[1] = (uint64_t)h->gdn_dk;
     f4[2] = (uint64_t)h->gdn_dv;
-    st = mk_checked_byte_len(f4, 3u, MK_MAX_PAGE_BYTES, out_state_el);
+    st = mk_checked_byte_len(f4, 3u, MK_MAX_DECODED_BYTES / 4u, out_state_el);
     if (st != MK_OK) {
         return st;
     }
@@ -8520,9 +8652,11 @@ static mk_status_t mk_read_f32_alloc(
 MK_API mk_status_t mk_mhsp_decode(const uint8_t *data, size_t len, mk_mhsp_page_t *out) {
     mk_hybrid_envelope_t env;
     mk_mhsp_header_t h;
+    mk_mhsp_mm_ext_t mm;
+    int has_mm = 0;
     const uint8_t *fh;
     const uint8_t *payload;
-    size_t fh_len, payload_len;
+    size_t fh_len, expected_fh_len, payload_len;
     size_t kv_bytes = 0u, kv_fp32_pair_bytes = 0u, ring_el = 0u, conv_el = 0u, state_el = 0u, ple_el = 0u, nextn_el = 0u;
     uint64_t expected_rows_u64 = 0u;
     size_t expected_rows = 0u;
@@ -8551,7 +8685,10 @@ MK_API mk_status_t mk_mhsp_decode(const uint8_t *data, size_t len, mk_mhsp_page_
         return st;
     }
     fh_len = (size_t)env.header_bytes - MK_HYBRID_ENVELOPE_BYTES;
-    if (fh_len != MK_MHSP_FIXED_HEADER_BYTES) {
+    expected_fh_len = (env.version == MK_HYBRID_VERSION_V3)
+                          ? (MK_MHSP_FIXED_HEADER_BYTES + MK_MHSP_MM_EXT_BYTES)
+                          : MK_MHSP_FIXED_HEADER_BYTES;
+    if (fh_len != expected_fh_len) {
         return MK_ERR_BAD_HEADER;
     }
     fh = data + MK_HYBRID_ENVELOPE_BYTES;
@@ -8559,6 +8696,7 @@ MK_API mk_status_t mk_mhsp_decode(const uint8_t *data, size_t len, mk_mhsp_page_
     payload_len = (size_t)env.payload_bytes;
 
     memset(&h, 0, sizeof(h));
+    memset(&mm, 0, sizeof(mm));
     h.hidden          = mk_read_u32_le(fh + 0u);
     h.n_layers        = mk_read_u32_le(fh + 4u);
     h.n_qsa           = mk_read_u32_le(fh + 8u);
@@ -8586,6 +8724,22 @@ MK_API mk_status_t mk_mhsp_decode(const uint8_t *data, size_t len, mk_mhsp_page_
                           &conv_el, &state_el, &ple_el, &nextn_el);
     if (st != MK_OK) {
         return st;
+    }
+
+    if (env.version == MK_HYBRID_VERSION_V3) {
+        const uint8_t *ext = fh + MK_MHSP_FIXED_HEADER_BYTES;
+        mm.mrope_delta    = mk_read_i32_le(ext + 0u);
+        mm.mrope_sec[0]   = mk_read_u16_le(ext + 4u);
+        mm.mrope_sec[1]   = mk_read_u16_le(ext + 6u);
+        mm.mrope_sec[2]   = mk_read_u16_le(ext + 8u);
+        mm.mm_flags       = ext[10u];
+        mm.next_image_idx = ext[11u];
+        memcpy(mm.media_digest, ext + 12u, MK_FINGERPRINT_BYTES);
+        st = mk_mhsp_mm_ext_validate(&mm, env.n_pos, env.tmax, h.head_dim);
+        if (st != MK_OK) {
+            return st;
+        }
+        has_mm = 1;
     }
 
     if (!mk_add_u64((uint64_t)h.n_layers, (uint64_t)h.has_mtp, &expected_rows_u64) ||
@@ -8680,7 +8834,7 @@ MK_API mk_status_t mk_mhsp_decode(const uint8_t *data, size_t len, mk_mhsp_page_
             st = mk_hybrid_recurrent_encoded_len(state_el, env.recurrent_quant, &wire_sb);
             if (st == MK_OK) {
                 f3[0] = (uint64_t)state_el; f3[1] = 4u;
-                st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &fp32_sb);
+                st = mk_checked_byte_len(f3, 2u, MK_MAX_DECODED_BYTES, &fp32_sb);
             }
             if (st != MK_OK || !mk_add_size(expected_body, wire_sb, &expected_body) ||
                 !mk_add_size(expanded_body, fp32_sb, &expanded_body)) {
@@ -8707,13 +8861,15 @@ MK_API mk_status_t mk_mhsp_decode(const uint8_t *data, size_t len, mk_mhsp_page_
         free(rows);
         return MK_ERR_OVERFLOW;
     }
-    if (expanded_total > MK_MAX_PAGE_BYTES) {
+    if (expanded_total > MK_MAX_DECODED_BYTES) {
         free(rows);
         return MK_ERR_SIZE_LIMIT;
     }
 
     out->envelope = env;
     out->header = h;
+    out->has_multimodal = has_mm;
+    out->multimodal = mm;
     out->n_layer_rows = expected_rows;
     out->layers = (mk_mhsp_layer_t *)calloc(expected_rows > 0u ? expected_rows : 1u,
                                             sizeof(mk_mhsp_layer_t));
@@ -8939,7 +9095,8 @@ MK_API mk_status_t mk_mhsp_encode_parallel(
     size_t row_table_b = 0u, ple_b = 0u, tok_b = 0u, nextn_b = 0u;
     size_t kv_wire_pair = 0u, ring_b = 0u, conv_b = 0u, wire_sb = 0u, fp32_sb = 0u;
     size_t wire_body = 0u, exp_body = 0u, tail_b = 0u, payload_len = 0u;
-    size_t header_bytes = MK_HYBRID_ENVELOPE_BYTES + MK_MHSP_FIXED_HEADER_BYTES;
+    int is_v3 = 0;
+    size_t header_bytes = MK_MHSP_V1_V2_HEADER_BYTES;
     size_t total = 0u, expanded_total = 0u;
     uint64_t exp_rows_u64 = 0u;
     mk_mhsp_layer_row_t *rows = NULL;
@@ -8969,6 +9126,18 @@ MK_API mk_status_t mk_mhsp_encode_parallel(
                           &ring_el, &conv_el, &state_el, &ple_el, &nextn_el);
     if (st != MK_OK) {
         return st;
+    }
+    is_v3 = (page->has_multimodal != 0) ? 1 : 0;
+    if (!is_v3 && page->envelope.version == MK_HYBRID_VERSION_V3) {
+        return MK_ERR_BAD_HEADER;
+    }
+    if (is_v3) {
+        st = mk_mhsp_mm_ext_validate(
+            &page->multimodal, page->envelope.n_pos, page->envelope.tmax, page->header.head_dim);
+        if (st != MK_OK) {
+            return st;
+        }
+        header_bytes = MK_MHSP_V3_HEADER_BYTES;
     }
     if (!mk_add_u64((uint64_t)page->header.n_layers, (uint64_t)page->header.has_mtp, &exp_rows_u64) ||
         (uint64_t)page->n_layer_rows != exp_rows_u64) {
@@ -9071,7 +9240,7 @@ MK_API mk_status_t mk_mhsp_encode_parallel(
         }
         if (st == MK_OK) {
             f3[0] = (uint64_t)state_el; f3[1] = 4u;
-            st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &fp32_sb);
+            st = mk_checked_byte_len(f3, 2u, MK_MAX_DECODED_BYTES, &fp32_sb);
         }
         if (st != MK_OK) {
             return st;
@@ -9128,7 +9297,7 @@ MK_API mk_status_t mk_mhsp_encode_parallel(
             !mk_add_size(expanded_total, tail_b, &expanded_total)) {
             return MK_ERR_OVERFLOW;
         }
-        if (expanded_total > MK_MAX_PAGE_BYTES) {
+        if (expanded_total > MK_MAX_DECODED_BYTES) {
             return MK_ERR_SIZE_LIMIT;
         }
     }
@@ -9205,7 +9374,7 @@ MK_API mk_status_t mk_mhsp_encode_parallel(
     /* Write 152-byte common envelope directly. */
     env = page->envelope;
     memcpy(env.magic, "MHSP", 4u);
-    env.version = mk_hybrid_quant_version(quant);
+    env.version = is_v3 ? MK_HYBRID_VERSION_V3 : mk_hybrid_quant_version(quant);
     env.flags = mk_hybrid_quant_flags(quant);
     env.header_bytes = (uint32_t)header_bytes;
     env.payload_bytes = (uint32_t)payload_len;
@@ -9231,7 +9400,12 @@ MK_API mk_status_t mk_mhsp_encode_parallel(
         fp[75u] = h->reserved;
     }
 
-    /* Write per-layer row table directly at offset 228. */
+    /* Write optional 44-byte MHSP v3 multimodal extension directly at offset 228. */
+    if (is_v3) {
+        mk_mhsp_mm_ext_write_direct(buf + MK_MHSP_V1_V2_HEADER_BYTES, &page->multimodal);
+    }
+
+    /* Write per-layer row table directly at offset header_bytes (228 or 272). */
     for (i = 0u; i < page->n_layer_rows; ++i) {
         const mk_mhsp_layer_row_t *r = &page->layers[i].row;
         uint8_t *rp = buf + header_bytes + i * MK_MHSP_LAYER_ROW_BYTES;
@@ -9378,7 +9552,7 @@ static mk_status_t mk_chsp_geometry(
     f4[3] = (uint64_t)h->head_dim;
     {
         size_t attn_el_pair = 0u;
-        st = mk_checked_byte_len(f4, 4u, MK_MAX_PAGE_BYTES / 4u, &attn_el_pair);
+        st = mk_checked_byte_len(f4, 4u, MK_MAX_DECODED_BYTES / 4u, &attn_el_pair);
         if (st != MK_OK) {
             return st;
         }
@@ -9398,7 +9572,7 @@ static mk_status_t mk_chsp_geometry(
     f4[0] = (uint64_t)h->ssm_n_heads;
     f4[1] = (uint64_t)h->ssm_head_dim;
     f4[2] = (uint64_t)h->ssm_state_size;
-    return mk_checked_byte_len(f4, 3u, MK_MAX_PAGE_BYTES, out_ssm_el);
+    return mk_checked_byte_len(f4, 3u, MK_MAX_DECODED_BYTES / 4u, out_ssm_el);
 }
 
 MK_API void mk_chsp_page_free(mk_chsp_page_t *page) {
@@ -9538,14 +9712,14 @@ MK_API mk_status_t mk_chsp_decode(const uint8_t *data, size_t len, mk_chsp_page_
         return MK_ERR_OVERFLOW;
     }
     f3[0] = (uint64_t)exp_mamba_el; f3[1] = 4u;
-    st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &exp_mamba_layer);
+    st = mk_checked_byte_len(f3, 2u, MK_MAX_DECODED_BYTES, &exp_mamba_layer);
     if (st == MK_OK) {
         f3[0] = (uint64_t)h.n_mamba; f3[1] = (uint64_t)exp_mamba_layer;
-        st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &exp_total_mamba);
+        st = mk_checked_byte_len(f3, 2u, MK_MAX_DECODED_BYTES, &exp_total_mamba);
     }
     if (st == MK_OK) {
         f3[0] = (uint64_t)h.n_attn; f3[1] = (uint64_t)attn_fp32_pair_bytes;
-        st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &exp_total_attn);
+        st = mk_checked_byte_len(f3, 2u, MK_MAX_DECODED_BYTES, &exp_total_attn);
     }
     if (st != MK_OK) {
         return st;
@@ -9555,7 +9729,7 @@ MK_API mk_status_t mk_chsp_decode(const uint8_t *data, size_t len, mk_chsp_page_
         !mk_add_size(exp_total, last_hidden_b, &exp_total)) {
         return MK_ERR_OVERFLOW;
     }
-    if (exp_total > MK_MAX_PAGE_BYTES) {
+    if (exp_total > MK_MAX_DECODED_BYTES) {
         return MK_ERR_SIZE_LIMIT;
     }
 
@@ -9818,22 +9992,22 @@ MK_API mk_status_t mk_chsp_encode_parallel(
         }
         if (st == MK_OK) {
             f3[0] = (uint64_t)exp_mamba_el; f3[1] = 4u;
-            st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &exp_mamba_layer);
+            st = mk_checked_byte_len(f3, 2u, MK_MAX_DECODED_BYTES, &exp_mamba_layer);
         }
         if (st == MK_OK) {
             f3[0] = (uint64_t)page->header.n_mamba; f3[1] = (uint64_t)exp_mamba_layer;
-            st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &exp_total_mamba);
+            st = mk_checked_byte_len(f3, 2u, MK_MAX_DECODED_BYTES, &exp_total_mamba);
         }
         if (st == MK_OK) {
             f3[0] = (uint64_t)page->header.n_attn; f3[1] = (uint64_t)attn_fp32_pair_bytes;
-            st = mk_checked_byte_len(f3, 2u, MK_MAX_PAGE_BYTES, &exp_total_attn);
+            st = mk_checked_byte_len(f3, 2u, MK_MAX_DECODED_BYTES, &exp_total_attn);
         }
         if (st == MK_OK) {
             if (!mk_add_size(header_bytes, exp_total_mamba, &exp_total) ||
                 !mk_add_size(exp_total, exp_total_attn, &exp_total) ||
                 !mk_add_size(exp_total, last_hidden_b, &exp_total)) {
                 st = MK_ERR_OVERFLOW;
-            } else if (exp_total > MK_MAX_PAGE_BYTES) {
+            } else if (exp_total > MK_MAX_DECODED_BYTES) {
                 st = MK_ERR_SIZE_LIMIT;
             }
         }

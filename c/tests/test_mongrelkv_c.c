@@ -1468,7 +1468,27 @@ static void test_official_conformance_suite(void) {
             mk_sha256_final(&ple_ctx, dig); mk_hex_encode(dig, 32u, got_sha);
             MK_ASSERT(strcmp(got_sha, exp_ple_sha) == 0);
 
-            /* Byte-exact re-encode parity for v1 FP32 & v2 BF16 / Int8Group32! */
+            /* Verify MHSP v3 multimodal metadata when present */
+            if (page.envelope.version == MK_HYBRID_VERSION_V3) {
+                int64_t exp_hdr = 0, exp_mmf = 0, exp_delta = 0, exp_nimg = 0;
+                char exp_md[80], got_md[65];
+                MK_ASSERT(page.has_multimodal == 1);
+                MK_ASSERT(json_get_i64(vj, os, oe, "header_bytes", &exp_hdr));
+                MK_ASSERT(json_get_i64(vj, os, oe, "mm_flags", &exp_mmf));
+                MK_ASSERT(json_get_i64(vj, os, oe, "mrope_delta", &exp_delta));
+                MK_ASSERT(json_get_i64(vj, os, oe, "next_image_idx", &exp_nimg));
+                MK_ASSERT(json_get_string(vj, os, oe, "media_digest", exp_md, sizeof(exp_md)));
+                MK_ASSERT(page.envelope.header_bytes == (uint32_t)exp_hdr);
+                MK_ASSERT(page.multimodal.mm_flags == (uint8_t)exp_mmf);
+                MK_ASSERT(page.multimodal.mrope_delta == (int32_t)exp_delta);
+                MK_ASSERT(page.multimodal.next_image_idx == (uint8_t)exp_nimg);
+                mk_hex_encode(page.multimodal.media_digest, MK_FINGERPRINT_BYTES, got_md);
+                MK_ASSERT(strcmp(got_md, exp_md) == 0);
+            } else {
+                MK_ASSERT(page.has_multimodal == 0);
+            }
+
+            /* Byte-exact re-encode parity for v1 FP32, v2 BF16 / Int8Group32, & v3! */
             MK_ASSERT_STATUS(mk_mhsp_encode(&page, page.envelope.recurrent_quant, &reenc, &reenc_len), MK_OK);
             MK_ASSERT(reenc_len == raw_len && memcmp(reenc, raw, raw_len) == 0);
             mk_free(reenc);
@@ -1531,9 +1551,9 @@ static void test_official_conformance_suite(void) {
         mk_free(raw);
         n_pos++;
     }
-    MK_ASSERT(n_pos == 15);
+    MK_ASSERT(n_pos == 18);
 
-    /* 2. ALL 38 adversarial negative binary fixtures must fail closed with EXACT status! */
+    /* 2. ALL 56 adversarial negative binary fixtures must fail closed with EXACT status! */
     MK_ASSERT(json_find_container_span(vj, 0u, vjson_len, "negative", '[', ']', &arr_s, &arr_e));
     cur = arr_s + 1u;
     while (json_next_array_obj(vj, arr_e, &cur, &os, &oe)) {
@@ -1592,7 +1612,7 @@ static void test_official_conformance_suite(void) {
         mk_free(raw);
         n_neg++;
     }
-    MK_ASSERT(n_neg == 38);
+    MK_ASSERT(n_neg == 56);
 
     /* 3. ALL 3 RoPE reference vectors (with checked dimension & allocation arithmetic) */
     MK_ASSERT(json_find_container_span(vj, 0u, vjson_len, "rope", '[', ']', &arr_s, &arr_e));
@@ -3738,6 +3758,189 @@ static void test_hadamard_fwht_v_mla_and_heavy_tail_snr(void) {
     }
 }
 
+static void test_mhsp_v3_multimodal_roundtrip_and_negatives(void) {
+    mk_mhsp_page_t page;
+    mk_mhsp_layer_t layers[2];
+    const uint32_t n_pos = 73u;
+    const uint32_t tmax = 512u;
+    uint8_t k_q8[73u * 2u * 2u * 34u];
+    uint8_t v_q8[73u * 2u * 2u * 34u];
+    float idx_ring[64u * 16u];
+    float idx_pool[36u * 16u];
+    float gdn_conv[3u * (2u * 2u * 16u + 4u * 16u)];
+    float gdn_state[4u * 16u * 16u];
+    float ple_conv[1u * 1u * 1u * 32u];
+    int32_t tok_hist[73];
+    float nextn[1u * 32u];
+    uint8_t tok_le[73u * 4u];
+    uint8_t media_dig[32];
+    uint8_t wrong_dig[32];
+    size_t i;
+
+    memset(&page, 0, sizeof(page));
+    memset(layers, 0, sizeof(layers));
+    memset(k_q8, 0, sizeof(k_q8));
+    memset(v_q8, 0, sizeof(v_q8));
+    memset(idx_ring, 0, sizeof(idx_ring));
+    memset(idx_pool, 0, sizeof(idx_pool));
+    memset(gdn_conv, 0, sizeof(gdn_conv));
+    memset(gdn_state, 0, sizeof(gdn_state));
+    memset(ple_conv, 0, sizeof(ple_conv));
+    memset(nextn, 0, sizeof(nextn));
+
+    for (i = 0u; i < n_pos; ++i) {
+        tok_hist[i] = (int32_t)(1000u + i);
+        mk_write_u32_le(tok_le + i * 4u, (uint32_t)tok_hist[i]);
+    }
+    for (i = 0u; i < sizeof(gdn_state) / sizeof(float); ++i) {
+        gdn_state[i] = ((float)((int)(i % 31u) - 15)) * 0.0625f;
+    }
+    mk_sha256((const uint8_t *)"TRIPI-MM-MHSP-V3|shapes_384", 27u, media_dig);
+    memcpy(wrong_dig, media_dig, 32u);
+    wrong_dig[31u] ^= 0x01u;
+
+    memcpy(page.envelope.magic, "MHSP", 4u);
+    page.envelope.n_pos = n_pos;
+    page.envelope.tmax = tmax;
+    memset(page.envelope.model_fingerprint, 0x11, 32u);
+    memset(page.envelope.tokenizer_fingerprint, 0x22, 32u);
+    memset(page.envelope.adapter_fingerprint, 0x00, 32u);
+    mk_sha256(tok_le, sizeof(tok_le), page.envelope.prefix_token_sha256);
+
+    page.header.hidden = 32u;
+    page.header.n_layers = 2u;
+    page.header.n_qsa = 1u;
+    page.header.n_gdn = 1u;
+    page.header.n_kv_heads = 2u;
+    page.header.head_dim = 64u;
+    page.header.idx_hd = 16u;
+    page.header.idx_kpool = 2u;
+    page.header.ple_index = 1u;
+    page.header.hc = 1u;
+    page.header.gdn_nk = 2u;
+    page.header.gdn_nv = 4u;
+    page.header.gdn_dk = 16u;
+    page.header.gdn_dv = 16u;
+    page.header.gdn_dconv = 4u;
+    page.header.ple_conv_k = 2u;
+    page.header.ple_ngram = 1u;
+    page.header.vocab = 248320u;
+    page.header.kv_type = MK_HYBRID_KV_Q8_0;
+
+    layers[0].row.layer_id = 0u;
+    layers[0].row.layer_type = MK_MHSP_LAYER_TYPE_QSA;
+    layers[0].row.presence = MK_MHSP_PRESENCE_KV | MK_MHSP_PRESENCE_INDEXER;
+    layers[0].row.pool_stride = 2u;
+    layers[0].row.n_pool = n_pos / 2u;
+    layers[0].k_bytes = k_q8;
+    layers[0].v_bytes = v_q8;
+    layers[0].kv_bytes_len = sizeof(k_q8);
+    layers[0].indexer_ring = idx_ring;
+    layers[0].indexer_ring_len = 64u * 16u;
+    layers[0].indexer_pooled_keys = idx_pool;
+    layers[0].indexer_pooled_len = 36u * 16u;
+
+    layers[1].row.layer_id = 1u;
+    layers[1].row.layer_type = MK_MHSP_LAYER_TYPE_GDN;
+    layers[1].row.presence = MK_MHSP_PRESENCE_CONV | MK_MHSP_PRESENCE_GDN;
+    layers[1].row.pool_stride = 1u;
+    layers[1].row.n_pool = n_pos;
+    layers[1].gdn_conv_state = gdn_conv;
+    layers[1].gdn_conv_len = sizeof(gdn_conv) / sizeof(float);
+    layers[1].gdn_state = gdn_state;
+    layers[1].gdn_state_len = sizeof(gdn_state) / sizeof(float);
+
+    page.layers = layers;
+    page.n_layer_rows = 2u;
+    page.ple_conv = ple_conv;
+    page.ple_conv_len = sizeof(ple_conv) / sizeof(float);
+    page.tok_hist = tok_hist;
+    page.tok_hist_len = n_pos;
+    page.last_h_nextn = nextn;
+    page.last_h_nextn_len = sizeof(nextn) / sizeof(float);
+
+    page.has_multimodal = 1;
+    page.multimodal.mrope_delta = -58;
+    page.multimodal.mrope_sec[0] = 11u;
+    page.multimodal.mrope_sec[1] = 11u;
+    page.multimodal.mrope_sec[2] = 10u;
+    page.multimodal.mm_flags = MK_MHSP_MM_FLAG_HAS_MEDIA | MK_MHSP_MM_FLAG_HAS_CANVAS_MROPE;
+    page.multimodal.next_image_idx = 1u;
+    memcpy(page.multimodal.media_digest, media_dig, 32u);
+
+    {
+        const mk_hybrid_recurrent_quant_t qs[3] = {
+            MK_RECURRENT_FP32, MK_RECURRENT_INT8_G32, MK_RECURRENT_BF16
+        };
+        const uint16_t exp_flags[3] = {
+            0x0000u, MK_HYBRID_FLAG_RECURRENT_INT8_G32, MK_HYBRID_FLAG_RECURRENT_BF16
+        };
+        size_t qi;
+        for (qi = 0u; qi < 3u; ++qi) {
+            uint8_t *b1 = NULL, *b4 = NULL, *re = NULL;
+            size_t l1 = 0u, l4 = 0u, rl = 0u;
+            mk_mhsp_page_t dec;
+            MK_ASSERT_STATUS(mk_mhsp_encode_parallel(&page, qs[qi], 1u, &b1, &l1), MK_OK);
+            MK_ASSERT_STATUS(mk_mhsp_encode_parallel(&page, qs[qi], 4u, &b4, &l4), MK_OK);
+            MK_ASSERT(l1 == l4 && memcmp(b1, b4, l1) == 0);
+            MK_ASSERT_STATUS(mk_mhsp_decode(b1, l1, &dec), MK_OK);
+            MK_ASSERT(dec.envelope.version == MK_HYBRID_VERSION_V3);
+            MK_ASSERT(dec.envelope.flags == exp_flags[qi]);
+            MK_ASSERT(dec.envelope.header_bytes == MK_MHSP_V3_HEADER_BYTES);
+            MK_ASSERT(dec.envelope.recurrent_quant == qs[qi]);
+            MK_ASSERT(dec.has_multimodal == 1);
+            MK_ASSERT(dec.multimodal.mrope_delta == -58);
+            MK_ASSERT(dec.multimodal.mrope_sec[0] == 11u &&
+                      dec.multimodal.mrope_sec[1] == 11u &&
+                      dec.multimodal.mrope_sec[2] == 10u);
+            MK_ASSERT(dec.multimodal.mm_flags ==
+                      (MK_MHSP_MM_FLAG_HAS_MEDIA | MK_MHSP_MM_FLAG_HAS_CANVAS_MROPE));
+            MK_ASSERT(dec.multimodal.next_image_idx == 1u);
+            MK_ASSERT_STATUS(mk_mhsp_verify_media_digest(&dec, media_dig), MK_OK);
+            MK_ASSERT_STATUS(mk_mhsp_verify_media_digest(&dec, wrong_dig), MK_ERR_DIGEST_MISMATCH);
+            MK_ASSERT_STATUS(mk_mhsp_encode(&dec, qs[qi], &re, &rl), MK_OK);
+            MK_ASSERT(rl == l1 && memcmp(re, b1, l1) == 0);
+            mk_free(re);
+            mk_mhsp_page_free(&dec);
+            mk_free(b1);
+            mk_free(b4);
+        }
+    }
+
+    /* Direct boundary validation checks (incl. INT32_MIN & UINT32_MAX without UB) */
+    {
+        mk_mhsp_mm_ext_t ext;
+        uint8_t *bad_b = NULL;
+        size_t bad_l = 0u;
+
+        memset(&ext, 0, sizeof(ext));
+        MK_ASSERT_STATUS(mk_mhsp_mm_ext_validate(&ext, n_pos, tmax, 64u), MK_OK);
+        MK_ASSERT_STATUS(mk_mhsp_mm_ext_validate(NULL, n_pos, tmax, 64u), MK_ERR_INVALID_ARG);
+
+        ext.mm_flags = MK_MHSP_MM_FLAG_HAS_CANVAS_MROPE;
+        ext.mrope_sec[0] = 11u; ext.mrope_sec[1] = 11u; ext.mrope_sec[2] = 10u;
+        ext.mrope_delta = -(int32_t)n_pos;
+        MK_ASSERT_STATUS(mk_mhsp_mm_ext_validate(&ext, n_pos, tmax, 64u), MK_OK);
+        ext.mrope_delta = -(int32_t)n_pos - 1;
+        MK_ASSERT_STATUS(mk_mhsp_mm_ext_validate(&ext, n_pos, tmax, 64u), MK_ERR_BAD_HEADER);
+        ext.mrope_delta = INT32_MIN;
+        MK_ASSERT_STATUS(mk_mhsp_mm_ext_validate(&ext, n_pos, tmax, 64u), MK_ERR_BAD_HEADER);
+        ext.mrope_delta = (int32_t)tmax;
+        MK_ASSERT_STATUS(mk_mhsp_mm_ext_validate(&ext, n_pos, tmax, 64u), MK_OK);
+        ext.mrope_delta = (int32_t)tmax + 1;
+        MK_ASSERT_STATUS(mk_mhsp_mm_ext_validate(&ext, n_pos, tmax, 64u), MK_ERR_BAD_HEADER);
+        ext.mrope_delta = INT32_MAX;
+        MK_ASSERT_STATUS(mk_mhsp_mm_ext_validate(&ext, n_pos, UINT32_MAX, 64u), MK_OK);
+
+        /* Encode fails closed if envelope declares v3 without has_multimodal */
+        page.has_multimodal = 0;
+        page.envelope.version = MK_HYBRID_VERSION_V3;
+        MK_ASSERT_STATUS(mk_mhsp_encode(&page, MK_RECURRENT_FP32, &bad_b, &bad_l), MK_ERR_BAD_HEADER);
+        MK_ASSERT(bad_b == NULL && bad_l == 0u);
+        MK_ASSERT_STATUS(mk_mhsp_verify_media_digest(&page, media_dig), MK_ERR_SECURITY);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *env_dir = getenv("MONGRELKV_CONFORMANCE_DIR");
     int i;
@@ -3768,6 +3971,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_mkkv_byte_caps_and_env_overrides);
     RUN_TEST(test_zero_borrow_int4_swar_and_simd_parity);
     RUN_TEST(test_hadamard_fwht_v_mla_and_heavy_tail_snr);
+    RUN_TEST(test_mhsp_v3_multimodal_roundtrip_and_negatives);
 
     printf("C11 tests: %d run, %d failed\n", g_tests_run, g_tests_failed);
     return (g_tests_failed == 0) ? 0 : 1;

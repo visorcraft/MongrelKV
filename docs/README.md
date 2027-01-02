@@ -12,12 +12,13 @@ Welcome to the documentation for **MongrelKV™**, the open-standard binary wire
 
 - [MongrelKV v1 / v2 (`spec/MKKV-v2.md`)](../spec/MKKV-v2.md) — Sparse global-only attention KV-cache binary page format (magic `"MKKV"`).
 - [MHSP v1 / v2 (`spec/MHSP-v2.md`)](../spec/MHSP-v2.md) — Qwen4 hybrid recurrent-state binary page format (`QSA + GDN + PLE`, magic `"MHSP"`).
+- [MHSP v3 (`spec/MHSP-v3.md`)](../spec/MHSP-v3.md) - Additive 272-byte multimodal hybrid recurrent-state extension (Canvas M-RoPE `mrope_delta` / `mrope_sec`, `mm_flags`, `next_image_idx`, and 256-bit `media_digest`).
 - [CHSP v1 / v2 (`spec/CHSP-v2.md`)](../spec/CHSP-v2.md) — Cascade 3 hybrid recurrent-state binary page format (`Mamba-2 + Attention / NoPE`, magic `"CHSP"`).
 - [Security & Isolation (`spec/SECURITY.md`)](../spec/SECURITY.md) — Cryptographic integrity, canonical HMAC-SHA256 manifests, configurable decompression-bomb ceilings (`1 GiB` / `4 GiB` default; `4 GiB` / `16 GiB` hard caps), `O_NOFOLLOW` confinement, and multi-tenant cache isolation.
 
 ## Conformance & Reference SDKs
 
-- [Conformance Suite](../conformance/README.md) — Machine-readable index (`conformance/vectors.json`) of all 68 positive, negative, security, RoPE, and numeric parity test vectors.
+- [Conformance Suite](../conformance/README.md) - Machine-readable index (`conformance/vectors.json`) of all 89 positive, negative, security, RoPE, and numeric parity test vectors.
 - **Rust crate (`rust/`):** Minimal-dependency `mongrelkv` crate (`rust-version = "1.87"`).
 - **Python package (`python/`):** Lightweight `mongrelkv` package and `mongrelkv-verify` CLI (`Python >= 3.10`).
 - **Single-header C11 / C++17 (`c/mongrelkv.h`):** Zero-dependency header-only codec, verifier, zero-borrow SWAR/AVX2/AVX-VNNI `int4_g32` fast path, canonical FP64 FWHT helpers, and RoPE rebaser (plus optional CUDA device helpers in `c/mongrelkv_cuda.cuh`).

@@ -3795,6 +3795,12 @@ def _hydrate_mhsp(
         raise MongrelKVCompatibilityError(
             "MHSP hybrid-state pages are full prefix snapshots and require pos_offset == 0"
         )
+    if page.multimodal is not None and (
+        page.multimodal.has_media or page.multimodal.has_canvas_mrope
+    ):
+        raise MongrelKVCompatibilityError(
+            "MHSP v3 multimodal pages with media or Canvas M-RoPE are not supported by text-only MLX hydration"
+        )
     if hydrated_entry is None and not page.tensors_decoded:
         raise MongrelKVValidationError(
             "Cannot hydrate metadata-only MHSP page without decoded tensors or raw_blob"

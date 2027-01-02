@@ -17,13 +17,14 @@ use mongrelkv::{
     quantize_mkkv_layer_kv, quantize_mkkv_tensor, rebase_rope_keys_f32, sha256_bytes, sha256_hex,
     try_compute_prefix_cache_isolation_salt, BaseFingerprint, CascadeAttnLayer, CascadeHeader,
     CascadeKvType, CascadeMambaLayer, CascadeStatePage, HybridEnvelope, HybridFamily,
-    HybridRecurrentQuant, KvQuantKind, MemoryPageManifest, MkkvLayer, MkkvPage, MongrelKvScope,
-    Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow, Qwen4LayerState,
-    Qwen4StatePage, Result, RopeStyle, BASE_FINGERPRINT_SCHEMA_V2, BOLT_GLOBAL_HEAD_DIM,
-    BOLT_GLOBAL_ROPE_BASE, BOLT_GLOBAL_ROPE_DIM, BOLT_KV_HEADS, BOLT_LOCAL_HEAD_DIM,
-    HYBRID_FINGERPRINT_BYTES, MHSP_INDEXER_RING_ENTRIES, MHSP_LAYER_TYPE_GDN, MHSP_LAYER_TYPE_QSA,
-    MHSP_PRESENCE_CONV, MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV,
-    MKKV_HEADER_BYTES, MKKV_MAGIC, MKKV_QUANT_MIXED_V2, MKKV_VERSION_V2, MLA_B512_HEAD_DIM,
+    HybridRecurrentQuant, KvQuantKind, MemoryPageManifest, MhspMultimodalExt, MkkvLayer, MkkvPage,
+    MongrelKvScope, Qwen4GdnState, Qwen4Header, Qwen4IndexerState, Qwen4KvType, Qwen4LayerRow,
+    Qwen4LayerState, Qwen4StatePage, Result, RopeStyle, BASE_FINGERPRINT_SCHEMA_V2,
+    BOLT_GLOBAL_HEAD_DIM, BOLT_GLOBAL_ROPE_BASE, BOLT_GLOBAL_ROPE_DIM, BOLT_KV_HEADS,
+    BOLT_LOCAL_HEAD_DIM, HYBRID_FINGERPRINT_BYTES, MHSP_INDEXER_RING_ENTRIES, MHSP_LAYER_TYPE_GDN,
+    MHSP_LAYER_TYPE_QSA, MHSP_MM_FLAG_HAS_CANVAS_MROPE, MHSP_MM_FLAG_HAS_MEDIA, MHSP_PRESENCE_CONV,
+    MHSP_PRESENCE_GDN, MHSP_PRESENCE_INDEXER, MHSP_PRESENCE_KV, MKKV_HEADER_BYTES, MKKV_MAGIC,
+    MKKV_QUANT_MIXED_V2, MKKV_VERSION_V2, MLA_B512_HEAD_DIM,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -240,6 +241,7 @@ fn build_qwen4_page(kv_type: Qwen4KvType, n_pos: u32, seed: usize) -> Result<Qwe
     Ok(Qwen4StatePage {
         envelope,
         header,
+        multimodal: None,
         layers: vec![qsa_layer, gdn_layer],
         ple_conv,
         tok_hist,
@@ -651,9 +653,33 @@ fn generate_all(out_dir: &Path) -> Result<()> {
         }
     }
 
-    // --- 2. MHSP v1 & v2 positive fixtures ---
+    // --- 2. MHSP v1, v2 & v3 positive fixtures ---
     let mhsp_f16_src = build_qwen4_page(Qwen4KvType::F16, 4, 100)?;
     let mhsp_q8_src = build_qwen4_page(Qwen4KvType::Q8_0, 4, 120)?;
+    let mut mhsp_v3_fp32_src = mhsp_f16_src.clone();
+    mhsp_v3_fp32_src.multimodal = Some(MhspMultimodalExt {
+        mrope_delta: -2,
+        mrope_sec: [11, 11, 10],
+        mm_flags: MHSP_MM_FLAG_HAS_MEDIA | MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+        next_image_idx: 1,
+        media_digest: fp32_seed(0x44),
+    });
+    let mut mhsp_v3_int8_src = mhsp_q8_src.clone();
+    mhsp_v3_int8_src.multimodal = Some(MhspMultimodalExt {
+        mrope_delta: -2,
+        mrope_sec: [11, 11, 10],
+        mm_flags: MHSP_MM_FLAG_HAS_MEDIA | MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+        next_image_idx: 2,
+        media_digest: fp32_seed(0x45),
+    });
+    let mut mhsp_v3_bf16_src = mhsp_f16_src.clone();
+    mhsp_v3_bf16_src.multimodal = Some(MhspMultimodalExt {
+        mrope_delta: 0,
+        mrope_sec: [0, 0, 0],
+        mm_flags: MHSP_MM_FLAG_HAS_MEDIA,
+        next_image_idx: 1,
+        media_digest: fp32_seed(0x46),
+    });
     let mhsp_cases: Vec<(&str, &Qwen4StatePage, HybridRecurrentQuant)> = vec![
         ("mhsp_v1", &mhsp_f16_src, HybridRecurrentQuant::Fp32),
         (
@@ -662,9 +688,26 @@ fn generate_all(out_dir: &Path) -> Result<()> {
             HybridRecurrentQuant::Int8Group32,
         ),
         ("mhsp_v2_bf16", &mhsp_f16_src, HybridRecurrentQuant::Bf16),
+        (
+            "mhsp_v3_mm_fp32",
+            &mhsp_v3_fp32_src,
+            HybridRecurrentQuant::Fp32,
+        ),
+        (
+            "mhsp_v3_mm_int8_g32",
+            &mhsp_v3_int8_src,
+            HybridRecurrentQuant::Int8Group32,
+        ),
+        (
+            "mhsp_v3_mm_bf16",
+            &mhsp_v3_bf16_src,
+            HybridRecurrentQuant::Bf16,
+        ),
     ];
     let mut mhsp_v1_wire = Vec::new();
     let mut mhsp_v2_int8_wire = Vec::new();
+    let mut mhsp_v3_fp32_wire = Vec::new();
+    let mut mhsp_v3_bf16_wire = Vec::new();
     let mhsp_q8_v1_len = mhsp_q8_src
         .encode_with_quant(HybridRecurrentQuant::Fp32)?
         .len();
@@ -707,7 +750,7 @@ fn generate_all(out_dir: &Path) -> Result<()> {
         let ple_sha = f32_slice_le_sha256(&[decoded.ple_conv.as_slice()]);
         let crc = crc32_ieee(&wire);
         let sha = sha256_hex(&wire);
-        positive_entries.push(json!({
+        let mut entry = json!({
             "id": id,
             "format": "MHSP",
             "version": decoded.envelope.version,
@@ -726,12 +769,29 @@ fn generate_all(out_dir: &Path) -> Result<()> {
             "decoded_state_f32_le_sha256": state_sha,
             "decoded_kv_f32_le_sha256": kv_sha,
             "ple_conv_f32_le_sha256": ple_sha,
-        }));
+        });
+        if let Some(ext) = decoded.multimodal {
+            let obj = entry.as_object_mut().expect("object");
+            obj.insert("header_bytes".into(), json!(decoded.envelope.header_bytes));
+            obj.insert("mm_flags".into(), json!(ext.mm_flags));
+            obj.insert("mrope_delta".into(), json!(ext.mrope_delta));
+            obj.insert("mrope_sec".into(), json!(ext.mrope_sec));
+            obj.insert("next_image_idx".into(), json!(ext.next_image_idx));
+            obj.insert(
+                "media_digest".into(),
+                json!(mongrelkv::security::bytes_to_hex(&ext.media_digest)),
+            );
+        }
+        positive_entries.push(entry);
         if id == "mhsp_v1" {
             mhsp_v1_wire = wire;
         } else if id == "mhsp_v2_int8_g32" {
             mhsp_v2_len = wire.len();
             mhsp_v2_int8_wire = wire;
+        } else if id == "mhsp_v3_mm_fp32" {
+            mhsp_v3_fp32_wire = wire;
+        } else if id == "mhsp_v3_mm_bf16" {
+            mhsp_v3_bf16_wire = wire;
         }
     }
 
@@ -1177,15 +1237,15 @@ fn generate_all(out_dir: &Path) -> Result<()> {
         &b,
     )?;
 
-    // 6.12 MHSP bad version
+    // 6.12 MHSP bad version (version 4 unsupported after v3)
     let mut b = mhsp_v1_wire.clone();
-    b[4..6].copy_from_slice(&3u16.to_le_bytes());
+    b[4..6].copy_from_slice(&4u16.to_le_bytes());
     add_neg(
         "mhsp_bad_version",
         "MHSP",
         "mhsp",
         "bad_version",
-        "Unsupported MHSP version 3",
+        "Unsupported MHSP version 4",
         &b,
     )?;
 
@@ -1572,6 +1632,277 @@ fn generate_all(out_dir: &Path) -> Result<()> {
         }));
     }
 
+    // 6.39..6.56 MHSP v3 multimodal & CHSP v3 fail-closed negative fixtures
+    let mut add_neg_v3 = |id: &str,
+                          format: &str,
+                          ext: &str,
+                          expected_err: &str,
+                          desc: &str,
+                          bytes: &[u8]|
+     -> Result<()> {
+        let rel = format!("negative/{id}.{ext}");
+        write_bytes(out_dir, &rel, bytes)?;
+        neg_entries.push(json!({
+            "id": id,
+            "format": format,
+            "path": rel,
+            "byte_len": bytes.len(),
+            "expected_error": expected_err,
+            "description": desc,
+        }));
+        Ok(())
+    };
+
+    // 6.39 MHSP v3 with legacy 228-byte header_bytes
+    {
+        let mut b = mhsp_v1_wire.clone();
+        b[4..6].copy_from_slice(&3u16.to_le_bytes());
+        add_neg_v3(
+            "mhsp_v3_header_bytes_228",
+            "MHSP",
+            "mhsp",
+            "invalid_header",
+            "MHSP v3 with legacy header_bytes=228 instead of 272 must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.40 MHSP v3 truncated inside [228..272) multimodal extension block
+    add_neg_v3(
+        "mhsp_v3_truncated_header",
+        "MHSP",
+        "mhsp",
+        "truncated",
+        "MHSP v3 truncated to 250 bytes inside multimodal extension header",
+        &mhsp_v3_fp32_wire[..250],
+    )?;
+
+    // 6.41 MHSP v3 invalid recurrent quantization code in flags (0x0006)
+    {
+        let mut b = mhsp_v3_fp32_wire.clone();
+        b[6..8].copy_from_slice(&0x0006u16.to_le_bytes());
+        add_neg_v3(
+            "mhsp_v3_bad_quant_flags",
+            "MHSP",
+            "mhsp",
+            "invalid_quant_id",
+            "MHSP v3 flags=0x0006 carries invalid recurrent quantization code",
+            &b,
+        )?;
+    }
+
+    // 6.42 MHSP v3 reserved envelope flag bit set (0x0010)
+    {
+        let mut b = mhsp_v3_fp32_wire.clone();
+        b[6..8].copy_from_slice(&0x0010u16.to_le_bytes());
+        add_neg_v3(
+            "mhsp_v3_reserved_flags",
+            "MHSP",
+            "mhsp",
+            "nonzero_flags",
+            "MHSP v3 envelope reserved flag bit 4 (0x0010) must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.43 MHSP v3 enable_thinking bit 0 set (0x0001)
+    {
+        let mut b = mhsp_v3_fp32_wire.clone();
+        b[6..8].copy_from_slice(&0x0001u16.to_le_bytes());
+        add_neg_v3(
+            "mhsp_v3_enable_thinking_set",
+            "MHSP",
+            "mhsp",
+            "enable_thinking_forbidden",
+            "MHSP v3 envelope flags bit 0 (enable_thinking) must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.44 MHSP v3 reserved mm_flags bit set (0x04)
+    {
+        let mut b = mhsp_v3_fp32_wire.clone();
+        b[238] |= 0x04u8;
+        add_neg_v3(
+            "mhsp_v3_reserved_mm_flags",
+            "MHSP",
+            "mhsp",
+            "nonzero_flags",
+            "MHSP v3 mm_flags reserved bit 2 (0x04) must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.45 MHSP v3 non-zero mrope_delta when HAS_CANVAS_MROPE is clear
+    {
+        let mut b = mhsp_v3_bf16_wire.clone();
+        b[228..232].copy_from_slice(&(-1i32).to_le_bytes());
+        add_neg_v3(
+            "mhsp_v3_delta_without_mrope",
+            "MHSP",
+            "mhsp",
+            "invalid_header",
+            "MHSP v3 non-zero mrope_delta=-1 with HAS_CANVAS_MROPE clear must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.46 MHSP v3 non-zero mrope_sec when HAS_CANVAS_MROPE is clear
+    {
+        let mut b = mhsp_v3_bf16_wire.clone();
+        b[232..234].copy_from_slice(&11u16.to_le_bytes());
+        add_neg_v3(
+            "mhsp_v3_sec_without_mrope",
+            "MHSP",
+            "mhsp",
+            "invalid_header",
+            "MHSP v3 non-zero mrope_sec with HAS_CANVAS_MROPE clear must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.47 MHSP v3 mrope_delta < -n_pos (-5 < -4)
+    {
+        let mut b = mhsp_v3_fp32_wire.clone();
+        b[228..232].copy_from_slice(&(-5i32).to_le_bytes());
+        add_neg_v3(
+            "mhsp_v3_delta_below_neg_npos",
+            "MHSP",
+            "mhsp",
+            "invalid_header",
+            "MHSP v3 mrope_delta=-5 below -n_pos (-4) must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.48 MHSP v3 mrope_delta > tmax (65 > 64)
+    {
+        let mut b = mhsp_v3_fp32_wire.clone();
+        b[228..232].copy_from_slice(&65i32.to_le_bytes());
+        add_neg_v3(
+            "mhsp_v3_delta_above_tmax",
+            "MHSP",
+            "mhsp",
+            "invalid_header",
+            "MHSP v3 mrope_delta=65 above tmax=64 must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.49 MHSP v3 zero element in mrope_sec when HAS_CANVAS_MROPE is set
+    {
+        let mut b = mhsp_v3_fp32_wire.clone();
+        b[234..236].copy_from_slice(&0u16.to_le_bytes());
+        add_neg_v3(
+            "mhsp_v3_mrope_zero_sec",
+            "MHSP",
+            "mhsp",
+            "invalid_header",
+            "MHSP v3 mrope_sec=[11,0,10] with HAS_CANVAS_MROPE set must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.50 MHSP v3 2 * sum(mrope_sec) > head_dim (2 * (12+11+10) = 66 > 64)
+    {
+        let mut b = mhsp_v3_fp32_wire.clone();
+        b[232..234].copy_from_slice(&12u16.to_le_bytes());
+        add_neg_v3(
+            "mhsp_v3_mrope_sec_exceeds_hd",
+            "MHSP",
+            "mhsp",
+            "invalid_header",
+            "MHSP v3 2*sum(mrope_sec)=66 exceeding head_dim=64 must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.51 MHSP v3 all-zero media_digest when HAS_MEDIA is set
+    {
+        let mut b = mhsp_v3_fp32_wire.clone();
+        b[240..272].fill(0u8);
+        add_neg_v3(
+            "mhsp_v3_media_zero_digest",
+            "MHSP",
+            "mhsp",
+            "invalid_header",
+            "MHSP v3 all-zero media_digest with HAS_MEDIA set must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.52 MHSP v3 non-zero media_digest when HAS_MEDIA is clear
+    {
+        let mut b = mhsp_v3_fp32_wire.clone();
+        b[238] = MHSP_MM_FLAG_HAS_CANVAS_MROPE;
+        b[239] = 0u8;
+        add_neg_v3(
+            "mhsp_v3_digest_without_media",
+            "MHSP",
+            "mhsp",
+            "invalid_header",
+            "MHSP v3 non-zero media_digest with HAS_MEDIA clear must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.53 MHSP v3 next_image_idx=0 when HAS_MEDIA is set
+    {
+        let mut b = mhsp_v3_fp32_wire.clone();
+        b[239] = 0u8;
+        add_neg_v3(
+            "mhsp_v3_media_zero_img_idx",
+            "MHSP",
+            "mhsp",
+            "invalid_header",
+            "MHSP v3 next_image_idx=0 with HAS_MEDIA set must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.54 MHSP v3 non-zero next_image_idx when HAS_MEDIA is clear
+    {
+        let mut b = mhsp_v3_bf16_wire.clone();
+        b[238] = 0u8;
+        b[240..272].fill(0u8);
+        add_neg_v3(
+            "mhsp_v3_img_idx_without_media",
+            "MHSP",
+            "mhsp",
+            "invalid_header",
+            "MHSP v3 next_image_idx=1 with HAS_MEDIA clear must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.55 MHSP v3 next_image_idx=17 > 16
+    {
+        let mut b = mhsp_v3_fp32_wire.clone();
+        b[239] = 17u8;
+        add_neg_v3(
+            "mhsp_v3_img_idx_over_max",
+            "MHSP",
+            "mhsp",
+            "invalid_header",
+            "MHSP v3 next_image_idx=17 exceeds maximum 16 and must fail closed",
+            &b,
+        )?;
+    }
+
+    // 6.56 CHSP version 3 must fail closed (v3 is strictly MHSP-only)
+    {
+        let mut b = chsp_v1_wire.clone();
+        b[4..6].copy_from_slice(&3u16.to_le_bytes());
+        add_neg_v3(
+            "chsp_v3_rejected",
+            "CHSP",
+            "chsp",
+            "bad_version",
+            "CHSP version 3 is unsupported and must fail closed",
+            &b,
+        )?;
+    }
+
     // --- 7. Cross-language Q8_0 direct-division boundary & cache-salt golden vectors ---
     let mut q8_boundary_vals = vec![0.0f32; 32];
     q8_boundary_vals[0] = 173_990.0f32 / 1024.0f32; // exact 169.912109375
@@ -1599,7 +1930,7 @@ fn generate_all(out_dir: &Path) -> Result<()> {
     // --- 8. Write conformance/vectors.json ---
     let vectors = json!({
         "schema_version": 1,
-        "description": "Official MongrelKV cross-language conformance test vectors (MKKV v1/v2, MHSP v1/v2, CHSP v1/v2, Security/HMAC, RoPE, and Adversarial Negative fixtures).",
+        "description": "Official MongrelKV cross-language conformance test vectors (MKKV v1/v2, MHSP v1/v2/v3, CHSP v1/v2, Security/HMAC, RoPE, and Adversarial Negative fixtures).",
         "positive": positive_entries,
         "hybrid_compression_ratios": {
             "note": "Production ratios reflect full Qwen4-27B and Cascade-3-30B-A3B Q8_0 KV geometries; fixture byte counts compare identical Q8_0 KV geometries in v1 (FP32 recurrent) vs v2 (Int8Group32 recurrent).",

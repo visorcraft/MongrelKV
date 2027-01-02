@@ -138,6 +138,7 @@ def _summarize_page(loaded: Any) -> Dict[str, Any]:
         summary.update(
             {
                 "format": f"mhsp_v{page.envelope.version}",
+                "header_bytes": page.envelope.header_bytes,
                 "n_pos": page.envelope.n_pos,
                 "tmax": page.envelope.tmax,
                 "n_layers": page.header.n_layers,
@@ -146,6 +147,16 @@ def _summarize_page(loaded: Any) -> Dict[str, Any]:
                 "recurrent_quant": page.recurrent_quant.label,
             }
         )
+        if page.multimodal is not None:
+            summary.update(
+                {
+                    "mm_flags": page.multimodal.mm_flags,
+                    "mrope_delta": page.multimodal.mrope_delta,
+                    "mrope_sec": list(page.multimodal.mrope_sec),
+                    "next_image_idx": page.multimodal.next_image_idx,
+                    "media_digest": page.multimodal.media_digest.hex(),
+                }
+            )
     elif isinstance(page, CascadeStatePage):
         summary.update(
             {

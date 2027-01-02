@@ -1,5 +1,5 @@
 {
-  "description": "Official MongrelKV cross-language conformance test vectors (MKKV v1/v2, MHSP v1/v2, CHSP v1/v2, Security/HMAC, RoPE, and Adversarial Negative fixtures).",
+  "description": "Official MongrelKV cross-language conformance test vectors (MKKV v1/v2, MHSP v1/v2/v3, CHSP v1/v2, Security/HMAC, RoPE, and Adversarial Negative fixtures).",
   "hybrid_compression_ratios": {
     "chsp_q8_0_fixture_v1_bytes": 12702,
     "chsp_q8_0_fixture_v2_int8_g32_bytes": 6686,
@@ -100,7 +100,7 @@
     },
     {
       "byte_len": 13460,
-      "description": "Unsupported MHSP version 3",
+      "description": "Unsupported MHSP version 4",
       "expected_error": "bad_version",
       "format": "MHSP",
       "id": "mhsp_bad_version",
@@ -316,6 +316,150 @@
       "id": "mkkv_v2_fwht_kv_on_mla_scope",
       "path": "negative/mkkv_v2_fwht_kv_on_mla_scope.mkkv",
       "strict_bolt_geometry": false
+    },
+    {
+      "byte_len": 13460,
+      "description": "MHSP v3 with legacy header_bytes=228 instead of 272 must fail closed",
+      "expected_error": "invalid_header",
+      "format": "MHSP",
+      "id": "mhsp_v3_header_bytes_228",
+      "path": "negative/mhsp_v3_header_bytes_228.mhsp"
+    },
+    {
+      "byte_len": 250,
+      "description": "MHSP v3 truncated to 250 bytes inside multimodal extension header",
+      "expected_error": "truncated",
+      "format": "MHSP",
+      "id": "mhsp_v3_truncated_header",
+      "path": "negative/mhsp_v3_truncated_header.mhsp"
+    },
+    {
+      "byte_len": 13504,
+      "description": "MHSP v3 flags=0x0006 carries invalid recurrent quantization code",
+      "expected_error": "invalid_quant_id",
+      "format": "MHSP",
+      "id": "mhsp_v3_bad_quant_flags",
+      "path": "negative/mhsp_v3_bad_quant_flags.mhsp"
+    },
+    {
+      "byte_len": 13504,
+      "description": "MHSP v3 envelope reserved flag bit 4 (0x0010) must fail closed",
+      "expected_error": "nonzero_flags",
+      "format": "MHSP",
+      "id": "mhsp_v3_reserved_flags",
+      "path": "negative/mhsp_v3_reserved_flags.mhsp"
+    },
+    {
+      "byte_len": 13504,
+      "description": "MHSP v3 envelope flags bit 0 (enable_thinking) must fail closed",
+      "expected_error": "enable_thinking_forbidden",
+      "format": "MHSP",
+      "id": "mhsp_v3_enable_thinking_set",
+      "path": "negative/mhsp_v3_enable_thinking_set.mhsp"
+    },
+    {
+      "byte_len": 13504,
+      "description": "MHSP v3 mm_flags reserved bit 2 (0x04) must fail closed",
+      "expected_error": "nonzero_flags",
+      "format": "MHSP",
+      "id": "mhsp_v3_reserved_mm_flags",
+      "path": "negative/mhsp_v3_reserved_mm_flags.mhsp"
+    },
+    {
+      "byte_len": 11456,
+      "description": "MHSP v3 non-zero mrope_delta=-1 with HAS_CANVAS_MROPE clear must fail closed",
+      "expected_error": "invalid_header",
+      "format": "MHSP",
+      "id": "mhsp_v3_delta_without_mrope",
+      "path": "negative/mhsp_v3_delta_without_mrope.mhsp"
+    },
+    {
+      "byte_len": 11456,
+      "description": "MHSP v3 non-zero mrope_sec with HAS_CANVAS_MROPE clear must fail closed",
+      "expected_error": "invalid_header",
+      "format": "MHSP",
+      "id": "mhsp_v3_sec_without_mrope",
+      "path": "negative/mhsp_v3_sec_without_mrope.mhsp"
+    },
+    {
+      "byte_len": 13504,
+      "description": "MHSP v3 mrope_delta=-5 below -n_pos (-4) must fail closed",
+      "expected_error": "invalid_header",
+      "format": "MHSP",
+      "id": "mhsp_v3_delta_below_neg_npos",
+      "path": "negative/mhsp_v3_delta_below_neg_npos.mhsp"
+    },
+    {
+      "byte_len": 13504,
+      "description": "MHSP v3 mrope_delta=65 above tmax=64 must fail closed",
+      "expected_error": "invalid_header",
+      "format": "MHSP",
+      "id": "mhsp_v3_delta_above_tmax",
+      "path": "negative/mhsp_v3_delta_above_tmax.mhsp"
+    },
+    {
+      "byte_len": 13504,
+      "description": "MHSP v3 mrope_sec=[11,0,10] with HAS_CANVAS_MROPE set must fail closed",
+      "expected_error": "invalid_header",
+      "format": "MHSP",
+      "id": "mhsp_v3_mrope_zero_sec",
+      "path": "negative/mhsp_v3_mrope_zero_sec.mhsp"
+    },
+    {
+      "byte_len": 13504,
+      "description": "MHSP v3 2*sum(mrope_sec)=66 exceeding head_dim=64 must fail closed",
+      "expected_error": "invalid_header",
+      "format": "MHSP",
+      "id": "mhsp_v3_mrope_sec_exceeds_hd",
+      "path": "negative/mhsp_v3_mrope_sec_exceeds_hd.mhsp"
+    },
+    {
+      "byte_len": 13504,
+      "description": "MHSP v3 all-zero media_digest with HAS_MEDIA set must fail closed",
+      "expected_error": "invalid_header",
+      "format": "MHSP",
+      "id": "mhsp_v3_media_zero_digest",
+      "path": "negative/mhsp_v3_media_zero_digest.mhsp"
+    },
+    {
+      "byte_len": 13504,
+      "description": "MHSP v3 non-zero media_digest with HAS_MEDIA clear must fail closed",
+      "expected_error": "invalid_header",
+      "format": "MHSP",
+      "id": "mhsp_v3_digest_without_media",
+      "path": "negative/mhsp_v3_digest_without_media.mhsp"
+    },
+    {
+      "byte_len": 13504,
+      "description": "MHSP v3 next_image_idx=0 with HAS_MEDIA set must fail closed",
+      "expected_error": "invalid_header",
+      "format": "MHSP",
+      "id": "mhsp_v3_media_zero_img_idx",
+      "path": "negative/mhsp_v3_media_zero_img_idx.mhsp"
+    },
+    {
+      "byte_len": 11456,
+      "description": "MHSP v3 next_image_idx=1 with HAS_MEDIA clear must fail closed",
+      "expected_error": "invalid_header",
+      "format": "MHSP",
+      "id": "mhsp_v3_img_idx_without_media",
+      "path": "negative/mhsp_v3_img_idx_without_media.mhsp"
+    },
+    {
+      "byte_len": 13504,
+      "description": "MHSP v3 next_image_idx=17 exceeds maximum 16 and must fail closed",
+      "expected_error": "invalid_header",
+      "format": "MHSP",
+      "id": "mhsp_v3_img_idx_over_max",
+      "path": "negative/mhsp_v3_img_idx_over_max.mhsp"
+    },
+    {
+      "byte_len": 13662,
+      "description": "CHSP version 3 is unsupported and must fail closed",
+      "expected_error": "bad_version",
+      "format": "CHSP",
+      "id": "chsp_v3_rejected",
+      "path": "negative/chsp_v3_rejected.chsp"
     }
   ],
   "negative_security": [
@@ -818,6 +962,96 @@
       "sha256": "2d597d8d88c605bb6529e6ea22a90305cf79ce9f91874c3167e43eb2feacd7aa",
       "tmax": 64,
       "version": 2
+    },
+    {
+      "byte_len": 13504,
+      "crc32": 3839373283,
+      "crc32_hex": "e4d82fe3",
+      "decoded_kv_f32_le_sha256": "1f3724172d7034da5deeee6095d3ca1744dea62a75b413c59dd009fb5ffe8848",
+      "decoded_state_f32_le_sha256": "ed0370db2808afa126c0f77d54c7193f282cdab62459892e125a278a302a4877",
+      "format": "MHSP",
+      "header_bytes": 272,
+      "id": "mhsp_v3_mm_fp32",
+      "kv_type": "f16",
+      "media_digest": "4445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60616263",
+      "mm_flags": 3,
+      "mrope_delta": -2,
+      "mrope_sec": [
+        11,
+        11,
+        10
+      ],
+      "n_gdn": 1,
+      "n_layers": 2,
+      "n_pos": 4,
+      "n_qsa": 1,
+      "next_image_idx": 1,
+      "path": "positive/mhsp_v3_mm_fp32.mhsp",
+      "ple_conv_f32_le_sha256": "ee0ac3210173bb655dc3909454bb5e439ab72eec0801f49c430ce767af4e1c7d",
+      "recurrent_quant": "fp32",
+      "sha256": "b69dc6fee208c4e6bd5468ba53e862c0a9fa5b311006c8bd7bfe66724d1ed8d1",
+      "tmax": 64,
+      "version": 3
+    },
+    {
+      "byte_len": 9536,
+      "crc32": 2567242914,
+      "crc32_hex": "990504a2",
+      "decoded_kv_f32_le_sha256": "f674d323300fa586b9d7330d85ca31455bf004c78700245c69a8fb5c4814b986",
+      "decoded_state_f32_le_sha256": "6ecb5ab93cf7f0802c194f343e3a676c48d700c4db2bd39ad33ae268d35ca1a9",
+      "format": "MHSP",
+      "header_bytes": 272,
+      "id": "mhsp_v3_mm_int8_g32",
+      "kv_type": "q8_0",
+      "media_digest": "45464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f6061626364",
+      "mm_flags": 3,
+      "mrope_delta": -2,
+      "mrope_sec": [
+        11,
+        11,
+        10
+      ],
+      "n_gdn": 1,
+      "n_layers": 2,
+      "n_pos": 4,
+      "n_qsa": 1,
+      "next_image_idx": 2,
+      "path": "positive/mhsp_v3_mm_int8_g32.mhsp",
+      "ple_conv_f32_le_sha256": "8aaae2a8cbe081f28b3c0330ec7371085363c6a3a1679ae596a1286f8d584d9b",
+      "recurrent_quant": "int8_g32",
+      "sha256": "8ee24c6413cf76465963b19fbce3535939bedaaab6c2f7a4e78a2b36829acd84",
+      "tmax": 64,
+      "version": 3
+    },
+    {
+      "byte_len": 11456,
+      "crc32": 3811685228,
+      "crc32_hex": "e331b36c",
+      "decoded_kv_f32_le_sha256": "1f3724172d7034da5deeee6095d3ca1744dea62a75b413c59dd009fb5ffe8848",
+      "decoded_state_f32_le_sha256": "ed0370db2808afa126c0f77d54c7193f282cdab62459892e125a278a302a4877",
+      "format": "MHSP",
+      "header_bytes": 272,
+      "id": "mhsp_v3_mm_bf16",
+      "kv_type": "f16",
+      "media_digest": "464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465",
+      "mm_flags": 1,
+      "mrope_delta": 0,
+      "mrope_sec": [
+        0,
+        0,
+        0
+      ],
+      "n_gdn": 1,
+      "n_layers": 2,
+      "n_pos": 4,
+      "n_qsa": 1,
+      "next_image_idx": 1,
+      "path": "positive/mhsp_v3_mm_bf16.mhsp",
+      "ple_conv_f32_le_sha256": "ee0ac3210173bb655dc3909454bb5e439ab72eec0801f49c430ce767af4e1c7d",
+      "recurrent_quant": "bf16",
+      "sha256": "e4993e59243cf8df54cf667479db403cbaabcdaff447a5bd0aa649cc902f2357",
+      "tmax": 64,
+      "version": 3
     },
     {
       "byte_len": 13662,

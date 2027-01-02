@@ -1,20 +1,24 @@
-//! Qwen4 `MHSP` v1 / v2 self-describing hybrid recurrent-state page codec.
+//! Qwen4 `MHSP` v1 / v2 / v3 self-describing hybrid recurrent-state page codec.
 //!
-//! `v1` stores GDN recurrent `state` in FP32. `v2` applies disk-only quantization
-//! (`Int8Group32` or `Bf16`) to the large GDN recurrent `state` matrices (achieving
-//! ~3.22x compression on Qwen4 27B geometry) while keeping QSA/MTP KV, indexer
-//! state, `conv_state`, `ple_conv`, `tok_hist`, and `last_h_nextn` exact, restoring
-//! `gdn.state` once back to FP32 on decode.
+//! `v1` stores GDN recurrent `state` in FP32 (`header_bytes = 228`). `v2` applies
+//! disk-only quantization (`Int8Group32` or `Bf16`) to the large GDN recurrent
+//! `state` matrices while keeping QSA/MTP KV, indexer state, `conv_state`,
+//! `ple_conv`, `tok_hist`, and `last_h_nextn` exact, restoring `gdn.state` once
+//! back to FP32 on decode (`header_bytes = 228`). `v3` adds an additive 44-byte
+//! multimodal extension block `[228..272)` (`header_bytes = 272`) carrying Canvas
+//! M-RoPE continuation state (`mrope_delta`, `mrope_sec`) and full 256-bit
+//! `media_digest` binding across `Fp32`, `Int8Group32`, and `Bf16` recurrent modes.
 
 use std::collections::BTreeSet;
 use std::mem::MaybeUninit;
 
 use crate::{
     hybrid::{
-        checked_byte_len, copy_bytes_to_uninit, detect_hybrid_family, run_tasks_parallel,
-        split_header_payload, validate_hybrid_kv_bytes, write_f32_slice_uninit,
+        checked_byte_len, checked_byte_len_with_limit, copy_bytes_to_uninit, detect_hybrid_family,
+        run_tasks_parallel, split_header_payload, validate_hybrid_kv_bytes, write_f32_slice_uninit,
         write_recurrent_state_uninit, HybridEnvelope, HybridFamily, HybridReader,
-        HybridRecurrentQuant, HYBRID_ENVELOPE_BYTES, MAX_HYBRID_PAGE_BYTES, MHSP_MAGIC,
+        HybridRecurrentQuant, HYBRID_ENVELOPE_BYTES, HYBRID_FINGERPRINT_BYTES,
+        HYBRID_STATE_PAGE_VERSION_V3, MAX_HYBRID_DECODED_BYTES, MAX_HYBRID_PAGE_BYTES, MHSP_MAGIC,
     },
     security::{constant_time_eq, sha256_bytes},
     Error, Result,
@@ -26,6 +30,21 @@ pub const MHSP_KV_TYPE_F16: u8 = 0;
 pub const MHSP_KV_TYPE_Q8_0: u8 = 1;
 /// Fixed MHSP family-header size (18 `u32` geometry fields + 4 trailing bytes).
 pub const MHSP_FIXED_HEADER_BYTES: usize = 76;
+/// Additive MHSP v3 multimodal extension block size in bytes (`[228..272)`).
+pub const MHSP_MM_EXT_BYTES: usize = 44;
+/// Complete MHSP v1 / v2 header size (`152 + 76 = 228` bytes).
+pub const MHSP_V1_V2_HEADER_BYTES: usize = HYBRID_ENVELOPE_BYTES + MHSP_FIXED_HEADER_BYTES;
+/// Complete MHSP v3 header size (`152 + 76 + 44 = 272` bytes).
+pub const MHSP_V3_HEADER_BYTES: usize =
+    HYBRID_ENVELOPE_BYTES + MHSP_FIXED_HEADER_BYTES + MHSP_MM_EXT_BYTES;
+/// `mm_flags` bit 0: prefix contains multimodal media bound by `media_digest`.
+pub const MHSP_MM_FLAG_HAS_MEDIA: u8 = 0x01;
+/// `mm_flags` bit 1: prefix uses 3D Canvas M-RoPE (`mrope_delta` and `mrope_sec` active).
+pub const MHSP_MM_FLAG_HAS_CANVAS_MROPE: u8 = 0x02;
+/// Mask of all defined `mm_flags` bits in MHSP v3.
+pub const MHSP_MM_FLAGS_KNOWN_MASK: u8 = MHSP_MM_FLAG_HAS_MEDIA | MHSP_MM_FLAG_HAS_CANVAS_MROPE;
+/// Maximum supported `next_image_idx` value in MHSP v3 (`0..=16`).
+pub const MHSP_MAX_IMAGES: u8 = 16;
 /// Per-layer table row size in bytes.
 pub const MHSP_LAYER_ROW_BYTES: usize = 16;
 /// Raw indexer ring entry count.
@@ -149,8 +168,9 @@ impl Qwen4Header {
 
     /// Canonical `[NV, DV, DK]` element count of one GDN recurrent state matrix.
     pub fn gdn_state_elements(&self) -> Result<usize> {
-        checked_byte_len(
+        checked_byte_len_with_limit(
             &[self.gdn_nv as u64, self.gdn_dk as u64, self.gdn_dv as u64],
+            MAX_HYBRID_DECODED_BYTES / 4,
             "MHSP GDN state elements",
         )
     }
@@ -186,13 +206,14 @@ impl Qwen4Header {
     }
 
     pub fn kv_f32_bytes(&self, n_pos: u32) -> Result<usize> {
-        checked_byte_len(
+        checked_byte_len_with_limit(
             &[
                 n_pos as u64,
                 self.n_kv_heads as u64,
                 self.head_dim as u64,
                 4,
             ],
+            MAX_HYBRID_DECODED_BYTES,
             "MHSP materialized FP32 KV tensor bytes",
         )
     }
@@ -353,6 +374,170 @@ impl Qwen4Header {
     }
 }
 
+/// Additive 44-byte `MHSP v3` multimodal extension block (`[228..272)`),
+/// strictly present iff `envelope.version == 3`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct MhspMultimodalExt {
+    pub mrope_delta: i32,
+    pub mrope_sec: [u16; 3],
+    pub mm_flags: u8,
+    pub next_image_idx: u8,
+    pub media_digest: [u8; HYBRID_FINGERPRINT_BYTES],
+}
+
+impl MhspMultimodalExt {
+    pub const fn has_media(&self) -> bool {
+        (self.mm_flags & MHSP_MM_FLAG_HAS_MEDIA) != 0
+    }
+
+    pub const fn has_canvas_mrope(&self) -> bool {
+        (self.mm_flags & MHSP_MM_FLAG_HAS_CANVAS_MROPE) != 0
+    }
+
+    pub fn validate(&self, n_pos: u32, tmax: u32, head_dim: u32) -> Result<()> {
+        if (self.mm_flags & !MHSP_MM_FLAGS_KNOWN_MASK) != 0 {
+            return Err(Error::Validation(format!(
+                "MHSP v3 mm_flags has reserved flag bits set (mm_flags=0x{:02x})",
+                self.mm_flags
+            )));
+        }
+        if self.next_image_idx > MHSP_MAX_IMAGES {
+            return Err(Error::Validation(format!(
+                "MHSP v3 header next_image_idx ({}) exceeds maximum {MHSP_MAX_IMAGES}",
+                self.next_image_idx
+            )));
+        }
+        let digest_nonzero = self.media_digest.iter().any(|&b| b != 0);
+        if self.has_media() {
+            if self.next_image_idx == 0 {
+                return Err(Error::Validation(
+                    "MHSP v3 header HAS_MEDIA requires next_image_idx in 1..=16".into(),
+                ));
+            }
+            if !digest_nonzero {
+                return Err(Error::Validation(
+                    "MHSP v3 header HAS_MEDIA requires non-zero media_digest".into(),
+                ));
+            }
+        } else {
+            if self.next_image_idx != 0 {
+                return Err(Error::Validation(format!(
+                    "MHSP v3 header next_image_idx ({}) must be 0 when HAS_MEDIA is clear",
+                    self.next_image_idx
+                )));
+            }
+            if digest_nonzero {
+                return Err(Error::Validation(
+                    "MHSP v3 header media_digest must be all-zero when HAS_MEDIA is clear".into(),
+                ));
+            }
+        }
+
+        if self.has_canvas_mrope() {
+            let delta = i64::from(self.mrope_delta);
+            let min_delta = -i64::from(n_pos);
+            let max_delta = i64::from(tmax);
+            if delta < min_delta || delta > max_delta {
+                return Err(Error::Validation(format!(
+                    "MHSP v3 header mrope_delta ({delta}) outside [{min_delta}, {max_delta}]"
+                )));
+            }
+            if self.mrope_sec[0] == 0 || self.mrope_sec[1] == 0 || self.mrope_sec[2] == 0 {
+                return Err(Error::Validation(format!(
+                    "MHSP v3 header HAS_CANVAS_MROPE requires non-zero mrope_sec sections (got {:?})",
+                    self.mrope_sec
+                )));
+            }
+            let sum_pairs = u64::from(self.mrope_sec[0])
+                + u64::from(self.mrope_sec[1])
+                + u64::from(self.mrope_sec[2]);
+            if sum_pairs.saturating_mul(2) > u64::from(head_dim) {
+                return Err(Error::Validation(format!(
+                    "MHSP v3 header 2 * sum(mrope_sec) ({}) exceeds head_dim ({head_dim})",
+                    sum_pairs.saturating_mul(2)
+                )));
+            }
+        } else {
+            if self.mrope_delta != 0 {
+                return Err(Error::Validation(format!(
+                    "MHSP v3 header mrope_delta ({}) must be 0 when HAS_CANVAS_MROPE is clear",
+                    self.mrope_delta
+                )));
+            }
+            if self.mrope_sec != [0, 0, 0] {
+                return Err(Error::Validation(format!(
+                    "MHSP v3 header mrope_sec ({:?}) must be [0, 0, 0] when HAS_CANVAS_MROPE is clear",
+                    self.mrope_sec
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_direct(&self, dst: &mut [u8], n_pos: u32, tmax: u32, head_dim: u32) -> Result<()> {
+        self.validate(n_pos, tmax, head_dim)?;
+        if dst.len() != MHSP_MM_EXT_BYTES {
+            return Err(Error::Validation(format!(
+                "MHSP v3 multimodal extension destination length {} != {MHSP_MM_EXT_BYTES}",
+                dst.len()
+            )));
+        }
+        dst[0..4].copy_from_slice(&self.mrope_delta.to_le_bytes());
+        dst[4..6].copy_from_slice(&self.mrope_sec[0].to_le_bytes());
+        dst[6..8].copy_from_slice(&self.mrope_sec[1].to_le_bytes());
+        dst[8..10].copy_from_slice(&self.mrope_sec[2].to_le_bytes());
+        dst[10] = self.mm_flags;
+        dst[11] = self.next_image_idx;
+        dst[12..44].copy_from_slice(&self.media_digest);
+        Ok(())
+    }
+
+    pub fn decode(bytes: &[u8], n_pos: u32, tmax: u32, head_dim: u32) -> Result<Self> {
+        if bytes.len() != MHSP_MM_EXT_BYTES {
+            return Err(Error::Validation(format!(
+                "MHSP v3 multimodal extension must be {MHSP_MM_EXT_BYTES} bytes, got {}",
+                bytes.len()
+            )));
+        }
+        let mut r = HybridReader::new(bytes);
+        let mrope_delta = r.i32("MHSP v3 mrope_delta")?;
+        let s0 = r.u16("MHSP v3 mrope_sec[0]")?;
+        let s1 = r.u16("MHSP v3 mrope_sec[1]")?;
+        let s2 = r.u16("MHSP v3 mrope_sec[2]")?;
+        let mm_flags = r.u8("MHSP v3 mm_flags")?;
+        let next_image_idx = r.u8("MHSP v3 next_image_idx")?;
+        let mut media_digest = [0u8; HYBRID_FINGERPRINT_BYTES];
+        media_digest.copy_from_slice(r.take(HYBRID_FINGERPRINT_BYTES, "MHSP v3 media_digest")?);
+        r.expect_end("MHSP v3 multimodal extension")?;
+        let ext = Self {
+            mrope_delta,
+            mrope_sec: [s0, s1, s2],
+            mm_flags,
+            next_image_idx,
+            media_digest,
+        };
+        ext.validate(n_pos, tmax, head_dim)?;
+        Ok(ext)
+    }
+
+    /// Constant-time verification of `media_digest`; fails closed if `HAS_MEDIA` is clear
+    /// or the digest does not match.
+    pub fn verify_media_digest(
+        &self,
+        expected_media_digest: &[u8; HYBRID_FINGERPRINT_BYTES],
+    ) -> Result<()> {
+        if !self.has_media() {
+            return Err(Error::Security(
+                "MHSP v3 page does not carry HAS_MEDIA media_digest".into(),
+            ));
+        }
+        if !constant_time_eq(&self.media_digest, expected_media_digest) {
+            return Err(Error::Security("MHSP v3 media_digest mismatch".into()));
+        }
+        Ok(())
+    }
+}
+
 /// One 16-byte per-layer table row in an `MHSP` payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Qwen4LayerRow {
@@ -469,11 +654,12 @@ pub struct Qwen4LayerState {
     pub gdn: Option<Qwen4GdnState>,
 }
 
-/// Complete, validated `MHSP` v1/v2 page (always materialized with FP32 recurrent state).
+/// Complete, validated `MHSP` v1/v2/v3 page (always materialized with FP32 recurrent state).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen4StatePage {
     pub envelope: HybridEnvelope,
     pub header: Qwen4Header,
+    pub multimodal: Option<MhspMultimodalExt>,
     pub layers: Vec<Qwen4LayerState>,
     pub ple_conv: Vec<f32>,
     pub tok_hist: Vec<i32>,
@@ -497,6 +683,18 @@ impl Qwen4StatePage {
             ));
         }
         self.header.validate()?;
+        if self.envelope.version == HYBRID_STATE_PAGE_VERSION_V3 && self.multimodal.is_none() {
+            return Err(Error::Validation(
+                "MHSP v3 header requires multimodal extension block".into(),
+            ));
+        }
+        if let Some(ext) = &self.multimodal {
+            ext.validate(
+                self.envelope.n_pos,
+                self.envelope.tmax,
+                self.header.head_dim,
+            )?;
+        }
         let expected_rows = (self.header.n_layers as usize)
             .checked_add(self.header.has_mtp as usize)
             .ok_or_else(|| Error::Validation("MHSP n_layers + has_mtp overflow".into()))?;
@@ -744,16 +942,19 @@ impl Qwen4StatePage {
         // KV finite validation runs in parallel inside the per-layer encode tasks below.
         self.validate_inner(false)?;
 
-        let header_bytes = HYBRID_ENVELOPE_BYTES
-            .checked_add(MHSP_FIXED_HEADER_BYTES)
-            .ok_or_else(|| Error::Validation("MHSP header size overflow".into()))?;
+        let header_bytes = if self.multimodal.is_some() {
+            MHSP_V3_HEADER_BYTES
+        } else {
+            MHSP_V1_V2_HEADER_BYTES
+        };
 
         // Pre-validate aggregate wire AND expanded FP32 budgets BEFORE allocating the output buffer.
         let n_pos = self.envelope.n_pos;
         let kv_bytes = self.header.kv_tensor_bytes(n_pos)?;
         let kv_wire_pair = checked_byte_len(&[2, kv_bytes as u64], "MHSP KV wire pair bytes")?;
-        let kv_f32_pair = checked_byte_len(
+        let kv_f32_pair = checked_byte_len_with_limit(
             &[2, self.header.kv_f32_bytes(n_pos)? as u64],
+            MAX_HYBRID_DECODED_BYTES,
             "MHSP KV FP32 pair bytes",
         )?;
         let ring_bytes = checked_byte_len(
@@ -766,8 +967,11 @@ impl Qwen4StatePage {
         )?;
         let state_el = self.header.gdn_state_elements()?;
         let wire_state_bytes = quant.encoded_byte_len(state_el, "MHSP GDN state bytes")?;
-        let fp32_state_bytes =
-            checked_byte_len(&[state_el as u64, 4], "MHSP expanded FP32 GDN state bytes")?;
+        let fp32_state_bytes = checked_byte_len_with_limit(
+            &[state_el as u64, 4],
+            MAX_HYBRID_DECODED_BYTES,
+            "MHSP expanded FP32 GDN state bytes",
+        )?;
         let ple_bytes = checked_byte_len(
             &[self.header.ple_conv_elements()? as u64, 4],
             "MHSP PLE conv bytes",
@@ -851,9 +1055,9 @@ impl Qwen4StatePage {
             .and_then(|v| v.checked_add(expanded_body))
             .and_then(|v| v.checked_add(tail_bytes))
             .ok_or_else(|| Error::Validation("MHSP expanded FP32 size overflow".into()))?;
-        if expanded_total > MAX_HYBRID_PAGE_BYTES {
+        if expanded_total > MAX_HYBRID_DECODED_BYTES {
             return Err(Error::Validation(format!(
-                "MHSP materialized FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+                "MHSP materialized FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_DECODED_BYTES} byte ceiling"
             )));
         }
 
@@ -865,7 +1069,11 @@ impl Qwen4StatePage {
 
         let mut env = self.envelope;
         env.magic = MHSP_MAGIC;
-        env.version = quant.wire_version();
+        env.version = if self.multimodal.is_some() {
+            HYBRID_STATE_PAGE_VERSION_V3
+        } else {
+            quant.wire_version()
+        };
         env.flags = quant.wire_flags();
         env.header_bytes = header_bytes as u32;
         env.payload_bytes = payload_len as u32;
@@ -880,6 +1088,16 @@ impl Qwen4StatePage {
         let mut fh_buf = [0u8; MHSP_FIXED_HEADER_BYTES];
         self.header.write_direct(&mut fh_buf)?;
         copy_bytes_to_uninit(fh_dst, &fh_buf);
+
+        let rest = if let Some(ext) = &self.multimodal {
+            let (ext_dst, next_rest) = rest.split_at_mut(MHSP_MM_EXT_BYTES);
+            let mut ext_buf = [0u8; MHSP_MM_EXT_BYTES];
+            ext.write_direct(&mut ext_buf, n_pos, env.tmax, self.header.head_dim)?;
+            copy_bytes_to_uninit(ext_dst, &ext_buf);
+            next_rest
+        } else {
+            rest
+        };
 
         let (row_dst, rest) = rest.split_at_mut(row_table_bytes);
         let mut row_buf = [0u8; MHSP_LAYER_ROW_BYTES];
@@ -1025,7 +1243,26 @@ impl Qwen4StatePage {
         let envelope = HybridEnvelope::decode(bytes)?;
         let recurrent_quant = envelope.recurrent_quant()?;
         let (header_bytes, payload_bytes) = split_header_payload(bytes, &envelope)?;
-        let header = Qwen4Header::decode(header_bytes)?;
+        let (header, multimodal) = if envelope.version == HYBRID_STATE_PAGE_VERSION_V3 {
+            let expected_fh = MHSP_FIXED_HEADER_BYTES + MHSP_MM_EXT_BYTES;
+            if header_bytes.len() != expected_fh {
+                return Err(Error::Validation(format!(
+                    "MHSP v3 header block must be {expected_fh} bytes (total header_bytes={MHSP_V3_HEADER_BYTES}), got {}",
+                    header_bytes.len()
+                )));
+            }
+            let header = Qwen4Header::decode(&header_bytes[..MHSP_FIXED_HEADER_BYTES])?;
+            let ext = MhspMultimodalExt::decode(
+                &header_bytes[MHSP_FIXED_HEADER_BYTES..],
+                envelope.n_pos,
+                envelope.tmax,
+                header.head_dim,
+            )?;
+            (header, Some(ext))
+        } else {
+            let header = Qwen4Header::decode(header_bytes)?;
+            (header, None)
+        };
 
         let n_pos = envelope.n_pos;
         let kv_bytes = header.kv_tensor_bytes(n_pos)?;
@@ -1083,8 +1320,9 @@ impl Qwen4StatePage {
         for row in &rows {
             if row.presence & MHSP_PRESENCE_KV != 0 {
                 let kv_pair_bytes = checked_byte_len(&[2, kv_bytes as u64], "MHSP KV pair bytes")?;
-                let kv_f32_pair_bytes = checked_byte_len(
+                let kv_f32_pair_bytes = checked_byte_len_with_limit(
                     &[2, kv_f32_tensor_bytes as u64],
+                    MAX_HYBRID_DECODED_BYTES,
                     "MHSP materialized FP32 KV pair bytes",
                 )?;
                 expected_body_bytes = expected_body_bytes
@@ -1121,8 +1359,11 @@ impl Qwen4StatePage {
             if row.presence & MHSP_PRESENCE_GDN != 0 {
                 let state_bytes =
                     recurrent_quant.encoded_byte_len(state_el, "MHSP GDN state bytes")?;
-                let fp32_state_bytes =
-                    checked_byte_len(&[state_el as u64, 4], "MHSP expanded FP32 GDN state bytes")?;
+                let fp32_state_bytes = checked_byte_len_with_limit(
+                    &[state_el as u64, 4],
+                    MAX_HYBRID_DECODED_BYTES,
+                    "MHSP expanded FP32 GDN state bytes",
+                )?;
                 expected_body_bytes = expected_body_bytes
                     .checked_add(state_bytes)
                     .ok_or_else(|| Error::Validation("MHSP payload size overflow".into()))?;
@@ -1149,9 +1390,9 @@ impl Qwen4StatePage {
             .and_then(|v| v.checked_add(tok_hist_bytes))
             .and_then(|v| v.checked_add(nextn_bytes))
             .ok_or_else(|| Error::Validation("MHSP expanded FP32 size overflow".into()))?;
-        if expanded_total > MAX_HYBRID_PAGE_BYTES {
+        if expanded_total > MAX_HYBRID_DECODED_BYTES {
             return Err(Error::Validation(format!(
-                "MHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_PAGE_BYTES} byte ceiling"
+                "MHSP expanded FP32 size {expanded_total} bytes exceeds the {MAX_HYBRID_DECODED_BYTES} byte ceiling"
             )));
         }
 
@@ -1248,6 +1489,7 @@ impl Qwen4StatePage {
         let page = Self {
             envelope,
             header,
+            multimodal,
             layers,
             ple_conv,
             tok_hist,

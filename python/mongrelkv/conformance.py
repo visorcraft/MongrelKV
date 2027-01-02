@@ -235,6 +235,82 @@ def _check_positive_vector(
                         False,
                         f"ple_conv_f32_le_sha256 {got_ple_sha} != {entry['ple_conv_f32_le_sha256']}",
                     )
+            if entry.get("version") == 3:
+                if page.multimodal is None:
+                    return ConformanceCaseResult(
+                        name,
+                        "positive",
+                        False,
+                        "MHSP v3 page missing decoded multimodal extension",
+                    )
+                if (
+                    entry.get("header_bytes") is not None
+                    and page.envelope.header_bytes != int(entry["header_bytes"])
+                ):
+                    return ConformanceCaseResult(
+                        name,
+                        "positive",
+                        False,
+                        f"header_bytes {page.envelope.header_bytes} != {entry['header_bytes']}",
+                    )
+                if (
+                    entry.get("mm_flags") is not None
+                    and page.multimodal.mm_flags != int(entry["mm_flags"])
+                ):
+                    return ConformanceCaseResult(
+                        name,
+                        "positive",
+                        False,
+                        f"mm_flags {page.multimodal.mm_flags} != {entry['mm_flags']}",
+                    )
+                if (
+                    entry.get("mrope_delta") is not None
+                    and page.multimodal.mrope_delta != int(entry["mrope_delta"])
+                ):
+                    return ConformanceCaseResult(
+                        name,
+                        "positive",
+                        False,
+                        f"mrope_delta {page.multimodal.mrope_delta} != {entry['mrope_delta']}",
+                    )
+                if (
+                    entry.get("mrope_sec") is not None
+                    and list(page.multimodal.mrope_sec) != list(entry["mrope_sec"])
+                ):
+                    return ConformanceCaseResult(
+                        name,
+                        "positive",
+                        False,
+                        f"mrope_sec {list(page.multimodal.mrope_sec)} != {entry['mrope_sec']}",
+                    )
+                if (
+                    entry.get("next_image_idx") is not None
+                    and page.multimodal.next_image_idx != int(entry["next_image_idx"])
+                ):
+                    return ConformanceCaseResult(
+                        name,
+                        "positive",
+                        False,
+                        f"next_image_idx {page.multimodal.next_image_idx} != {entry['next_image_idx']}",
+                    )
+                if (
+                    entry.get("media_digest") is not None
+                    and page.multimodal.media_digest.hex()
+                    != str(entry["media_digest"]).lower()
+                ):
+                    return ConformanceCaseResult(
+                        name,
+                        "positive",
+                        False,
+                        f"media_digest {page.multimodal.media_digest.hex()} != {entry['media_digest']}",
+                    )
+            elif page.multimodal is not None:
+                return ConformanceCaseResult(
+                    name,
+                    "positive",
+                    False,
+                    "MHSP v1/v2 page unexpectedly populated multimodal extension",
+                )
         elif isinstance(page, CascadeStatePage):
             if entry.get("decoded_kv_f32_le_sha256") is not None:
                 kv_arrays = []

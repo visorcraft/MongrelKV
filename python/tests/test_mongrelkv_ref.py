@@ -2847,6 +2847,124 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
         self.assertLess(mse_m_fwht, mse_m_std * 0.50, f"MLA576 MSE {mse_m_fwht} vs {mse_m_std}")
         self.assertGreater(snr_m_gain_db, 3.0, f"MLA576 SNR gain {snr_m_gain_db:.2f} dB")
 
+    def test_mhsp_v3_multimodal_roundtrip_modes_cli_and_negatives(self):
+        from dataclasses import replace
+
+        from mongrelkv import (
+            HYBRID_STATE_PAGE_VERSION_V3,
+            MAX_HYBRID_DECODED_BYTES,
+            MAX_HYBRID_PAGE_BYTES,
+            MHSP_MAX_IMAGES,
+            MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+            MHSP_MM_FLAG_HAS_MEDIA,
+            MHSP_V3_HEADER_BYTES,
+            MhspMultimodalExt,
+            MongrelKVSecurityError,
+        )
+
+        self.assertEqual(MAX_HYBRID_PAGE_BYTES, 1 * 1024 * 1024 * 1024)
+        self.assertEqual(MAX_HYBRID_DECODED_BYTES, 4 * 1024 * 1024 * 1024)
+
+        base_v1 = _build_rust_parity_mhsp(n_pos=8)
+        media_digest = hashlib.sha256(b"TRIPI-MM-MHSP-V3|python_fixture").digest()
+        ext = MhspMultimodalExt(
+            mrope_delta=-5,
+            mrope_sec=(11, 11, 10),
+            mm_flags=MHSP_MM_FLAG_HAS_MEDIA | MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+            next_image_idx=1,
+            media_digest=media_digest,
+        )
+        v3_src = replace(base_v1, multimodal=ext)
+
+        # Verify all 3 recurrent quant modes + all 3 parse_mhsp modes (full, lazy GPU, metadata-only)
+        for quant, exp_flags in (
+            (HybridRecurrentQuant.FP32, 0x0000),
+            (HybridRecurrentQuant.INT8_G32, 0x0002),
+            (HybridRecurrentQuant.BF16, 0x0004),
+        ):
+            wire = encode_mhsp(v3_src, quant)
+            self.assertEqual(struct.unpack_from("<H", wire, 4)[0], HYBRID_STATE_PAGE_VERSION_V3)
+            self.assertEqual(struct.unpack_from("<H", wire, 6)[0], exp_flags)
+            self.assertEqual(struct.unpack_from("<I", wire, 8)[0], MHSP_V3_HEADER_BYTES)
+
+            full = parse_mhsp(wire)
+            self.assertEqual(full.envelope.version, HYBRID_STATE_PAGE_VERSION_V3)
+            self.assertEqual(full.envelope.header_bytes, MHSP_V3_HEADER_BYTES)
+            self.assertEqual(full.recurrent_quant, quant)
+            self.assertEqual(full.multimodal, ext)
+            assert full.multimodal is not None
+            full.multimodal.verify_media_digest(media_digest)
+            full.multimodal.verify_media_digest(media_digest.hex())
+            with self.assertRaises(MongrelKVSecurityError):
+                full.multimodal.verify_media_digest("00" * 32)
+            # Bit-exact roundtrip re-encode
+            self.assertEqual(encode_mhsp(full, quant), wire)
+
+            lazy = parse_mhsp(wire, decode_recurrent_states=False)
+            self.assertEqual(lazy.multimodal, ext)
+            self.assertEqual(encode_mhsp(lazy, quant), wire)
+
+            meta = parse_mhsp(wire, decode_tensors=False, validate_numeric=True)
+            self.assertEqual(meta.multimodal, ext)
+            self.assertFalse(meta.tensors_decoded)
+
+            meta_fast = parse_mhsp(wire, decode_tensors=False, validate_numeric=False)
+            self.assertEqual(meta_fast.multimodal, ext)
+
+        # Verify all 4 valid mm_flags combinations and exact boundary values
+        for candidate in (
+            MhspMultimodalExt(),
+            MhspMultimodalExt(
+                mrope_delta=0,
+                mrope_sec=(0, 0, 0),
+                mm_flags=MHSP_MM_FLAG_HAS_MEDIA,
+                next_image_idx=MHSP_MAX_IMAGES,
+                media_digest=media_digest,
+            ),
+            MhspMultimodalExt(
+                mrope_delta=-8,
+                mrope_sec=(1, 1, 1),
+                mm_flags=MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+                next_image_idx=0,
+                media_digest=b"\x00" * 32,
+            ),
+            MhspMultimodalExt(
+                mrope_delta=base_v1.envelope.tmax,
+                mrope_sec=(11, 11, 10),
+                mm_flags=MHSP_MM_FLAG_HAS_MEDIA | MHSP_MM_FLAG_HAS_CANVAS_MROPE,
+                next_image_idx=2,
+                media_digest=media_digest,
+            ),
+        ):
+            blob = encode_mhsp(replace(base_v1, multimodal=candidate))
+            self.assertEqual(parse_mhsp(blob).multimodal, candidate)
+
+        # Reject bool masquerading as int and verify_media_digest when HAS_MEDIA is clear
+        with self.assertRaises(MongrelKVValidationError):
+            MhspMultimodalExt(mm_flags=True).validate(8, 64, 64)  # type: ignore[arg-type]
+        with self.assertRaises(MongrelKVSecurityError):
+            MhspMultimodalExt().verify_media_digest(media_digest)
+
+        # Verify CLI --json emits multimodal metadata for MHSP v3 conformance fixture
+        v3_fixture = (
+            Path(__file__).resolve().parents[2]
+            / "conformance"
+            / "positive"
+            / "mhsp_v3_mm_int8_g32.mhsp"
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main([str(v3_fixture), "--json"])
+        self.assertEqual(rc, 0)
+        summary = json.loads(buf.getvalue())
+        self.assertEqual(summary["format"], "mhsp_v3")
+        self.assertEqual(summary["header_bytes"], MHSP_V3_HEADER_BYTES)
+        self.assertEqual(summary["mm_flags"], 3)
+        self.assertEqual(summary["mrope_delta"], -2)
+        self.assertEqual(summary["mrope_sec"], [11, 11, 10])
+        self.assertEqual(summary["next_image_idx"], 2)
+        self.assertEqual(len(summary["media_digest"]), 64)
+
 
 if __name__ == "__main__":
     unittest.main()

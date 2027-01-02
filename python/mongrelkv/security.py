@@ -42,9 +42,12 @@ CHSP_MAGIC = b"CHSP"
 MHSP_MAGIC = b"MHSP"
 HYBRID_STATE_PAGE_VERSION_V1 = 1
 HYBRID_STATE_PAGE_VERSION_V2 = 2
+HYBRID_STATE_PAGE_VERSION_V3 = 3
 MAX_HYBRID_PAGE_BYTES = 1 * 1024 * 1024 * 1024
+MAX_HYBRID_DECODED_BYTES = MAX_DECODED_BYTES
 HYBRID_ENVELOPE_FMT = "<4sHHIIII32s32s32s32s"
 HYBRID_ENVELOPE_BYTES = struct.calcsize(HYBRID_ENVELOPE_FMT)  # 152
+_MHSP_V3_ENVELOPE_HEADER_BYTES = 272
 HYBRID_FINGERPRINT_BYTES = 32
 HYBRID_RECURRENT_GROUP_SIZE = 32
 
@@ -167,16 +170,17 @@ class MongrelKVCompatibilityError(MongrelKVError):
     """Page geometry, layer type, RoPE contract, or cache state mismatches target."""
 
 
-def _checked_hybrid_byte_len(factors: Sequence[int], what: str) -> int:
+def _checked_hybrid_byte_len(
+    factors: Sequence[int], what: str, *, limit: Optional[int] = None
+) -> int:
+    cap = MAX_HYBRID_PAGE_BYTES if limit is None else int(limit)
     total = 1
     for f in factors:
         if f < 0:
             raise MongrelKVValidationError(f"{what} negative factor {f}")
         total *= int(f)
-        if total > MAX_HYBRID_PAGE_BYTES:
-            raise MongrelKVValidationError(
-                f"{what} byte size {total} exceeds {MAX_HYBRID_PAGE_BYTES}"
-            )
+        if total > cap:
+            raise MongrelKVValidationError(f"{what} byte size {total} exceeds {cap}")
     return total
 
 
@@ -767,7 +771,7 @@ def dequantize_recurrent_state(
 
 @dataclass(frozen=True)
 class HybridEnvelope:
-    """Common 152-byte envelope shared by CHSP and MHSP v1/v2 pages."""
+    """Common 152-byte envelope shared by CHSP (v1/v2) and MHSP (v1/v2/v3) pages."""
 
     magic: bytes
     version: int
@@ -808,6 +812,27 @@ class HybridEnvelope:
             raise MongrelKVValidationError(
                 f"hybrid-state v2 requires valid recurrent quant flag (got 0x{qbits:04x})"
             )
+        if self.version == HYBRID_STATE_PAGE_VERSION_V3:
+            if self.magic != MHSP_MAGIC:
+                raise MongrelKVValidationError(
+                    f"Unsupported hybrid-state page version {self.version} for magic {self.magic!r}"
+                )
+            if self.flags & ~(
+                HYBRID_FLAG_ENABLE_THINKING | HYBRID_FLAG_RECURRENT_QUANT_MASK
+            ):
+                raise MongrelKVValidationError(
+                    f"hybrid-state v3 reserved flag bits must be zero (flags=0x{self.flags:04x})"
+                )
+            qbits = self.flags & HYBRID_FLAG_RECURRENT_QUANT_MASK
+            if qbits == 0:
+                return HybridRecurrentQuant.FP32
+            if qbits == HYBRID_FLAG_RECURRENT_QUANT_INT8_G32:
+                return HybridRecurrentQuant.INT8_G32
+            if qbits == HYBRID_FLAG_RECURRENT_QUANT_BF16:
+                return HybridRecurrentQuant.BF16
+            raise MongrelKVValidationError(
+                f"hybrid-state v3 has invalid recurrent quant flag (got 0x{qbits:04x})"
+            )
         raise MongrelKVValidationError(
             f"Unsupported hybrid-state page version {self.version}"
         )
@@ -821,6 +846,13 @@ class HybridEnvelope:
         if self.header_bytes < HYBRID_ENVELOPE_BYTES:
             raise MongrelKVValidationError(
                 f"hybrid-state header_bytes {self.header_bytes} < {HYBRID_ENVELOPE_BYTES}"
+            )
+        if (
+            self.version == HYBRID_STATE_PAGE_VERSION_V3
+            and self.header_bytes != _MHSP_V3_ENVELOPE_HEADER_BYTES
+        ):
+            raise MongrelKVValidationError(
+                f"MHSP v3 header_bytes {self.header_bytes} != {_MHSP_V3_ENVELOPE_HEADER_BYTES}"
             )
         if self.n_pos <= 0:
             raise MongrelKVValidationError("hybrid-state page n_pos must be >= 1")

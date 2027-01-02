@@ -113,6 +113,42 @@ void test_cpp_conformance_fixtures(const char *conf_dir) {
     mk_mhsp_page_free(&hp);
     mk_free(raw);
 
+    /* 2b. Positive MHSP v3 multimodal fixtures + byte-exact re-encode */
+    {
+        const char *v3_paths[3] = {
+            "positive/mhsp_v3_mm_fp32.mhsp",
+            "positive/mhsp_v3_mm_int8_g32.mhsp",
+            "positive/mhsp_v3_mm_bf16.mhsp"
+        };
+        for (size_t i = 0; i < 3; ++i) {
+            CPP_ASSERT(mk_read_file_confined(conf_dir, v3_paths[i],
+                                             MK_MAX_PAGE_BYTES, &raw, &raw_len) == MK_OK);
+            mk_mhsp_page_t v3p{};
+            CPP_ASSERT(mk_mhsp_decode(raw, raw_len, &v3p) == MK_OK);
+            CPP_ASSERT(v3p.envelope.version == MK_HYBRID_VERSION_V3);
+            CPP_ASSERT(v3p.envelope.header_bytes == MK_MHSP_V3_HEADER_BYTES);
+            CPP_ASSERT(v3p.has_multimodal == 1);
+            CPP_ASSERT(mk_mhsp_verify_media_digest(&v3p, v3p.multimodal.media_digest) == MK_OK);
+            CPP_ASSERT(mk_mhsp_encode(&v3p, v3p.envelope.recurrent_quant, &re, &re_len) == MK_OK);
+            CPP_ASSERT(re_len == raw_len && std::memcmp(re, raw, raw_len) == 0);
+            mk_free(re);
+            mk_mhsp_page_free(&v3p);
+            mk_free(raw);
+        }
+        /* Negative MHSP v3 & CHSP v3 rejection */
+        CPP_ASSERT(mk_read_file_confined(conf_dir, "negative/mhsp_v3_media_zero_digest.mhsp",
+                                         MK_MAX_PAGE_BYTES, &raw, &raw_len) == MK_OK);
+        mk_mhsp_page_t bad_v3{};
+        CPP_ASSERT(mk_mhsp_decode(raw, raw_len, &bad_v3) == MK_ERR_BAD_HEADER);
+        mk_free(raw);
+
+        CPP_ASSERT(mk_read_file_confined(conf_dir, "negative/chsp_v3_rejected.chsp",
+                                         MK_MAX_PAGE_BYTES, &raw, &raw_len) == MK_OK);
+        mk_chsp_page_t bad_chsp{};
+        CPP_ASSERT(mk_chsp_decode(raw, raw_len, &bad_chsp) == MK_ERR_UNSUPPORTED_VERSION);
+        mk_free(raw);
+    }
+
     /* 3. Positive CHSP v2 Int8Group32 fixture + byte-exact re-encode */
     CPP_ASSERT(mk_read_file_confined(conf_dir, "positive/chsp_v2_int8_g32.chsp",
                                      MK_MAX_PAGE_BYTES, &raw, &raw_len) == MK_OK);
