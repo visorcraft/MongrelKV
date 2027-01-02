@@ -120,7 +120,21 @@ void test_cpp_conformance_fixtures(const char *conf_dir) {
             "positive/mhsp_v3_mm_int8_g32.mhsp",
             "positive/mhsp_v3_mm_bf16.mhsp"
         };
+        const uint8_t v3_seed[3] = { 0x44u, 0x45u, 0x46u };
+        const uint16_t v3_sec[3][3] = {
+            { 11u, 11u, 10u },
+            { 11u, 11u, 10u },
+            { 0u, 0u, 0u }
+        };
         for (size_t i = 0; i < 3; ++i) {
+            uint8_t exp_digest[MK_FINGERPRINT_BYTES];
+            uint8_t bad_digest[MK_FINGERPRINT_BYTES];
+            for (size_t b = 0; b < MK_FINGERPRINT_BYTES; ++b) {
+                exp_digest[b] = static_cast<uint8_t>(v3_seed[i] + b);
+                bad_digest[b] = exp_digest[b];
+            }
+            bad_digest[MK_FINGERPRINT_BYTES - 1] ^= 0x01u;
+
             CPP_ASSERT(mk_read_file_confined(conf_dir, v3_paths[i],
                                              MK_MAX_PAGE_BYTES, &raw, &raw_len) == MK_OK);
             mk_mhsp_page_t v3p{};
@@ -128,7 +142,11 @@ void test_cpp_conformance_fixtures(const char *conf_dir) {
             CPP_ASSERT(v3p.envelope.version == MK_HYBRID_VERSION_V3);
             CPP_ASSERT(v3p.envelope.header_bytes == MK_MHSP_V3_HEADER_BYTES);
             CPP_ASSERT(v3p.has_multimodal == 1);
-            CPP_ASSERT(mk_mhsp_verify_media_digest(&v3p, v3p.multimodal.media_digest) == MK_OK);
+            CPP_ASSERT(v3p.multimodal.mrope_sec[0] == v3_sec[i][0] &&
+                       v3p.multimodal.mrope_sec[1] == v3_sec[i][1] &&
+                       v3p.multimodal.mrope_sec[2] == v3_sec[i][2]);
+            CPP_ASSERT(mk_mhsp_verify_media_digest(&v3p, exp_digest) == MK_OK);
+            CPP_ASSERT(mk_mhsp_verify_media_digest(&v3p, bad_digest) == MK_ERR_DIGEST_MISMATCH);
             CPP_ASSERT(mk_mhsp_encode(&v3p, v3p.envelope.recurrent_quant, &re, &re_len) == MK_OK);
             CPP_ASSERT(re_len == raw_len && std::memcmp(re, raw, raw_len) == 0);
             mk_free(re);

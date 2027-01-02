@@ -1248,6 +1248,53 @@ static int json_find_container_span(
     return 0;
 }
 
+static int json_get_u16_triple(
+    const char *s, size_t start, size_t end, const char *key, uint16_t out[3]) {
+    size_t as = 0u, ae = 0u, inner_end, p;
+    size_t idx;
+    if (!json_find_container_span(s, start, end, key, '[', ']', &as, &ae)) {
+        return 0;
+    }
+    if (ae <= as + 1u || s[ae - 1u] != ']') {
+        return 0;
+    }
+    inner_end = ae - 1u;
+    p = as + 1u;
+    for (idx = 0u; idx < 3u; ++idx) {
+        char *endp = NULL;
+        unsigned long v;
+        while (p < inner_end &&
+               (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n')) {
+            ++p;
+        }
+        if (p >= inner_end || s[p] == '-') {
+            return 0;
+        }
+        errno = 0;
+        v = strtoul(s + p, &endp, 10);
+        if (errno != 0 || endp == s + p || (size_t)(endp - s) > inner_end || v > 65535ul) {
+            return 0;
+        }
+        out[idx] = (uint16_t)v;
+        p = (size_t)(endp - s);
+        while (p < inner_end &&
+               (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n')) {
+            ++p;
+        }
+        if (idx < 2u) {
+            if (p >= inner_end || s[p] != ',') {
+                return 0;
+            }
+            ++p;
+        }
+    }
+    while (p < inner_end &&
+           (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n')) {
+        ++p;
+    }
+    return (p == inner_end) ? 1 : 0;
+}
+
 static int json_next_array_obj(
     const char *s, size_t arr_end, size_t *cursor, size_t *obj_s, size_t *obj_e) {
     size_t i = *cursor;
@@ -1471,16 +1518,21 @@ static void test_official_conformance_suite(void) {
             /* Verify MHSP v3 multimodal metadata when present */
             if (page.envelope.version == MK_HYBRID_VERSION_V3) {
                 int64_t exp_hdr = 0, exp_mmf = 0, exp_delta = 0, exp_nimg = 0;
+                uint16_t exp_sec[3] = {0u, 0u, 0u};
                 char exp_md[80], got_md[65];
                 MK_ASSERT(page.has_multimodal == 1);
                 MK_ASSERT(json_get_i64(vj, os, oe, "header_bytes", &exp_hdr));
                 MK_ASSERT(json_get_i64(vj, os, oe, "mm_flags", &exp_mmf));
                 MK_ASSERT(json_get_i64(vj, os, oe, "mrope_delta", &exp_delta));
+                MK_ASSERT(json_get_u16_triple(vj, os, oe, "mrope_sec", exp_sec));
                 MK_ASSERT(json_get_i64(vj, os, oe, "next_image_idx", &exp_nimg));
                 MK_ASSERT(json_get_string(vj, os, oe, "media_digest", exp_md, sizeof(exp_md)));
                 MK_ASSERT(page.envelope.header_bytes == (uint32_t)exp_hdr);
                 MK_ASSERT(page.multimodal.mm_flags == (uint8_t)exp_mmf);
                 MK_ASSERT(page.multimodal.mrope_delta == (int32_t)exp_delta);
+                MK_ASSERT(page.multimodal.mrope_sec[0] == exp_sec[0] &&
+                          page.multimodal.mrope_sec[1] == exp_sec[1] &&
+                          page.multimodal.mrope_sec[2] == exp_sec[2]);
                 MK_ASSERT(page.multimodal.next_image_idx == (uint8_t)exp_nimg);
                 mk_hex_encode(page.multimodal.media_digest, MK_FINGERPRINT_BYTES, got_md);
                 MK_ASSERT(strcmp(got_md, exp_md) == 0);
@@ -3932,12 +3984,44 @@ static void test_mhsp_v3_multimodal_roundtrip_and_negatives(void) {
         ext.mrope_delta = INT32_MAX;
         MK_ASSERT_STATUS(mk_mhsp_mm_ext_validate(&ext, n_pos, UINT32_MAX, 64u), MK_OK);
 
-        /* Encode fails closed if envelope declares v3 without has_multimodal */
+        /* Encode fails closed if envelope declares v3 without has_multimodal or unsupported v4 */
         page.has_multimodal = 0;
         page.envelope.version = MK_HYBRID_VERSION_V3;
         MK_ASSERT_STATUS(mk_mhsp_encode(&page, MK_RECURRENT_FP32, &bad_b, &bad_l), MK_ERR_BAD_HEADER);
         MK_ASSERT(bad_b == NULL && bad_l == 0u);
+        page.envelope.version = 4u;
+        MK_ASSERT_STATUS(mk_mhsp_encode(&page, MK_RECURRENT_FP32, &bad_b, &bad_l), MK_ERR_UNSUPPORTED_VERSION);
+        MK_ASSERT(bad_b == NULL && bad_l == 0u);
         MK_ASSERT_STATUS(mk_mhsp_verify_media_digest(&page, media_dig), MK_ERR_SECURITY);
+
+        /* CHSP v3 encode and CHSP v3 with enable_thinking=1 decode MUST fail closed with UNSUPPORTED_VERSION */
+        {
+            uint8_t *chsp_raw = NULL;
+            size_t chsp_len = 0u;
+            mk_chsp_page_t cp;
+            mk_hybrid_envelope_t env_bad;
+            MK_ASSERT_STATUS(mk_read_file_confined(g_conformance_dir, "positive/chsp_v1.chsp",
+                                                   MK_MAX_PAGE_BYTES, &chsp_raw, &chsp_len), MK_OK);
+            MK_ASSERT_STATUS(mk_chsp_decode(chsp_raw, chsp_len, &cp), MK_OK);
+            cp.envelope.version = MK_HYBRID_VERSION_V3;
+            MK_ASSERT_STATUS(mk_chsp_encode(&cp, MK_RECURRENT_FP32, &bad_b, &bad_l),
+                             MK_ERR_UNSUPPORTED_VERSION);
+            MK_ASSERT(bad_b == NULL && bad_l == 0u);
+            cp.envelope.version = 4u;
+            MK_ASSERT_STATUS(mk_chsp_encode(&cp, MK_RECURRENT_INT8_G32, &bad_b, &bad_l),
+                             MK_ERR_UNSUPPORTED_VERSION);
+            MK_ASSERT(bad_b == NULL && bad_l == 0u);
+            mk_chsp_page_free(&cp);
+
+            /* Mutate wire to CHSP version=3 + flags=ENABLE_THINKING: version check must take precedence */
+            mk_write_u16_le(chsp_raw + 4u, MK_HYBRID_VERSION_V3);
+            mk_write_u16_le(chsp_raw + 6u, MK_HYBRID_FLAG_ENABLE_THINKING);
+            MK_ASSERT_STATUS(mk_hybrid_envelope_decode(chsp_raw, chsp_len, &env_bad),
+                             MK_ERR_UNSUPPORTED_VERSION);
+            MK_ASSERT_STATUS(mk_chsp_decode(chsp_raw, chsp_len, &cp),
+                             MK_ERR_UNSUPPORTED_VERSION);
+            mk_free(chsp_raw);
+        }
     }
 }
 

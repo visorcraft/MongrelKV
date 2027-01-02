@@ -2862,8 +2862,15 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
             MongrelKVSecurityError,
         )
 
+        import sys
+
         self.assertEqual(MAX_HYBRID_PAGE_BYTES, 1 * 1024 * 1024 * 1024)
-        self.assertEqual(MAX_HYBRID_DECODED_BYTES, 4 * 1024 * 1024 * 1024)
+        expected_decoded = (
+            4 * 1024 * 1024 * 1024
+            if sys.maxsize > 0xFFFFFFFF
+            else 1 * 1024 * 1024 * 1024
+        )
+        self.assertEqual(MAX_HYBRID_DECODED_BYTES, expected_decoded)
 
         base_v1 = _build_rust_parity_mhsp(n_pos=8)
         media_digest = hashlib.sha256(b"TRIPI-MM-MHSP-V3|python_fixture").digest()
@@ -2944,6 +2951,25 @@ class TestMongrelKVRopeAndSecurity(unittest.TestCase):
             MhspMultimodalExt(mm_flags=True).validate(8, 64, 64)  # type: ignore[arg-type]
         with self.assertRaises(MongrelKVSecurityError):
             MhspMultimodalExt().verify_media_digest(media_digest)
+
+        # CHSP v3 with enable_thinking=1 MUST fail closed with unsupported-version (not bad flags)
+        chsp_v3_thinking = HybridEnvelope(
+            magic=CHSP_MAGIC,
+            version=HYBRID_STATE_PAGE_VERSION_V3,
+            flags=HYBRID_FLAG_ENABLE_THINKING,
+            header_bytes=MHSP_V3_HEADER_BYTES,
+            payload_bytes=0,
+            n_pos=1,
+            tmax=64,
+            model_fingerprint=b"\x11" * 32,
+            tokenizer_fingerprint=b"\x22" * 32,
+            adapter_fingerprint=b"\x00" * 32,
+            prefix_token_sha256=b"\x33" * 32,
+        )
+        with self.assertRaisesRegex(
+            MongrelKVValidationError, r"(?i)unsupported.*version"
+        ):
+            _ = chsp_v3_thinking.recurrent_quant
 
         # Verify CLI --json emits multimodal metadata for MHSP v3 conformance fixture
         v3_fixture = (

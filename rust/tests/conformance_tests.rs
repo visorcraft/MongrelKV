@@ -3020,4 +3020,28 @@ fn mhsp_v3_multimodal_roundtrip_boundaries_and_caps() {
         media_digest: [0u8; 32],
     };
     assert!(ext_large_tmax.validate(n_pos, u32::MAX, 64).is_ok());
+
+    // CHSP v3 with enable_thinking=1 MUST still fail closed with unsupported version (not bad flags)
+    let chsp_v3_thinking = HybridEnvelope {
+        magic: mongrelkv::CHSP_MAGIC,
+        version: HYBRID_STATE_PAGE_VERSION_V3,
+        flags: 0x0001,
+        header_bytes: 272,
+        payload_bytes: 0,
+        n_pos: 1,
+        tmax: 64,
+        model_fingerprint: [0x11; 32],
+        tokenizer_fingerprint: [0x22; 32],
+        adapter_fingerprint: [0x00; 32],
+        prefix_token_sha256: [0x33; 32],
+    };
+    let err_msg = chsp_v3_thinking
+        .recurrent_quant()
+        .unwrap_err()
+        .to_string()
+        .to_lowercase();
+    assert!(
+        err_msg.contains("unsupported") && err_msg.contains("version"),
+        "expected unsupported version for CHSP v3 with enable_thinking=1, got: {err_msg}"
+    );
 }

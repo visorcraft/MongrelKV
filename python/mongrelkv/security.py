@@ -44,7 +44,9 @@ HYBRID_STATE_PAGE_VERSION_V1 = 1
 HYBRID_STATE_PAGE_VERSION_V2 = 2
 HYBRID_STATE_PAGE_VERSION_V3 = 3
 MAX_HYBRID_PAGE_BYTES = 1 * 1024 * 1024 * 1024
-MAX_HYBRID_DECODED_BYTES = MAX_DECODED_BYTES
+MAX_HYBRID_DECODED_BYTES = (
+    MAX_DECODED_BYTES if sys.maxsize > 0xFFFFFFFF else MAX_HYBRID_PAGE_BYTES
+)
 HYBRID_ENVELOPE_FMT = "<4sHHIIII32s32s32s32s"
 HYBRID_ENVELOPE_BYTES = struct.calcsize(HYBRID_ENVELOPE_FMT)  # 152
 _MHSP_V3_ENVELOPE_HEADER_BYTES = 272
@@ -787,17 +789,21 @@ class HybridEnvelope:
 
     @property
     def recurrent_quant(self) -> HybridRecurrentQuant:
-        if self.flags & HYBRID_FLAG_ENABLE_THINKING:
-            raise MongrelKVValidationError(
-                "hybrid-state page flags bit 0 (enable_thinking) must be 0"
-            )
         if self.version == HYBRID_STATE_PAGE_VERSION_V1:
+            if self.flags & HYBRID_FLAG_ENABLE_THINKING:
+                raise MongrelKVValidationError(
+                    "hybrid-state page flags bit 0 (enable_thinking) must be 0"
+                )
             if self.flags != 0:
                 raise MongrelKVValidationError(
                     f"hybrid-state v1 reserved flag bits must be zero (flags=0x{self.flags:04x})"
                 )
             return HybridRecurrentQuant.FP32
         if self.version == HYBRID_STATE_PAGE_VERSION_V2:
+            if self.flags & HYBRID_FLAG_ENABLE_THINKING:
+                raise MongrelKVValidationError(
+                    "hybrid-state page flags bit 0 (enable_thinking) must be 0"
+                )
             if self.flags & ~(
                 HYBRID_FLAG_ENABLE_THINKING | HYBRID_FLAG_RECURRENT_QUANT_MASK
             ):
@@ -816,6 +822,10 @@ class HybridEnvelope:
             if self.magic != MHSP_MAGIC:
                 raise MongrelKVValidationError(
                     f"Unsupported hybrid-state page version {self.version} for magic {self.magic!r}"
+                )
+            if self.flags & HYBRID_FLAG_ENABLE_THINKING:
+                raise MongrelKVValidationError(
+                    "hybrid-state page flags bit 0 (enable_thinking) must be 0"
                 )
             if self.flags & ~(
                 HYBRID_FLAG_ENABLE_THINKING | HYBRID_FLAG_RECURRENT_QUANT_MASK

@@ -254,13 +254,13 @@ impl HybridEnvelope {
     }
 
     pub fn recurrent_quant(&self) -> Result<HybridRecurrentQuant> {
-        if self.enable_thinking() {
-            return Err(Error::Validation(
-                "hybrid-state page flags bit 0 (enable_thinking) must be 0".into(),
-            ));
-        }
         match self.version {
             HYBRID_STATE_PAGE_VERSION_V1 => {
+                if self.enable_thinking() {
+                    return Err(Error::Validation(
+                        "hybrid-state page flags bit 0 (enable_thinking) must be 0".into(),
+                    ));
+                }
                 if self.flags != 0 {
                     return Err(Error::Validation(format!(
                         "hybrid-state page reserved flag bits must be zero (flags=0x{:04x})",
@@ -270,6 +270,11 @@ impl HybridEnvelope {
                 Ok(HybridRecurrentQuant::Fp32)
             }
             HYBRID_STATE_PAGE_VERSION_V2 => {
+                if self.enable_thinking() {
+                    return Err(Error::Validation(
+                        "hybrid-state page flags bit 0 (enable_thinking) must be 0".into(),
+                    ));
+                }
                 if self.flags & !(FLAG_ENABLE_THINKING | HYBRID_FLAG_RECURRENT_QUANT_MASK) != 0 {
                     return Err(Error::Validation(format!(
                         "hybrid-state v2 page reserved flag bits must be zero (flags=0x{:04x})",
@@ -290,6 +295,11 @@ impl HybridEnvelope {
                         "unsupported hybrid-state page version {} for magic {:02x?}",
                         self.version, self.magic
                     )));
+                }
+                if self.enable_thinking() {
+                    return Err(Error::Validation(
+                        "hybrid-state page flags bit 0 (enable_thinking) must be 0".into(),
+                    ));
                 }
                 if self.flags & !(FLAG_ENABLE_THINKING | HYBRID_FLAG_RECURRENT_QUANT_MASK) != 0 {
                     return Err(Error::Validation(format!(

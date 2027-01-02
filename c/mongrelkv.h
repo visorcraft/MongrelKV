@@ -7730,11 +7730,8 @@ static uint16_t mk_hybrid_quant_flags(mk_hybrid_recurrent_quant_t q) {
 
 static mk_status_t mk_hybrid_resolve_quant(
     const uint8_t magic[4], uint16_t version, uint16_t flags, mk_hybrid_recurrent_quant_t *out) {
-    if ((flags & MK_HYBRID_FLAG_ENABLE_THINKING) != 0u) {
-        return MK_ERR_BAD_FLAGS;
-    }
     if (version == MK_HYBRID_VERSION_V1) {
-        if (flags != 0u) {
+        if ((flags & MK_HYBRID_FLAG_ENABLE_THINKING) != 0u || flags != 0u) {
             return MK_ERR_BAD_FLAGS;
         }
         *out = MK_RECURRENT_FP32;
@@ -7743,6 +7740,9 @@ static mk_status_t mk_hybrid_resolve_quant(
     if (version == MK_HYBRID_VERSION_V2) {
         uint16_t known = (uint16_t)(MK_HYBRID_FLAG_ENABLE_THINKING | MK_HYBRID_FLAG_RECURRENT_MASK);
         uint16_t qbits;
+        if ((flags & MK_HYBRID_FLAG_ENABLE_THINKING) != 0u) {
+            return MK_ERR_BAD_FLAGS;
+        }
         if ((flags & (uint16_t)(~known)) != 0u) {
             return MK_ERR_BAD_FLAGS;
         }
@@ -7762,6 +7762,9 @@ static mk_status_t mk_hybrid_resolve_quant(
         uint16_t qbits;
         if (memcmp(magic, "MHSP", 4u) != 0) {
             return MK_ERR_UNSUPPORTED_VERSION;
+        }
+        if ((flags & MK_HYBRID_FLAG_ENABLE_THINKING) != 0u) {
+            return MK_ERR_BAD_FLAGS;
         }
         if ((flags & (uint16_t)(~known)) != 0u) {
             return MK_ERR_BAD_FLAGS;
@@ -9127,6 +9130,9 @@ MK_API mk_status_t mk_mhsp_encode_parallel(
     if (st != MK_OK) {
         return st;
     }
+    if (page->envelope.version > MK_HYBRID_VERSION_V3) {
+        return MK_ERR_UNSUPPORTED_VERSION;
+    }
     is_v3 = (page->has_multimodal != 0) ? 1 : 0;
     if (!is_v3 && page->envelope.version == MK_HYBRID_VERSION_V3) {
         return MK_ERR_BAD_HEADER;
@@ -9907,6 +9913,11 @@ MK_API mk_status_t mk_chsp_encode_parallel(
         return MK_ERR_BAD_QUANT;
     }
 
+    if (page->envelope.version != 0u &&
+        page->envelope.version != MK_HYBRID_VERSION_V1 &&
+        page->envelope.version != MK_HYBRID_VERSION_V2) {
+        return MK_ERR_UNSUPPORTED_VERSION;
+    }
     if (page->envelope.n_pos == 0u || page->envelope.tmax == 0u ||
         page->envelope.n_pos > page->envelope.tmax) {
         return MK_ERR_BAD_HEADER;
