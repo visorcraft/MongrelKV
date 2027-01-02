@@ -2,6 +2,18 @@
 
 All notable changes to **MongrelKV™** are documented in this file.
 
+## [1.2.1] - 2027-01-02
+
+### Added & Performance
+- **ARM64 Hardware IEEE-802.3 `__crc32d` Fast Path (`c/mongrelkv.h`, `c/tests/test_mongrelkv_c.c`):**
+  - Added little-endian ARM64 hardware CRC32 acceleration (`MK_HAS_ARM64_CRC32` via `<arm_acle.h>` `__crc32b`/`__crc32h`/`__crc32w`/`__crc32d` with unaligned head/tail handling and `MONGRELKV_DISABLE_HW_SIMD` opt-out), compiling out the 8 KiB Slicing-by-8 lookup table when enabled and preserving the Slicing-by-8 fallback elsewhere.
+  - Added exhaustive unaligned offset (`0..7`), length (`0..63`), NULL/empty, and incremental streaming parity tests against the bit-by-bit IEEE-802.3 reference in `c/tests/test_mongrelkv_c.c`.
+- **MLX Adapter Parity: Stat-Verified Fast Path, 2 GiB Cache, VLM, FWHT, and MLA (`adapters/mlx/`):**
+  - Added a TOCTOU-safe stat-verified hydrated-first fast path with `strict_disk_reverify` opt-out, canonical+lexical path-meta and pinned-source invalidation, per-tenant epoch guards, and caller-isolated manifest cloning.
+  - Raised the default hydrated MLX cache budget to `2 GiB` and exposed LRU telemetry via `get_cache_stats()`.
+  - Added VLM cache class support (`mlx_lm`, `mlx_vlm`, and vendored `rapid_mlx`), quantized `bfloat16` dtype/geometry inference, VLM adapter forwarding, and fail-closed diffusion rejection.
+  - Added MKKV v2 FWHT (`layer_quant_id` 4/5) and pure compressed-latent MLA (`scope_id=9`, `layer_quant_id` 1-3 and 6/7) hydration with strict post-RoPE `position_contract` enforcement and pre-prefill supplied-cache validation/rollback.
+
 ## [1.2.0] - 2027-01-01
 
 ### Added & Performance
